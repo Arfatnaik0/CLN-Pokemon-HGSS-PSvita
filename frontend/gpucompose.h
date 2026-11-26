@@ -2,6 +2,7 @@
 // resolution and the graphics card does the scaling, so the cost no longer depends on
 // the size of the window. MergedCompose in merged.h draws the same picture on the CPU
 // and is what the headless tests use; the two have to be kept in step.
+// Modified 2026 for the PS Vita single-screen port.
 #pragma once
 
 #include <chrono>
@@ -46,6 +47,7 @@ public:
         }
         DestroyTex(WeatherTex);
         DestroyTex(BoxTex);
+        DestroyTex(LayeredFgTex);
         FlushGraveyard(true);
     }
 
@@ -93,7 +95,28 @@ public:
             dst.h = (int)(el.sh * s + 0.5f);
             if (dst.w <= 0 || dst.h <= 0 || el.sw <= 0 || el.sh <= 0) continue;
 #ifdef __vita__
-            if (wide && wide->vitaGL && wide->vitaGLScreen >= 0 && el.screen == wide->vitaGLScreen)
+            const bool isLayeredVitaGL = wide && wide->vitaGL && wide->vitaGLLayered && !wide->placed &&
+                wide->vitaGLScreen >= 0 && el.screen == wide->vitaGLScreen;
+            auto finishLayeredVitaGL = [&](const ScreenImage& lsrc, bool lnearest) {
+                if (!isLayeredVitaGL) return;
+                SDL_RenderFlush(R);
+                const float fadeK = wide->fadeMode == 2 ? (16 - wide->fade) / 16.0f : 1.0f;
+                const float whiteK = wide->fadeMode == 1 ? wide->fade / 16.0f : 0.0f;
+                const bool cropped = (el.sx != 0 || el.sy != 0 || el.sw != 256 || el.sh != 192);
+                const int vpW = cropped ? (int)(256.0f * s * el.stretchX + 0.5f) : dst.w;
+                const int vpH = cropped ? (int)(192.0f * s + 0.5f) : dst.h;
+                const int vpX = cropped ? (dst.x - (int)(el.sx * s * el.stretchX + 0.5f)) : dst.x;
+                const int vpY = cropped ? (dst.y - (int)(el.sy * s + 0.5f)) : dst.y;
+                if (melonDS::VitaGLWide::RenderScene(vpX, vpY, vpW, vpH, outW, outH, fadeK,
+                                                     wide->vitaGLSerial ? wide->vitaGLSerial : wide->serial,
+                                                     dst.x, dst.y, dst.w, dst.h, true, whiteK))
+                {
+                    DrawLayeredFgOverlay(lsrc.pixels, 256, lsrc.flags, wide->vitaGLObjPrio, nullptr,
+                                         wide->vitaGLBg0Prio, wide->vitaGLFgBgMask, dst,
+                                         el.sx, el.sy, el.sw, el.sh, lnearest);
+                }
+            };
+            if (wide && wide->vitaGL && !wide->vitaGLLayered && wide->vitaGLScreen >= 0 && el.screen == wide->vitaGLScreen)
             {
                 SDL_RenderFlush(R);
                 const float fadeK = wide->fadeMode == 2 ? (16 - wide->fade) / 16.0f : 1.0f;
@@ -216,6 +239,9 @@ public:
                     SDL_SetTextureScaleMode(reused, nearest ? SDL_ScaleModeNearest : SDL_ScaleModeLinear);
                     SDL_SetTextureBlendMode(reused, plain ? SDL_BLENDMODE_NONE : reusedPremul ? Premultiplied : SDL_BLENDMODE_BLEND);
                     DrawPiece(reused, dst, el);
+#ifdef __vita__
+                    finishLayeredVitaGL(src, nearest);
+#endif
                     continue;
                 }
             }
@@ -242,6 +268,9 @@ public:
                     FrameUnique.push_back({ sig, el.screen, el.sx, el.sy, el.sw, el.sh, el.cutX, el.cutY, el.drop, el.alpha, nearest, false, spriteKey, pm, { el.keys[0], el.keys[1], el.keys[2], el.keys[3] }, el.keyTolerance, el.keyRing, el.dropSpriteCorner, tex, plain });
                 }
                 DrawPiece(tex, dst, el);
+#ifdef __vita__
+                finishLayeredVitaGL(src, nearest);
+#endif
                 continue;
             }
             const bool simpleWorldMask = !plain && overWorld && src.flags && el.drop == LAYER_3D && el.alpha == 255 &&
@@ -447,6 +476,9 @@ public:
             else
             {
                 DrawPiece(tex, dst, el);
+#ifdef __vita__
+                finishLayeredVitaGL(src, nearest);
+#endif
             }
         }
         if (!useWide && scene.edgeFill && !scene.items.empty() && scene.items[0].screen >= 0)
@@ -910,7 +942,7 @@ private:
         const WideImage& wide)
     {
 #ifdef __vita__
-        if (wide.vitaGL)
+        if (wide.vitaGL && !(wide.placed && wide.vitaGLLayered))
         {
             SDL_RenderFlush(R);
             if (wide.placed)
@@ -984,6 +1016,32 @@ private:
             SDL_SetTextureColorMod(tex, 255, 255, 255);
             const SDL_FRect dst = { v.originX + wide.baseX * v.unit, v.originY, wide.w * v.unit, wide.h * v.unit };
             SDL_RenderCopyF(R, tex, nullptr, &dst);
+#ifdef __vita__
+            if (wide.vitaGL && wide.vitaGLLayered)
+            {
+                SDL_RenderFlush(R);
+                const SDL_Rect dst43 = {
+                    (int)std::lround(v.originX),
+                    (int)std::lround(v.originY),
+                    (int)std::lround(256.0f * v.unit),
+                    (int)std::lround(192.0f * v.unit)
+                };
+                const float fadeK = (wide.fadeMode == 2) ? ((float)(16 - wide.fade) * (1.0f / 16.0f)) : 1.0f;
+                const float whiteK = (wide.fadeMode == 1) ? ((float)wide.fade * (1.0f / 16.0f)) : 0.0f;
+                if (melonDS::VitaGLWide::RenderScene(dst43.x, dst43.y, dst43.w, dst43.h, outW, outH,
+                                                     fadeK, wide.vitaGLSerial ? wide.vitaGLSerial : wide.serial,
+                                                     dst43.x, dst43.y, dst43.w, dst43.h, true, whiteK))
+                {
+                    const int extendPx = -wide.baseX;
+                    const uint32_t* ctrPx = (wide.pixels && extendPx >= 0 && extendPx + 256 <= wide.w)
+                        ? (wide.pixels + extendPx) : screens[0].pixels;
+                    const int ctrStride = (ctrPx == screens[0].pixels) ? 256 : wide.w;
+                    DrawLayeredFgOverlay(ctrPx, ctrStride, screens[0].flags, wide.vitaGLObjPrio,
+                                         wide.vitaGLShiftedHp, wide.vitaGLBg0Prio, wide.vitaGLFgBgMask,
+                                         dst43, 0, 0, 256, 192, !smooth);
+                }
+            }
+#endif
             return;
         }
         int k = 255;
@@ -1430,6 +1488,154 @@ private:
         SDL_RenderCopy(R, t, nullptr, &dst);
     }
 
+#ifdef __vita__
+    void DrawLayeredFgOverlay(const uint32_t* pxSrc, int pxStride, const uint8_t* flags,
+                              const uint8_t* objPrio, const uint8_t* battleHpMask,
+                              uint8_t bg0Prio, uint8_t fgBgMask, const SDL_Rect& dst,
+                              int sx, int sy, int sw, int sh, bool nearest)
+    {
+        if (!pxSrc || !flags || sw <= 0 || sh <= 0) return;
+        const bool checkObj = (objPrio != nullptr);
+        const bool checkHp = (battleHpMask != nullptr);
+        if (!fgBgMask && !checkObj && !checkHp) return;
+
+        auto isFgPixel = [&](int idx) -> bool {
+            if (checkHp)
+            {
+                const uint8_t hm = battleHpMask[idx];
+                if (hm & 2u) return true;
+                if (hm & 1u) return false;
+            }
+            const uint8_t lc = LayerClass(flags[idx]);
+            if (lc & fgBgMask) return true;
+            return checkObj && lc == LAYER_OBJ && objPrio[idx] <= bg0Prio;
+        };
+
+        int visY0 = sh, visY1 = -1;
+#if defined(__ARM_NEON)
+        const uint8x16_t vBit7 = vdupq_n_u8(0x80), vBit6 = vdupq_n_u8(0x40), vBit4 = vdupq_n_u8(0x10);
+        const uint8x16_t vFgBg = vdupq_n_u8(fgBgMask), vPrio = vdupq_n_u8(bg0Prio);
+        const uint8x16_t vTwo = vdupq_n_u8(2), vOne = vdupq_n_u8(1), vZero = vdupq_n_u8(0);
+#endif
+        for (int y = 0; y < sh; y++)
+        {
+            const int rowBase = (sy + y) * 256 + sx;
+            const uint8_t* frow = flags + rowBase;
+            const uint8_t* prow = checkObj ? (objPrio + rowBase) : nullptr;
+            const uint8_t* hrow = checkHp ? (battleHpMask + rowBase) : nullptr;
+            bool rowAny = false;
+            int x = 0;
+#if defined(__ARM_NEON)
+            for (; x + 16 <= sw; x += 16)
+            {
+                const uint8x16_t f = vld1q_u8(frow + x);
+                const uint8x16_t isObj = vorrq_u8(vtstq_u8(f, vBit7), vbicq_u8(vtstq_u8(f, vBit4), vtstq_u8(f, vBit6)));
+                const uint8x16_t is3D = vceqq_u8(vandq_u8(f, vdupq_n_u8(0xC0)), vBit6);
+                const uint8x16_t isBg = vbicq_u8(vbicq_u8(vdupq_n_u8(0xFF), isObj), is3D);
+                uint8x16_t fg = fgBgMask ? vandq_u8(isBg, vtstq_u8(f, vFgBg)) : vZero;
+                if (checkObj)
+                    fg = vorrq_u8(fg, vandq_u8(isObj, vcleq_u8(vld1q_u8(prow + x), vPrio)));
+                if (checkHp)
+                {
+                    const uint8x16_t hm = vld1q_u8(hrow + x);
+                    fg = vbicq_u8(fg, vtstq_u8(hm, vOne));
+                    fg = vorrq_u8(fg, vtstq_u8(hm, vTwo));
+                }
+                const uint64x2_t fg64 = vreinterpretq_u64_u8(fg);
+                if ((vgetq_lane_u64(fg64, 0) | vgetq_lane_u64(fg64, 1)) != 0)
+                {
+                    rowAny = true;
+                    break;
+                }
+            }
+#endif
+            for (; x < sw && !rowAny; x++)
+                if (isFgPixel(rowBase + x)) rowAny = true;
+            if (rowAny)
+            {
+                if (y < visY0) visY0 = y;
+                visY1 = y;
+            }
+        }
+        if (visY1 < visY0) return;
+
+        const int bandY0 = nearest ? visY0 : std::max(0, visY0 - 1);
+        const int bandY1 = nearest ? visY1 : std::min(sh - 1, visY1 + 1);
+        const int bandH = bandY1 - bandY0 + 1;
+
+        uint64_t sig = 0xcbf29ce484222325ull;
+        auto mix = [&](uint64_t x) { sig ^= x; sig *= 0x100000001b3ull; };
+        mix(((uint64_t)(uint32_t)sw << 32) | (uint32_t)sh);
+        mix(((uint64_t)(uint32_t)visY0 << 32) | (uint32_t)visY1);
+        mix(((uint64_t)bg0Prio << 8) | fgBgMask | (nearest ? 0x10000ull : 0ull) | (checkHp ? 0x20000ull : 0ull));
+        for (int y = visY0; y <= visY1; y++)
+        {
+            const int rowBase = (sy + y) * 256 + sx;
+            sig = HashWords32(pxSrc + (size_t)(sy + y) * pxStride + sx, sw, sig);
+            if (((uintptr_t)(flags + rowBase) & 3u) == 0 && (sw & 3) == 0)
+            {
+                sig = HashWords32(reinterpret_cast<const uint32_t*>(flags + rowBase), sw >> 2, sig);
+                if (checkObj) sig = HashWords32(reinterpret_cast<const uint32_t*>(objPrio + rowBase), sw >> 2, sig);
+                if (checkHp) sig = HashWords32(reinterpret_cast<const uint32_t*>(battleHpMask + rowBase), sw >> 2, sig);
+            }
+            else
+            {
+                for (int x = 0; x < sw; x++) mix((uint64_t)flags[rowBase + x]);
+            }
+        }
+
+        SDL_Texture* tex = (LayeredFgTex.hasSig && LayeredFgTex.w == sw && LayeredFgTex.h == sh &&
+                            LayeredFgTex.sig == sig && LayeredFgTex.slots[LayeredFgTex.cur])
+            ? LayeredFgTex.slots[LayeredFgTex.cur] : nullptr;
+        if (!tex)
+        {
+            tex = Make(LayeredFgTex, sw, sh, true);
+            if (!tex) return;
+            SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_BLEND);
+            SDL_SetTextureScaleMode(tex, nearest ? SDL_ScaleModeNearest : SDL_ScaleModeLinear);
+            LayeredFgTex.hasSig = true;
+            LayeredFgTex.sig = sig;
+
+            auto fillRows = [&](uint32_t* outBase, int outStride) {
+                for (int y = bandY0; y <= bandY1; y++)
+                {
+                    const int rowBase = (sy + y) * 256 + sx;
+                    const uint32_t* pr = pxSrc + (size_t)(sy + y) * pxStride + sx;
+                    uint32_t* dstRow = outBase + (size_t)(y - bandY0) * outStride;
+                    for (int x = 0; x < sw; x++)
+                        dstRow[x] = isFgPixel(rowBase + x) ? (pr[x] | 0xFF000000u) : 0u;
+                }
+            };
+            SDL_Rect upd = { 0, bandY0, sw, bandH };
+            void* locked = nullptr;
+            int pitchBytes = 0;
+            if (SDL_LockTexture(tex, &upd, &locked, &pitchBytes) == 0 && (pitchBytes & 3) == 0)
+            {
+                fillRows((uint32_t*)locked, pitchBytes >> 2);
+                SDL_UnlockTexture(tex);
+            }
+            else
+            {
+                LayeredFgBuf.resize((size_t)sw * bandH);
+                fillRows(LayeredFgBuf.data(), sw);
+                SDL_UpdateTexture(tex, &upd, LayeredFgBuf.data(), sw * 4);
+            }
+        }
+        else
+        {
+            SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_BLEND);
+            SDL_SetTextureScaleMode(tex, nearest ? SDL_ScaleModeNearest : SDL_ScaleModeLinear);
+        }
+
+        const SDL_Rect srect = { 0, bandY0, sw, bandH };
+        const float scaleY = (float)dst.h / (float)sh;
+        const int dy0 = (int)std::lround(bandY0 * scaleY);
+        const int dy1 = (int)std::lround((bandY1 + 1) * scaleY);
+        const SDL_Rect drect = { dst.x, dst.y + dy0, dst.w, std::max(1, dy1 - dy0) };
+        SDL_RenderCopy(R, tex, &srect, &drect);
+    }
+#endif
+
 public:
     // Time spent handing the widescreen picture to the renderer (for the frontend's timing line).
     double WideUploadMs = 0;
@@ -1450,6 +1656,8 @@ private:
     uint32_t Cover[2 * 192];
     Tex BoxTex;
     std::vector<uint32_t> BoxBuf;
+    Tex LayeredFgTex;
+    std::vector<uint32_t> LayeredFgBuf;
     std::vector<SDL_Rect> Spans;
     std::vector<uint32_t> Buf, WideFilled;
     struct UniquePiece

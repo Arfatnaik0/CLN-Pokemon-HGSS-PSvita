@@ -1,4 +1,5 @@
 // Battles drawn across a wide view.
+// Modified 2026 for the PS Vita single-screen port.
 //
 // A battle's top screen is a background map (with the two platforms on it), the Pokémon
 // in 3D, and the HP boxes as sprites that run off the left and right edges of the screen.
@@ -871,6 +872,43 @@ public:
                 if (moved[2] == 0 || moved[2] > 256 * 192 / 3) shift[2] = false;
                 for (int y = 0; y < 192; y++)
                     if (Label[y * 256] && Label[y * 256] == Label[y * 256 + 255]) shift[Label[y * 256]] = false;
+                // Build center 256x192 shifted-HP mask (bit0=original HP erased, bit1=shifted HP stamped in center)
+                // for layered VitaGL 3D foreground overlay pass (only rebuilt when HP boxes change!).
+                CenterHpMask.assign(256 * 192, 0);
+                for (int y = 0; y < 192; y++)
+                {
+                    if (!rowHasHp[y]) continue;
+                    const uint8_t* lblRow = &Label[y * 256];
+                    uint8_t* mRow = &CenterHpMask[y * 256];
+                    if ((rowHasHp[y] & 1) && shift[1])
+                    {
+                        for (int sx = hpX0[y][0]; sx <= hpX1[y][0]; sx++)
+                        {
+                            if (lblRow[sx] == 1)
+                            {
+                                mRow[sx] |= 1u;
+                                const int cx = sx - extend;
+                                if (cx >= 0 && cx < 256) mRow[cx] |= 2u;
+                            }
+                        }
+                    }
+                    if ((rowHasHp[y] & 2) && shift[2])
+                    {
+                        for (int sx = hpX0[y][1]; sx <= hpX1[y][1]; sx++)
+                        {
+                            if (lblRow[sx] == 2)
+                            {
+                                mRow[sx] |= 1u;
+                                const int cx = sx + extend;
+                                if (cx >= 0 && cx < 256) mRow[cx] |= 2u;
+                            }
+                        }
+                    }
+                }
+            }
+            else if (hpChanged && !anyEdgeHp)
+            {
+                CenterHpMask.clear();
             }
 
             // 4. Single-pass direct output into Pixels (cached BG + CachedBgPrio + fast sprite overlay)
@@ -2059,10 +2097,14 @@ private:
     uint8_t CachedBgPal[0x200] = {};
     uint8_t CachedBgStripValid[192] = {};
     uint16_t CachedBgCnt[4] = {}, CachedBgScroll[192][4][2] = {}, CachedBgBlend[192][3] = {};
-    std::vector<uint8_t> HpMask, CachedHpMask;
+    std::vector<uint8_t> HpMask, CachedHpMask, CenterHpMask;
     bool CachedEdgeHp = false, CachedHpShift[3] = {};
     uint8_t CachedHpRows[192] = {};
     int16_t CachedHpX0[192][2], CachedHpX1[192][2];
+public:
+    const uint8_t* CenterHpMaskPtr() const { return (CachedEdgeHp && CenterHpMask.size() == 256 * 192) ? CenterHpMask.data() : nullptr; }
+    const uint8_t* ObjPrioPtr() const { return Cap.objPrio; }
+private:
 #endif
     std::vector<int> Stack;
 };

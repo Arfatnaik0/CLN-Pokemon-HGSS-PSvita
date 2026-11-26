@@ -69,6 +69,7 @@ namespace melonDS
 u32 rc_obj_vram_dirty_mask[2] = { ~0u, ~0u };
 u32 rc_vram2d_bg_seq[2] = { 1u, 1u };
 u32 rc_vram2d_obj_seq[2] = { 1u, 1u };
+bool rc_wide_3d_transparent = false;
 using Platform::Log;
 using Platform::LogLevel;
 

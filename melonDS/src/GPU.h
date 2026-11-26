@@ -36,6 +36,7 @@ static constexpr u32 VRAMDirtyGranularity = 512;
 extern u32 rc_obj_vram_dirty_mask[2];
 extern u32 rc_vram2d_bg_seq[2];
 extern u32 rc_vram2d_obj_seq[2];
+extern bool rc_wide_3d_transparent;
 class GPU;
 
 template <u32 Size, u32 MappingGranularity>

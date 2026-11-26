@@ -61,10 +61,13 @@ u64 FrontSerial();
 // Render the latest hardware 3D scene directly into the currently bound vitaGL backbuffer
 // inside viewport (vx, vy, vw, vh) of a (outW x outH) top-down screen, applying brightness fadeK (0..1).
 // Optional clip rect (clipX, clipY, clipW, clipH) restricts the scissor box for cropped DS screens.
+// preserveBg=true preserves the underlying 2D background (e.g. Battle/Bag BG3) when 3D ClearAlpha == 0
+// and alpha-blends translucent 3D directly over it.
 // Restores all GL state modified so SDL2's opengles2 batcher continues seamlessly.
 // Returns false if shader initialization failed (caller should fall back to software).
 bool RenderScene(int vx, int vy, int vw, int vh, int outW, int outH, float fadeK, u64 targetSerial = 0,
-                 int clipX = -1, int clipY = -1, int clipW = -1, int clipH = -1);
+                 int clipX = -1, int clipY = -1, int clipW = -1, int clipH = -1, bool preserveBg = false,
+                 float whiteK = 0.0f);
 
 // Clear cached GL textures/programs/VBOs on shutdown (must be called on display thread).
 void ShutdownGL();

@@ -3417,8 +3417,9 @@ void SoftRenderer::RenderFrame(GPU& gpu)
         else if (rc_wide_replaces_ds3d && gpu.GPU3D.RenderNumPolygons > 0)
         {
             const u16 blendCnt = gpu.GPU2D_A.BlendCnt;
-            const bool blendWith3D = (((blendCnt >> 6) & 3u) == 1u) && ((blendCnt & 0x0100u) != 0u) &&
-                ((blendCnt & 0x001Eu) != 0u) && (gpu.GPU2D_A.EVB > 0);
+            const bool blendWith3D = (((blendCnt >> 6) & 3u) == 1u) && (
+                (((blendCnt & 0x0100u) != 0u) && ((blendCnt & 0x001Eu) != 0u) && (gpu.GPU2D_A.EVB > 0)) ||
+                (((blendCnt & 0x0001u) != 0u) && ((blendCnt & 0x3E00u) != 0u) && (gpu.GPU2D_A.EVB > 0) && (gpu.GPU2D_A.EVA < 16)));
             wideSkip = !blendWith3D;
         }
         const bool skip = (rc_3d_render_skip || rc_top_hidden_skip_3d || wideSkip) && !(gpu.GPU2D_A.CaptureCnt & (1u << 31)) && ((gpu.GPU2D_A.DispCnt >> 16) & 3) != 3;
@@ -3428,21 +3429,38 @@ void SoftRenderer::RenderFrame(GPU& gpu)
         else if (skipped == this) skipped = nullptr;
     }
 
+    static bool s_colorBufZero = false;
+    static bool s_colorBufSentinel = false;
     if (RenderThreadRunning.load(std::memory_order_relaxed))
     {
         if (FrameIdentical && !RenderThreadRendering.load(std::memory_order_acquire) &&
             ScanlineDone.load(std::memory_order_acquire) >= 192)
         {
-            if (wideSkip && !rc_3d_render_skip && (gpu.GPU3D.RenderNumPolygons > 0 || gpu.GPU3D.WideSkippedLastFrame) &&
-                ((ColorBuffer[0] >> 24) == 0 || (ColorBuffer[96 * 256 + 128] >> 24) == 0))
+            if (wideSkip && !rc_3d_render_skip && (gpu.GPU3D.RenderNumPolygons > 0 || gpu.GPU3D.WideSkippedLastFrame))
             {
-                std::fill_n(&ColorBuffer[0], 256 * 192, 0x1F010101u);
+                if (rc_wide_3d_transparent)
+                {
+                    if (!s_colorBufZero)
+                    {
+                        memset(&ColorBuffer[0], 0, 256 * 192 * sizeof(u32));
+                        s_colorBufZero = true;
+                        s_colorBufSentinel = false;
+                    }
+                }
+                else if (!s_colorBufSentinel || (ColorBuffer[0] >> 24) == 0 || (ColorBuffer[96 * 256 + 128] >> 24) == 0)
+                {
+                    std::fill_n(&ColorBuffer[0], 256 * 192, 0x1F010101u);
+                    s_colorBufSentinel = true;
+                    s_colorBufZero = false;
+                }
             }
             WaitingForLine.store(-1, std::memory_order_release);
             ScanlineDone.store(192, std::memory_order_release);
             Platform::Semaphore_Post(Sema_RenderDone);
             return;
         }
+        s_colorBufZero = false;
+        s_colorBufSentinel = false;
         ThreadNumPolygons = (int)gpu.GPU3D.RenderNumPolygons;
         memcpy(ThreadPolygons, &gpu.GPU3D.RenderPolygonRAM[0], ThreadNumPolygons * sizeof(Polygon*));
         ScanlineDone.store(0, std::memory_order_release);
@@ -3453,6 +3471,8 @@ void SoftRenderer::RenderFrame(GPU& gpu)
     }
     else if (!FrameIdentical)
     {
+        s_colorBufZero = false;
+        s_colorBufSentinel = false;
         ClearBuffers(gpu);
         RenderPolygons(gpu, false, &gpu.GPU3D.RenderPolygonRAM[0], gpu.GPU3D.RenderNumPolygons);
     }

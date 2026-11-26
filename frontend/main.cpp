@@ -1208,7 +1208,33 @@ static void NormalizeSaveBuffer(std::vector<uint8_t>& sav, const std::string& pa
 }
 template <class B> static auto BattleRender(B& bw, WideImage& out, int) -> decltype(bw.Render(out), bool())
 {
+#ifdef __vita__
+    const bool savedVitaGL = out.vitaGL;
+    const bool savedLayered = out.vitaGLLayered;
+    const int savedScreen = out.vitaGLScreen;
+    const uint64_t savedSerial = out.vitaGLSerial;
+    const int savedFadeMode = out.fadeMode;
+    const int savedFade = out.fade;
+    const uint8_t savedBg0Prio = out.vitaGLBg0Prio;
+    const uint8_t savedFgBgMask = out.vitaGLFgBgMask;
+    const uint8_t* savedObjPrio = out.vitaGLObjPrio;
+#endif
     bw.Render(out);
+#ifdef __vita__
+    if (savedVitaGL && savedLayered)
+    {
+        out.vitaGL = true;
+        out.vitaGLLayered = true;
+        out.vitaGLScreen = savedScreen;
+        out.vitaGLSerial = savedSerial;
+        out.fadeMode = savedFadeMode;
+        out.fade = savedFade;
+        out.vitaGLBg0Prio = savedBg0Prio;
+        out.vitaGLFgBgMask = savedFgBgMask;
+        out.vitaGLObjPrio = bw.ObjPrioPtr() ? bw.ObjPrioPtr() : savedObjPrio;
+        out.vitaGLShiftedHp = bw.CenterHpMaskPtr();
+    }
+#endif
     return true;
 }
 template <class B> static bool BattleRender(B&, WideImage&, long) { return false; }
@@ -8067,7 +8093,7 @@ int main(int argc, char** argv)
         Scene scene;
         WideImage wide;
         bool battleRender = false; // the widened battle picture is still to be made (BattleRender)
-        std::vector<uint8_t> flags[2], edgeFlat[2];
+        std::vector<uint8_t> flags[2], edgeFlat[2], objPrioCopy;
         std::vector<uint32_t> edge[2], widePixels;
         std::vector<uint16_t> edgeBlend[2];
 
@@ -8095,6 +8121,13 @@ int main(int argc, char** argv)
                 widePixels.assign(wide.pixels, wide.pixels + (size_t)wide.w * wide.h);
                 wide.pixels = widePixels.data();
             }
+#ifdef __vita__
+            if (wide.vitaGL && wide.vitaGLLayered && !wide.placed && wide.vitaGLObjPrio)
+            {
+                objPrioCopy.assign(wide.vitaGLObjPrio, wide.vitaGLObjPrio + 256 * 192);
+                wide.vitaGLObjPrio = objPrioCopy.data();
+            }
+#endif
         }
         // For a picture shown a frame later still (`ahead`): by then the emulation has drawn
         // over both framebuffers and the widescreen picture's memory, so copies of all of it.
@@ -10662,18 +10695,34 @@ int main(int argc, char** argv)
         // output. It is drawn at the size of the picture, up to 1440 lines.
         static int wideFrames = 0;
 #ifdef __vita__
-        const auto sceneGpuAllowed = [&]() {
+        const auto sceneGpuAllowed = [&](bool transparentBg) {
             const auto& engine = nds->GPU.GPU2D_A;
             const u32 disp = engine.DispCnt;
             const u16 blend = engine.BlendCnt;
-            const bool blendWith3D = ((blend >> 6) & 3u) == 1u && (blend & 0x0100u) &&
-                (blend & 0x001Eu) && engine.EVB > 0;
-            return ((disp >> 16) & 3u) == 1u && (disp & 0x108u) == 0x108u &&
-                !(nds->GPU.GPU3D.RenderDispCnt & (1u << 14)) &&
-                !blendWith3D && !(engine.CaptureCnt & (1u << 31));
+            const bool blendWith3D = (((blend >> 6) & 3u) == 1u) && (
+                (((blend & 0x0100u) != 0u) && ((blend & 0x001Eu) != 0u) && engine.EVB > 0) ||
+                (((blend & 0x0001u) != 0u) && ((blend & 0x3E00u) != 0u) && engine.EVB > 0 && engine.EVA < 16));
+            if (((disp >> 16) & 3u) != 1u || (disp & 0x108u) != 0x108u) return false;
+            if ((nds->GPU.GPU3D.RenderDispCnt & (1u << 14)) || blendWith3D || (engine.CaptureCnt & (1u << 31))) return false;
+            if (transparentBg)
+            {
+                const u32 clearAlpha = (nds->GPU.GPU3D.RenderClearAttr1 >> 16) & 0x1Fu;
+                if (clearAlpha != 0u && clearAlpha != 31u) return false;
+                if (disp & 0xE000u)
+                {
+                    if ((disp & (1u << 13)) && !(engine.WinCnt[0] & 1u)) return false;
+                    if ((disp & (1u << 14)) && !(engine.WinCnt[1] & 1u)) return false;
+                    if ((disp & (1u << 15)) && !(engine.WinCnt[3] & 1u)) return false;
+                    if (!(engine.WinCnt[2] & 1u)) return false;
+                }
+            }
+            return true;
         };
-        const bool sceneGpu3d = merged && !singleView() && cfg.wide && !opt.noWide && !opt.headless &&
-            !opt.lockstep && melonDS::VitaGLWide::IsEnabled() &&
+        const bool vitaGlReadyBase = merged && !singleView() && cfg.wide && !opt.noWide && !opt.headless &&
+            !opt.lockstep && melonDS::VitaGLWide::IsEnabled();
+        const bool bagGpu3d = vitaGlReadyBase && !fieldActive() && menuReturn <= 0 && !scene.edgeFill && appActive("Bag");
+        const bool battleGpu3d = vitaGlReadyBase && scene.edgeFill && std::strncmp(scene.name, "battle", 6) == 0;
+        const bool sceneGpu3d = vitaGlReadyBase &&
             !fieldActive() && menuReturn <= 0 && !scene.edgeFill &&
             std::strncmp(scene.name, "battle", 6) != 0 &&
             (appActive("TitleScreen") || appActive("IntroMovie") || appActive("ChooseStarter") ||
@@ -10683,6 +10732,7 @@ int main(int argc, char** argv)
         static bool wasSceneGpu = false;
         if (sceneGpu3d != wasSceneGpu) wideFrames = 0;
         wasSceneGpu = sceneGpu3d;
+        const bool layeredGpu3d = bagGpu3d || battleGpu3d;
 #endif
         {
             int ww = opt.headless && opt.composeW ? opt.composeW : outW, wh = opt.headless && opt.composeH ? opt.composeH : outH;
@@ -10816,7 +10866,7 @@ int main(int argc, char** argv)
                 (fieldActive() || menuReturn > 0 || battleNeedsWide || (singleView() && singleFieldFrame && rc_current_frame() - singleFieldFrame < 20)));
             float worldViewWidth = view.width;
 #ifdef __vita__
-            if (sceneGpu3d)
+            if (sceneGpu3d || layeredGpu3d)
             {
                 wantWide = true;
                 worldViewWidth = 256.0f;
@@ -10838,6 +10888,38 @@ int main(int argc, char** argv)
         auto takeWideImage = [&]() {
             wideImage = WideImage();
             battleRenderLater = false;
+#ifdef __vita__
+            auto attachLayeredVitaGL = [&](WideImage& dstImg, int screenIdx) {
+                const auto& unit = nds->GPU.GPU2D_A;
+                const u32 disp = unit.DispCnt;
+                const uint8_t bg0Prio = (uint8_t)(unit.BGCnt[0] & 3u);
+                uint8_t fgBgMask = 0;
+                for (int b = 1; b <= 3; b++)
+                    if ((disp & (0x100u << b)) && ((unit.BGCnt[b] & 3u) < bg0Prio))
+                        fgBgMask |= (uint8_t)(1u << b);
+                int mode = (unit.MasterBrightness >> 14) & 3, f = std::min(16, unit.MasterBrightness & 0x1F);
+                if ((mode != 1 && mode != 2) || !f)
+                {
+                    int effect = (unit.BlendCnt >> 6) & 3;
+                    if ((unit.BlendCnt & 1) && effect >= 2)
+                    {
+                        mode = effect == 2 ? 1 : 2;
+                        f = std::min<int>(16, unit.EVY);
+                    }
+                    else
+                        mode = 0;
+                }
+                dstImg.vitaGL = true;
+                dstImg.vitaGLLayered = true;
+                dstImg.vitaGLScreen = screenIdx;
+                dstImg.vitaGLSerial = melonDS::Wide.FrontSerial;
+                dstImg.fadeMode = mode;
+                dstImg.fade = f;
+                dstImg.vitaGLBg0Prio = bg0Prio;
+                dstImg.vitaGLFgBgMask = fgBgMask;
+                dstImg.vitaGLObjPrio = static_cast<GPU2D::SoftRenderer&>(nds->GPU.GetRenderer2D()).ObjPrio[0];
+            };
+#endif
             // A battle on a wide view: the screen widened (battlewide.h) instead of the bars.
             if (scene.edgeFill && cfg.wide && !opt.noWide)
             {
@@ -10859,12 +10941,23 @@ int main(int argc, char** argv)
                     {
                         scene.wide = true;
                         battleRenderLater = true;
+#ifdef __vita__
+                        if (battleGpu3d && tu == 0 && wideFrames >= 1 && melonDS::Wide.FrontVitaGL && sceneGpuAllowed(true))
+                            attachLayeredVitaGL(wideImage, -1);
+#endif
                         return;
                     }
                 }
                 else if (vw >= 300 && battleWide.Build(*nds, topImage, extend, &world, vw, wideImage, tu))
                 {
                     scene.wide = true;
+#ifdef __vita__
+                    if (battleGpu3d && tu == 0 && wideFrames >= 1 && melonDS::Wide.FrontVitaGL && sceneGpuAllowed(true))
+                    {
+                        attachLayeredVitaGL(wideImage, -1);
+                        wideImage.vitaGLShiftedHp = battleWide.CenterHpMaskPtr();
+                    }
+#endif
                     return;
                 }
             }
@@ -10878,7 +10971,7 @@ int main(int argc, char** argv)
             const bool show3D = ((dispA >> 16) & 3) == 1 && (dispA & (1 << 8)) && (dispA & (1 << 3));
             const auto& wideUnit = topUnitOf() == 0
 #ifdef __vita__
-                || sceneGpu3d
+                || sceneGpu3d || bagGpu3d
 #endif
                 ? nds->GPU.GPU2D_A : nds->GPU.GPU2D_B;
             // (But while the screen is wholly white or black, the picture is kept: the fade below
@@ -10917,9 +11010,16 @@ int main(int argc, char** argv)
                 wideImage.fadeMode = mode;
                 wideImage.fade = f;
 #ifdef __vita__
-                if (sceneGpu3d)
+                if (bagGpu3d || battleGpu3d)
                 {
-                    if (wideImage.vitaGL && sceneGpuAllowed())
+                    if (wideImage.vitaGL && sceneGpuAllowed(true))
+                        attachLayeredVitaGL(wideImage, topUnitOf() == 0 ? 0 : 1);
+                    else
+                        wideImage = WideImage();
+                }
+                else if (sceneGpu3d)
+                {
+                    if (wideImage.vitaGL && sceneGpuAllowed(false))
                         wideImage.vitaGLScreen = topUnitOf() == 0 ? 0 : 1;
                     else
                         wideImage = WideImage();
@@ -11963,18 +12063,22 @@ int main(int argc, char** argv)
             bool engAVisible = false;
             for (const Element& el : scene.items)
                 if (el.screen == engAScreen) { engAVisible = true; break; }
-            const bool sceneReplacesNow = sceneGpu3d && sceneGpuAllowed() && wideFrames >= 1 &&
+            const bool sceneReplacesNow = sceneGpu3d && sceneGpuAllowed(false) && wideFrames >= 1 &&
+                melonDS::Wide.FrontVitaGL && engAVisible;
+            const bool battleReplacesNow = battleGpu3d && sceneGpuAllowed(true) && wideFrames >= 1 &&
+                melonDS::Wide.FrontVitaGL && topUnit == 0;
+            const bool bagReplacesNow = bagGpu3d && sceneGpuAllowed(true) && wideFrames >= 1 &&
                 melonDS::Wide.FrontVitaGL && engAVisible;
             const bool softKeepWide = !opt.headless && !opt.lockstep && merged && !singleView() &&
-                !menu.open && !appBottomNow && std::strncmp(scene.name, "battle", 6) != 0 && !scene.edgeFill;
-            if (wideReplacesNow || sceneReplacesNow)
+                !menu.open && !appBottomNow && std::strncmp(scene.name, "battle", 6) != 0 && !scene.edgeFill && !bagGpu3d;
+            if (wideReplacesNow || sceneReplacesNow || battleReplacesNow || bagReplacesNow)
             {
                 if (wideSteadyFrames < 4) wideSteadyFrames++;
             }
             else if (vitaGlActive && softKeepWide && wideSteadyFrames >= 2)
             {
                 // 1-2 frame grace against transient fieldNow/scene.wide/show3D/FrontVitaGL flickers
-                // on overworld zone crossings (drops immediately on battle/menu/subscreen entry).
+                // on overworld zone crossings (drops immediately on battle/bag/menu/subscreen entry).
                 wideSteadyFrames--;
             }
             else
@@ -11982,6 +12086,7 @@ int main(int argc, char** argv)
                 wideSteadyFrames = 0;
             }
             rc_wide_replaces_ds3d = vitaGlActive ? (wideSteadyFrames >= 1) : (wideSteadyFrames >= 2);
+            melonDS::rc_wide_3d_transparent = rc_wide_replaces_ds3d && (battleReplacesNow || bagReplacesNow);
             static int topHiddenSteady = 0;
             bool topItemUsed = (scene.bgScreen == 0) || scene.wide || scene.edgeFill;
             for (const Element& el : scene.items)

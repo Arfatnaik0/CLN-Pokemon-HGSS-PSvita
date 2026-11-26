@@ -404,7 +404,7 @@ static const char* kFragOpaqueCg =
     "  float3 rgb = (v_uv.w > 1.5) ? v_color.rgb :\n"
     "               ((v_uv.w > 0.5) ? lerp(v_color.rgb, tc.rgb, tc.a) : (tc.rgb * v_color.rgb));\n"
     "  rgb = lerp(rgb, u_fogColor.rgb, v_uv.z);\n"
-    "  return float4(rgb * u_fade.rgb, 1.0);\n"
+    "  return float4(rgb * u_fade.rgb + u_fade.aaa, 1.0);\n"
     "}\n";
 
 static const char* kFragAlphaCg =
@@ -424,7 +424,7 @@ static const char* kFragAlphaCg =
     "  float a = (isUntex > 0.5 || isDecal > 0.5) ? v_color.a : (tc.a * v_color.a);\n"
     "  if (a <= u_alphaRange.x || a > u_alphaRange.y) discard;\n"
     "  rgb = lerp(rgb, u_fogColor.rgb, v_uv.z);\n"
-    "  return float4(rgb * u_fade.rgb, a);\n"
+    "  return float4(rgb * u_fade.rgb + u_fade.aaa, a);\n"
     "}\n";
 
 GLuint CompileCgShader(GLenum type, const char* src, const char* tag)
@@ -1172,11 +1172,11 @@ u64 FrontSerial()
 }
 
 bool RenderScene(int vx, int vy, int vw, int vh, int outW, int outH, float fadeK, u64 targetSerial,
-                 int clipX, int clipY, int clipW, int clipH)
+                 int clipX, int clipY, int clipW, int clipH, bool preserveBg, float whiteK)
 {
 #ifndef __vita__
     (void)vx; (void)vy; (void)vw; (void)vh; (void)outW; (void)outH; (void)fadeK; (void)targetSerial;
-    (void)clipX; (void)clipY; (void)clipW; (void)clipH;
+    (void)clipX; (void)clipY; (void)clipW; (void)clipH; (void)preserveBg; (void)whiteK;
     return false;
 #else
     if (!g_enabled.load(std::memory_order_acquire) || vw <= 0 || vh <= 0) return false;
@@ -1266,10 +1266,17 @@ bool RenderScene(int vx, int vy, int vw, int vh, int outW, int outH, float fadeK
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     glDepthMask(GL_TRUE);
     glStencilMask(0xFF);
-    glClearColor(sc.clearColor[0] * fadeK, sc.clearColor[1] * fadeK, sc.clearColor[2] * fadeK, sc.clearColor[3]);
+    const bool keepUnderlyingBg = preserveBg && (sc.clearColor[3] == 0.0f);
+    const float fadeScale = fadeK * (1.0f - whiteK);
+    const float fadeAdd = whiteK;
+    glClearColor(sc.clearColor[0] * fadeScale + fadeAdd, sc.clearColor[1] * fadeScale + fadeAdd,
+                 sc.clearColor[2] * fadeScale + fadeAdd, sc.clearColor[3]);
     glClearDepthf(sc.clearDepthVal);
-    glClearStencil(sc.clearStencil);
-    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+    // When preserving an underlying 2D BG behind transparent ClearAlpha==0 (Battles/Bag),
+    // seed stencil bit 0x80 so translucent 3D polygons alpha-blend directly over BG3!
+    const u8 effClearStencil = keepUnderlyingBg ? 0x80u : sc.clearStencil;
+    glClearStencil(effClearStencil);
+    glClear((keepUnderlyingBg ? 0u : GL_COLOR_BUFFER_BIT) | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
 
     if (!sc.verts.empty() && !sc.batches.empty())
     {
@@ -1315,13 +1322,13 @@ bool RenderScene(int vx, int vy, int vw, int vh, int outW, int outH, float fadeK
             if (prog == g_gl.progOpaque)
             {
                 glUniform1i(g_gl.locOpTex, 0);
-                glUniform4f(g_gl.locOpFade, fadeK, fadeK, fadeK, 1.0f);
+                glUniform4f(g_gl.locOpFade, fadeScale, fadeScale, fadeScale, fadeAdd);
                 glUniform4f(g_gl.locOpFog, sc.fogColor[0], sc.fogColor[1], sc.fogColor[2], 1.0f);
             }
             else
             {
                 glUniform1i(g_gl.locAlTex, 0);
-                glUniform4f(g_gl.locAlFade, fadeK, fadeK, fadeK, 1.0f);
+                glUniform4f(g_gl.locAlFade, fadeScale, fadeScale, fadeScale, fadeAdd);
                 glUniform4f(g_gl.locAlFog, sc.fogColor[0], sc.fogColor[1], sc.fogColor[2], 1.0f);
             }
         };
@@ -1378,7 +1385,7 @@ bool RenderScene(int vx, int vy, int vw, int vh, int outW, int outH, float fadeK
                 const GLint ref = (GLint)(0x80u | b.polyId);
                 if (sc.blendEnabled)
                 {
-                    if (!(sc.clearStencil & 0x80u))
+                    if (!(effClearStencil & 0x80u))
                     {
                         if (curBlend) { glDisable(GL_BLEND); curBlend = false; }
                         glStencilFunc(GL_NOTEQUAL, ref, 0x80u);

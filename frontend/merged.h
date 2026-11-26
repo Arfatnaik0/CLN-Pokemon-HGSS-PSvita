@@ -1,4 +1,5 @@
 // Merged single-screen view.
+// Modified 2026 for the PS Vita single-screen port.
 //
 // The view is built from rectangles cut out of the two DS screens. Usually one
 // screen fills it and parts of the other are drawn over it, with chosen graphics
@@ -212,6 +213,12 @@ struct WideImage
     bool placed = false;
     bool vitaGL = false;
     int vitaGLScreen = -1; // DS screen to render into for a 4:3 VitaGL picture.
+    bool vitaGLLayered = false; // VitaGL 3D drawn over 2D BG (preserveBg=true), then foreground 2D/OBJ pass.
+    uint64_t vitaGLSerial = 0;  // VitaGL scene serial (separate from BattleWide pixels serial).
+    uint8_t vitaGLBg0Prio = 3;  // Engine A BG0 priority (0..3) for foreground overlay pass.
+    uint8_t vitaGLFgBgMask = 0; // Bitmask of BG1..3 (bits 1..3) with prio < BG0 prio.
+    const uint8_t* vitaGLObjPrio = nullptr;   // 256x192 Engine A ObjPrio for OBJ prio <= BG0 prio.
+    const uint8_t* vitaGLShiftedHp = nullptr; // Optional 256x192 BattleWide center HP-shift mask (bit0=erased, bit1=stamped).
     int baseX = 0;
     uint64_t serial = 0;
 };

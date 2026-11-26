@@ -1082,10 +1082,12 @@ u64 FrontSerial()
     return g_frontSerial.load(std::memory_order_acquire);
 }
 
-bool RenderScene(int vx, int vy, int vw, int vh, int outW, int outH, float fadeK, u64 targetSerial)
+bool RenderScene(int vx, int vy, int vw, int vh, int outW, int outH, float fadeK, u64 targetSerial,
+                 int clipX, int clipY, int clipW, int clipH)
 {
 #ifndef __vita__
     (void)vx; (void)vy; (void)vw; (void)vh; (void)outW; (void)outH; (void)fadeK; (void)targetSerial;
+    (void)clipX; (void)clipY; (void)clipW; (void)clipH;
     return false;
 #else
     if (!g_enabled.load(std::memory_order_acquire) || vw <= 0 || vh <= 0) return false;
@@ -1161,10 +1163,14 @@ bool RenderScene(int vx, int vy, int vw, int vh, int outW, int outH, float fadeK
         UploadPendingTextures(uploads, evicts, clearGl);
     }
 
-    // Setup 960x544 viewport & scissor (OpenGL origin is bottom-left)
+    // Setup viewport & scissor (OpenGL origin is bottom-left); optional clip rect crops sub-screen regions.
     const int glY = outH - (vy + vh);
     glViewport(vx, glY, vw, vh);
-    glScissor(vx, glY, vw, vh);
+    const int scX = clipW > 0 ? clipX : vx;
+    const int scY = clipH > 0 ? (outH - (clipY + clipH)) : glY;
+    const int scW = clipW > 0 ? clipW : vw;
+    const int scH = clipH > 0 ? clipH : vh;
+    glScissor(scX, scY, scW, scH);
     glEnable(GL_SCISSOR_TEST);
     glDisable(GL_CULL_FACE);
 

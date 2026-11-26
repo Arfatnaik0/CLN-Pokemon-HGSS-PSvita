@@ -122,7 +122,7 @@ public:
 
     // The two halves of Build. Grab returns false if the top screen is not a battle's (Render
     // must then not be called); the capture stays valid until the next Grab.
-    bool Grab(melonDS::NDS& nds, const ScreenImage& top, int extend, const WideImage* world, float viewWidth, int unitNum, bool keep)
+    bool Grab(melonDS::NDS& nds, const ScreenImage& top, int extend, const WideImage* world, float viewWidth, int unitNum, bool keep, bool sharePixels = false)
     {
         using namespace melonDS;
         Capture& C = Cap;
@@ -258,19 +258,21 @@ public:
             return true;
         }
         C.nds = nullptr;
-        if (C.pixelsCopy.size() != 256 * 192) C.pixelsCopy.resize(256 * 192);
+        if (!sharePixels && C.pixelsCopy.size() != 256 * 192) C.pixelsCopy.resize(256 * 192);
         if (C.flagsCopy.size() != 256 * 192) C.flagsCopy.resize(256 * 192);
         if (C.objPrioCopy.size() != 256 * 192) C.objPrioCopy.resize(256 * 192);
 #ifdef __vita__
-        // Keep Core 0 Grab() lean: copy pixels/objPrio directly via NEON memcpy instead of
-        // scanning 288 KB on Core 0; Core 2 handles row diffing and HP mask caching.
+        // Keep Core 0/2 Grab() lean: share immutable FrontBuffer pixels when pipelined at 1x
+        // (eliminates 196 KB serial memcpy every battle frame) and skip ObjPrio copy when
+        // both LayerFlags and OAM are unchanged.
         C.flagsChanged = !sameFlags;
         C.prevValid = previousCapture;
-        memcpy(C.pixelsCopy.data(), top.pixels, 256 * 192 * sizeof(uint32_t));
+        const bool sameOam = previousCapture && SameBlocks(C.oamCopy, renderer->OAMSnap[unitNum], 0x400);
+        if (!sharePixels) memcpy(C.pixelsCopy.data(), top.pixels, 256 * 192 * sizeof(uint32_t));
         if (!sameFlags) memcpy(C.flagsCopy.data(), top.flags, 256 * 192);
-        memcpy(C.objPrioCopy.data(), renderer->ObjPrio[unitNum], 256 * 192);
+        if (!sameFlags || !sameOam) memcpy(C.objPrioCopy.data(), renderer->ObjPrio[unitNum], 256 * 192);
 #else
-        memcpy(C.pixelsCopy.data(), top.pixels, 256 * 192 * sizeof(uint32_t));
+        if (!sharePixels) memcpy(C.pixelsCopy.data(), top.pixels, 256 * 192 * sizeof(uint32_t));
         memcpy(C.flagsCopy.data(), top.flags, 256 * 192);
         memcpy(C.objPrioCopy.data(), renderer->ObjPrio[unitNum], 256 * 192);
 #endif
@@ -278,7 +280,7 @@ public:
         memcpy(C.lineBlendCopy, renderer->LineBlend[unitNum], sizeof(C.lineBlendCopy));
         memcpy(C.palCopy, renderer->PalSnap[unitNum], sizeof(C.palCopy));
         memcpy(C.oamCopy, renderer->OAMSnap[unitNum], sizeof(C.oamCopy));
-        C.pixels = C.pixelsCopy.data();
+        C.pixels = sharePixels ? top.pixels : C.pixelsCopy.data();
         C.flags = C.flagsCopy.data();
         C.objPrio = C.objPrioCopy.data();
         C.lineScroll = C.lineScrollCopy;

@@ -436,6 +436,7 @@ melonDS::u64 rc_diag_slow_gxfifo = 0;
 melonDS::u64 rc_diag_slow_ldm = 0;
 melonDS::u64 rc_diag_slow_stm = 0;
 melonDS::u64 rc_diag_sync_loop = 0;
+melonDS::u32 rc_diag_sync_loop_last_pc = 0;
 }
 
 // The divider and square-root unit are on the ARM9 MMIO bus. Match the
@@ -1637,6 +1638,7 @@ void* rc_asm_c_alu_pc_s(melonDS::ARMv5* cpu, melonDS::u32 target)
 void* rc_asm_c_sync_loop(melonDS::ARMv5* cpu, melonDS::u32 pc, melonDS::u32 cend, melonDS::u32 kind)
 {
     rc_diag_sync_loop++;
+    rc_diag_sync_loop_last_pc = pc;
     rc_sync_loop(cpu, pc);
     const bool handled = melonDS::RecompLoop(cpu, pc, cend, static_cast<melonDS::RcLoop>(kind));
     if (!handled)

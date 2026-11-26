@@ -622,14 +622,24 @@ inline bool MergedParticleWeather(const ScreenImage& top)
     int runs = 0;
     for (int side = 0; side < 2; side++)
     {
+        const int xBase = side ? 240 : 0;
         bool prev = false;
         for (int y = 0; y < 192; y++)
         {
+            const uint8_t* row = top.flags + y * 256 + xBase;
+            uint32_t w0, w1, w2, w3;
+            memcpy(&w0, row + 0, 4);
+            memcpy(&w1, row + 4, 4);
+            memcpy(&w2, row + 8, 4);
+            memcpy(&w3, row + 12, 4);
             bool obj = false;
-            for (int k = 0; k < 16 && !obj; k++)
+            // LayerClass(f) == LAYER_OBJ requires bit 7 or bit 4 set (0x90 mask).
+            if (__builtin_expect(((w0 | w1 | w2 | w3) & 0x90909090u) != 0u, 0))
             {
-                const int x = side ? 255 - k : k;
-                if (LayerClass(top.flags[y * 256 + x]) == LAYER_OBJ) obj = true;
+                for (int k = 0; k < 16; k++)
+                {
+                    if (LayerClass(row[k]) == LAYER_OBJ) { obj = true; break; }
+                }
             }
             if (obj && !prev && ++runs >= 4) return true;
             prev = obj;

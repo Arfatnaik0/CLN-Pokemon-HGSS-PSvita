@@ -683,15 +683,25 @@ static constexpr u8 kFast1Param[256] = {
     1,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, // 0x60 (0x60)
 };
 
-// Same as kFast1Param except 0x10/0x13/0x14 are excluded so Core 0 tracks matrix stack state.
-static constexpr u8 kShadowFast1Param[256] = {
-    0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, // 0x00
-    0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, // 0x10 (track 0x10..0x14 on Core 0)
-    1,1,1,0,1,1,1,1, 1,1,1,1,0,0,0,0, // 0x20 (0x20..0x22, 0x24..0x2B)
-    1,1,1,1,0,0,0,0, 0,0,0,0,0,0,0,0, // 0x30 (0x30..0x33)
-    1,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, // 0x40 (0x40)
-    1,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, // 0x50 (0x50)
-    1,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, // 0x60 (0x60)
+// Parameter count table for fast Core 0 shadow scanning in TrackShadowPackedBurst.
+// 0xFF marks matrix-stack (0x10..0x14) and test (0x70..0x72) opcodes that Core 0 must track.
+static constexpr u8 kShadowFastParams[256] = {
+    // 0x00
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    // 0x10 (0x10..0x14 tracked on Core 0)
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0, 16, 12, 16, 12, 9, 3, 3, 0, 0, 0,
+    // 0x20
+    1, 1, 1, 2, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0,
+    // 0x30
+    1, 1, 1, 1, 32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    // 0x40
+    1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    // 0x50
+    1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    // 0x60
+    1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    // 0x70 (0x70..0x72 tracked on Core 0)
+    0xFF, 0xFF, 0xFF, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
 };
 
 static inline void TrackShadowCmd(u8 cmd, u32 param) noexcept
@@ -796,13 +806,16 @@ static inline void TrackShadowPackedBurst(const u32* src, u32 count) noexcept
     auto& st = g_asyncGeom;
     for (u32 i = 0; i < count; i++)
     {
-        if (st.ShadowNumCmd == 0 && i + 4 < count)
+        if (st.ShadowNumCmd == 0)
         {
             const u32 packed = src[i];
-            if (kShadowFast1Param[(u8)packed] & kShadowFast1Param[(u8)(packed >> 8)] &
-                kShadowFast1Param[(u8)(packed >> 16)] & kShadowFast1Param[(u8)(packed >> 24)])
+            const u32 sum = (u32)kShadowFastParams[(u8)packed] +
+                            (u32)kShadowFastParams[(u8)(packed >> 8)] +
+                            (u32)kShadowFastParams[(u8)(packed >> 16)] +
+                            (u32)kShadowFastParams[(u8)(packed >> 24)];
+            if (__builtin_expect(sum < 0xFFu && i + sum < count, 1))
             {
-                i += 4;
+                i += sum;
                 continue;
             }
         }
@@ -4238,15 +4251,310 @@ void GPU3D::Run() noexcept
 void GPU3D::DrainAsyncBatch(u32 startIdx, u32 endIdx) noexcept
 {
     auto& st = g_asyncGeom;
+
+    // Drain any residual FIFO/PIPE/stall entries first so the direct path below sees an empty pipeline.
+    if (!FlushRequest && (!CmdPIPE.IsEmpty() || !CmdFIFO.IsEmpty() || !CmdStallQueue.IsEmpty() || !st.StallOverflow.empty()))
+        RunCore<true>();
+    if (!FlushRequest)
+        CycleCount = -0x1000000;
+
+    bool clipLoaded = false;
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+    int32x4_t cm0{}, cm1{}, cm2{}, cm3{};
+#endif
+    const bool hiddenSkipActive = HiddenSkipDSGeom && !InReplay;
+    const bool wideSkipActive = hiddenSkipActive || (WideSkipDSGeom && (Wide.Owner == this) && !InReplay);
+
+    auto copyWideVert = [](Vertex& d, const Vertex& s) noexcept {
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+        vst1q_s32(d.Position, vld1q_s32(s.Position));
+        vst1q_s32(d.Color, vld1q_s32(s.Color));
+#else
+        memcpy(&d, &s, 32);
+#endif
+    };
+
+    auto submitVertexFast = [&]() noexcept {
+        const u32 vIdx = VertexNumInPoly;
+        if (!hiddenSkipActive)
+        {
+            Vertex* vertextrans = &TempVertexBuffer[vIdx];
+
+            if (__builtin_expect(!clipLoaded || ClipMatrixDirty, 0))
+            {
+                UpdateClipMatrix();
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+                cm0 = vld1q_s32(&ClipMatrix[0]);
+                cm1 = vld1q_s32(&ClipMatrix[4]);
+                cm2 = vld1q_s32(&ClipMatrix[8]);
+                cm3 = vld1q_s32(&ClipMatrix[12]);
+#endif
+                clipLoaded = true;
+            }
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+            vst1q_s32(vertextrans->Position, NEON_Pos3MulMat4(CurVertex, cm0, cm1, cm2, cm3));
+#else
+            const s64 vx = (s64)CurVertex[0], vy = (s64)CurVertex[1], vz = (s64)CurVertex[2];
+            vertextrans->Position[0] = (vx*ClipMatrix[0] + vy*ClipMatrix[4] + vz*ClipMatrix[8] + ((s64)ClipMatrix[12] << 12)) >> 12;
+            vertextrans->Position[1] = (vx*ClipMatrix[1] + vy*ClipMatrix[5] + vz*ClipMatrix[9] + ((s64)ClipMatrix[13] << 12)) >> 12;
+            vertextrans->Position[2] = (vx*ClipMatrix[2] + vy*ClipMatrix[6] + vz*ClipMatrix[10] + ((s64)ClipMatrix[14] << 12)) >> 12;
+            vertextrans->Position[3] = (vx*ClipMatrix[3] + vy*ClipMatrix[7] + vz*ClipMatrix[11] + ((s64)ClipMatrix[15] << 12)) >> 12;
+#endif
+            vertextrans->Color[0] = (VertexColor[0] << 12) + 0xFFF;
+            vertextrans->Color[1] = (VertexColor[1] << 12) + 0xFFF;
+            vertextrans->Color[2] = (VertexColor[2] << 12) + 0xFFF;
+
+            if (__builtin_expect((TexParam >> 30) == 3, 0))
+            {
+                const s64 tx = (s64)CurVertex[0], ty = (s64)CurVertex[1], tz = (s64)CurVertex[2];
+                vertextrans->TexCoords[0] = ((tx*TexMatrix[0] + ty*TexMatrix[4] + tz*TexMatrix[8]) >> 24) + RawTexCoords[0];
+                vertextrans->TexCoords[1] = ((tx*TexMatrix[1] + ty*TexMatrix[5] + tz*TexMatrix[9]) >> 24) + RawTexCoords[1];
+            }
+            else
+            {
+                vertextrans->TexCoords[0] = TexCoords[0];
+                vertextrans->TexCoords[1] = TexCoords[1];
+            }
+            vertextrans->Clipped = false;
+        }
+
+        const u32 nextVIdx = vIdx + 1u;
+        VertexNum++;
+        VertexNumInPoly = nextVIdx;
+
+        auto emitPoly = [&]() noexcept {
+            if (wideSkipActive) SubmitPolygonWideSkip();
+            else SubmitPolygon();
+        };
+
+        switch (PolygonMode)
+        {
+        case 0:
+            if (nextVIdx == 3) { VertexNumInPoly = 0; emitPoly(); NumConsecutivePolygons++; }
+            break;
+        case 1:
+            if (nextVIdx == 4) { VertexNumInPoly = 0; emitPoly(); NumConsecutivePolygons++; }
+            break;
+        case 2:
+            if (NumConsecutivePolygons & 1)
+            {
+                if (!hiddenSkipActive)
+                {
+                    if (wideSkipActive)
+                    {
+                        Vertex tmp;
+                        copyWideVert(tmp, TempVertexBuffer[1]);
+                        copyWideVert(TempVertexBuffer[1], TempVertexBuffer[0]);
+                        copyWideVert(TempVertexBuffer[0], tmp);
+                    }
+                    else
+                    {
+                        Vertex tmp = TempVertexBuffer[1];
+                        TempVertexBuffer[1] = TempVertexBuffer[0];
+                        TempVertexBuffer[0] = tmp;
+                    }
+                }
+                VertexNumInPoly = 2;
+                emitPoly();
+                NumConsecutivePolygons++;
+                if (!hiddenSkipActive)
+                {
+                    if (wideSkipActive) copyWideVert(TempVertexBuffer[1], TempVertexBuffer[2]);
+                    else TempVertexBuffer[1] = TempVertexBuffer[2];
+                }
+            }
+            else if (nextVIdx == 3)
+            {
+                VertexNumInPoly = 2;
+                emitPoly();
+                NumConsecutivePolygons++;
+                if (!hiddenSkipActive)
+                {
+                    if (wideSkipActive)
+                    {
+                        copyWideVert(TempVertexBuffer[0], TempVertexBuffer[1]);
+                        copyWideVert(TempVertexBuffer[1], TempVertexBuffer[2]);
+                    }
+                    else
+                    {
+                        TempVertexBuffer[0] = TempVertexBuffer[1];
+                        TempVertexBuffer[1] = TempVertexBuffer[2];
+                    }
+                }
+            }
+            break;
+        case 3:
+            if (nextVIdx == 4)
+            {
+                if (!hiddenSkipActive)
+                {
+                    if (wideSkipActive)
+                    {
+                        Vertex tmp;
+                        copyWideVert(tmp, TempVertexBuffer[3]);
+                        copyWideVert(TempVertexBuffer[3], TempVertexBuffer[2]);
+                        copyWideVert(TempVertexBuffer[2], tmp);
+                    }
+                    else
+                    {
+                        Vertex tmp = TempVertexBuffer[3];
+                        TempVertexBuffer[3] = TempVertexBuffer[2];
+                        TempVertexBuffer[2] = tmp;
+                    }
+                }
+                VertexNumInPoly = 2;
+                emitPoly();
+                NumConsecutivePolygons++;
+                if (!hiddenSkipActive)
+                {
+                    if (wideSkipActive)
+                    {
+                        copyWideVert(TempVertexBuffer[0], TempVertexBuffer[3]);
+                        copyWideVert(TempVertexBuffer[1], TempVertexBuffer[2]);
+                    }
+                    else
+                    {
+                        TempVertexBuffer[0] = TempVertexBuffer[3];
+                        TempVertexBuffer[1] = TempVertexBuffer[2];
+                    }
+                }
+            }
+            break;
+        }
+    };
+
+    auto execDirect = [&](u8 cmd, u32 param) noexcept {
+        if (__builtin_expect(FlushRequest != 0, 0))
+        {
+            CmdFIFOEntry entry;
+            entry.Command = cmd;
+            entry.Param = param;
+            CmdFIFOWriteAsync(entry);
+            return;
+        }
+        switch (cmd)
+        {
+        case 0x22: // TEXCOORD (~41% of commands)
+            ExecParamCount = 0;
+            RawTexCoords[0] = (s16)(param & 0xFFFF);
+            RawTexCoords[1] = (s16)(param >> 16);
+            if (__builtin_expect((TexParam >> 30) == 1, 0))
+            {
+                TexCoords[0] = (RawTexCoords[0]*TexMatrix[0] + RawTexCoords[1]*TexMatrix[4] + TexMatrix[8] + TexMatrix[12]) >> 12;
+                TexCoords[1] = (RawTexCoords[0]*TexMatrix[1] + RawTexCoords[1]*TexMatrix[5] + TexMatrix[9] + TexMatrix[13]) >> 12;
+            }
+            else
+            {
+                TexCoords[0] = RawTexCoords[0];
+                TexCoords[1] = RawTexCoords[1];
+            }
+            break;
+        case 0x25: // VTX_XY
+            ExecParamCount = 0;
+            CurVertex[0] = (s16)(param & 0xFFFF);
+            CurVertex[1] = (s16)(param >> 16);
+            submitVertexFast();
+            break;
+        case 0x26: // VTX_XZ
+            ExecParamCount = 0;
+            CurVertex[0] = (s16)(param & 0xFFFF);
+            CurVertex[2] = (s16)(param >> 16);
+            submitVertexFast();
+            break;
+        case 0x27: // VTX_YZ
+            ExecParamCount = 0;
+            CurVertex[1] = (s16)(param & 0xFFFF);
+            CurVertex[2] = (s16)(param >> 16);
+            submitVertexFast();
+            break;
+        case 0x24: // VTX_10
+            ExecParamCount = 0;
+            CurVertex[0] = (s16)((param & 0x000003FF) << 6);
+            CurVertex[1] = (s16)((param & 0x000FFC00) >> 4);
+            CurVertex[2] = (s16)((param & 0x3FF00000) >> 14);
+            submitVertexFast();
+            break;
+        case 0x28: // VTX_DIFF
+            ExecParamCount = 0;
+            CurVertex[0] += (s16)((param & 0x000003FF) << 6) >> 6;
+            CurVertex[1] += (s16)((param & 0x000FFC00) >> 4) >> 6;
+            CurVertex[2] += (s16)((param & 0x3FF00000) >> 14) >> 6;
+            submitVertexFast();
+            break;
+        case 0x21: // NORMAL
+            ExecParamCount = 0;
+            Normal[0] = (s16)((param & 0x000003FF) << 6) >> 6;
+            Normal[1] = (s16)((param & 0x000FFC00) >> 4) >> 6;
+            Normal[2] = (s16)((param & 0x3FF00000) >> 14) >> 6;
+            CalculateLighting();
+            break;
+        case 0x20: // COLOR
+            ExecParamCount = 0;
+            VertexColor[0] = param & 0x1F;
+            VertexColor[1] = (param >> 5) & 0x1F;
+            VertexColor[2] = (param >> 10) & 0x1F;
+            break;
+        case 0x23: // VTX_16
+            if (ExecParamCount && ExecCommand != 0xFF && ExecCommand != 0x23)
+                ExecParamCount = 0;
+            ExecCommand = 0x23;
+            if (ExecParamCount == 0)
+            {
+                ExecParams[0] = param;
+                ExecParamCount = 1;
+            }
+            else
+            {
+                ExecParamCount = 0;
+                CurVertex[0] = (s16)(ExecParams[0] & 0xFFFF);
+                CurVertex[1] = (s16)(ExecParams[0] >> 16);
+                CurVertex[2] = (s16)(param & 0xFFFF);
+                submitVertexFast();
+            }
+            break;
+        case 0x29: // POLYGON_ATTR
+            ExecParamCount = 0;
+            PolygonAttr = param;
+            break;
+        case 0x2A: // TEXIMAGE_PARAM
+            ExecParamCount = 0;
+            TexParam = param;
+            break;
+        case 0x2B: // PLTT_BASE
+            ExecParamCount = 0;
+            TexPalette = param & 0x1FFF;
+            break;
+        case 0x40: // BEGIN_VTXS
+            ExecParamCount = 0;
+            PolygonMode = param & 0x3;
+            VertexNum = 0;
+            VertexNumInPoly = 0;
+            NumConsecutivePolygons = 0;
+            LastStripPolygon = NULL;
+            CurPolygonAttr = PolygonAttr;
+            break;
+        case 0x41: // END_VTXS
+        case 0x00: // NOP
+            ExecParamCount = 0;
+            break;
+        default:
+            if (__builtin_expect((u32)(cmd - 0x11u) <= 1u, 0)) NumPushPopCommands++;
+            else if (__builtin_expect((u32)(cmd - 0x70u) <= 2u, 0)) NumTestCommands++;
+            {
+                CmdFIFOEntry entry;
+                entry.Command = cmd;
+                entry.Param = param;
+                ExecuteCommandEntry(entry);
+            }
+            if (ClipMatrixDirty) clipLoaded = false;
+            break;
+        }
+    };
+
     u32 numCmd = NumCommands;
     u32 curCmd = CurCommand;
     u32 pCnt = ParamCount;
     u32 totP = TotalParams;
-
-    auto flushIfFull = [&]() noexcept {
-        if (!FlushRequest && CmdFIFO.Level() >= 192u)
-            RunCore<true>();
-    };
 
     for (u32 pos = startIdx; pos != endIdx; pos++)
     {
@@ -4258,6 +4566,32 @@ void GPU3D::DrainAsyncBatch(u32 startIdx, u32 endIdx) noexcept
         {
             if (numCmd == 0)
             {
+                if (__builtin_expect(!FlushRequest && (u32)(endIdx - pos) >= 5u, 1))
+                {
+                    const u8 c0 = (u8)val;
+                    const u8 c1 = (u8)(val >> 8);
+                    const u8 c2 = (u8)(val >> 16);
+                    const u8 c3 = (u8)(val >> 24);
+                    if (kFast1Param[c0] & kFast1Param[c1] & kFast1Param[c2] & kFast1Param[c3])
+                    {
+                        const u32 s1 = (pos + 1u) & AsyncGeomState::kRingMask;
+                        const u32 s2 = (pos + 2u) & AsyncGeomState::kRingMask;
+                        const u32 s3 = (pos + 3u) & AsyncGeomState::kRingMask;
+                        const u32 s4 = (pos + 4u) & AsyncGeomState::kRingMask;
+                        if (__builtin_expect(st.Tag[s1] == AsyncGeomState::kTagFifoWord &&
+                                             st.Tag[s2] == AsyncGeomState::kTagFifoWord &&
+                                             st.Tag[s3] == AsyncGeomState::kTagFifoWord &&
+                                             st.Tag[s4] == AsyncGeomState::kTagFifoWord, 1))
+                        {
+                            const u8 cmds[4] = { c0, c1, c2, c3 };
+                            const u32 vals[4] = { st.Val[s1], st.Val[s2], st.Val[s3], st.Val[s4] };
+                            for (int k = 0; k < 4; k++)
+                                execDirect(cmds[k], vals[k]);
+                            pos += 4u;
+                            continue;
+                        }
+                    }
+                }
                 numCmd = 4;
                 curCmd = val;
                 pCnt = 0;
@@ -4271,13 +4605,7 @@ void GPU3D::DrainAsyncBatch(u32 startIdx, u32 endIdx) noexcept
                 {
                     const u8 cmd = curCmd & 0xFF;
                     if (__builtin_expect(cmd != 0, 1))
-                    {
-                        CmdFIFOEntry entry;
-                        entry.Command = cmd;
-                        entry.Param = val;
-                        CmdFIFOWriteAsync(entry);
-                        flushIfFull();
-                    }
+                        execDirect(cmd, val);
                     continue;
                 }
             }
@@ -4286,13 +4614,7 @@ void GPU3D::DrainAsyncBatch(u32 startIdx, u32 endIdx) noexcept
             {
                 const u8 cmd = curCmd & 0xFF;
                 if (cmd || (numCmd == 4 && curCmd == 0))
-                {
-                    CmdFIFOEntry entry;
-                    entry.Command = cmd;
-                    entry.Param = val;
-                    CmdFIFOWriteAsync(entry);
-                    flushIfFull();
-                }
+                    execDirect(cmd, val);
 
                 if (pCnt >= totP)
                 {
@@ -4308,15 +4630,11 @@ void GPU3D::DrainAsyncBatch(u32 startIdx, u32 endIdx) noexcept
         }
         else if (tag <= AsyncGeomState::kTagDirectNop)
         {
-            CmdFIFOEntry entry;
-            entry.Command = (tag == AsyncGeomState::kTagDirectNop) ? 0u : (u8)tag;
-            entry.Param = val;
-            CmdFIFOWriteAsync(entry);
-            flushIfFull();
+            const u8 cmd = (tag == AsyncGeomState::kTagDirectNop) ? 0u : (u8)tag;
+            execDirect(cmd, val);
         }
         else if (tag == AsyncGeomState::kTagGxStatReset)
         {
-            if (!FlushRequest) RunCore<true>();
             if (val & 0x8000u)
             {
                 GXStat &= ~0x8000u;
@@ -4332,7 +4650,17 @@ void GPU3D::DrainAsyncBatch(u32 startIdx, u32 endIdx) noexcept
     TotalParams = totP;
 
     if (!FlushRequest)
-        RunCore<true>();
+    {
+        CycleCount = 0;
+        VertexPipeline = 0;
+        NormalPipeline = 0;
+        PolygonPipeline = 0;
+        VertexSlotCounter = 0;
+        VertexSlotsFree = 1;
+        GXStat &= ~(1u << 27);
+        if (NumPushPopCommands == 0) GXStat &= ~(1u << 14);
+        if (NumTestCommands == 0)    GXStat &= ~(1u << 0);
+    }
 }
 
 

@@ -910,6 +910,76 @@ bool RecompLoop(ARMv5* cpu, u32 pc, u32 end, RcLoop kind)
         }
 }
 
+// Signature-verified HLE for NitroSDK ds_protect self-modifying wrappers.
+// Eliminates 105-154 ms transition stalls caused by interpreting ~1.5M self-decrypting
+// instructions on every door/route/menu/battle overlay load while preserving exact ABI.
+static bool TryHandleDSProtect(ARMv5* cpu, u32 addr, bool thumb, u32& retVal)
+{
+    if (__builtin_expect(thumb || dsProtectSec == ~0u || addr < dsProtectBase || addr >= dsProtectEnd, 1))
+        return false;
+    const u32 off = addr - dsProtectBase;
+    u32 val = 0;
+    bool checkCallback = false;
+    switch (off)
+    {
+    case 0x410u: // DSProt_DetectFlashcart
+    case 0x500u: // DSProt_DetectEmulator
+    case 0x5F0u: // DSProt_DetectDummy
+        val = 0u;
+        break;
+    case 0x488u: // DSProt_DetectNotFlashcart
+    case 0x578u: // DSProt_DetectNotEmulator
+    case 0x668u: // DSProt_DetectNotDummy
+        val = 1u;
+        checkCallback = true;
+        break;
+    default:
+        return false;
+    }
+    const u8* ram = cpu->NDS.MainRAM;
+    const u32 mask = cpu->NDS.MainRAMMask;
+    if (!ram || addr < kMainBase || addr + 16u > kMainBase + mask + 1u)
+        return false;
+    const u32 ramOff = addr & mask;
+    u32 w0, w1, w2, w3;
+    memcpy(&w0, ram + ramOff + 0u, 4);
+    memcpy(&w1, ram + ramOff + 4u, 4);
+    memcpy(&w2, ram + ramOff + 8u, 4);
+    memcpy(&w3, ram + ramOff + 12u, 4);
+    if (w0 != 0xE92D00F0u || w1 != 0xE92D000Fu || w2 != 0xE8BD00F0u || w3 != 0xE59F1060u)
+        return false;
+    // Only shortcut when HW_WIFI_MAC_ADDR (0x027FFCF4) holds a valid non-zero, non-NO$GBA MAC.
+    const u8* mac = ram + (0x027FFCF4u & mask);
+    if ((mac[0] | mac[1] | mac[2] | mac[3] | mac[4] | mac[5]) == 0u)
+        return false;
+    if (mac[0] == 0x00 && mac[1] == 0x09 && mac[2] == 0xBF &&
+        mac[3] == 0x00 && mac[4] == 0x00 && mac[5] == 0x31)
+        return false;
+    if (checkCallback && cpu->R[0] != 0u)
+    {
+        const u32 cb = cpu->R[0];
+        const u32 cbAddr = cb & ~1u;
+        if (cbAddr < kMainBase || cbAddr + 4u > kMainBase + mask + 1u)
+            return false;
+        if (cb & 1u)
+        {
+            u16 ins = 0;
+            memcpy(&ins, ram + (cbAddr & mask), 2);
+            if (ins != 0x4770u) // Thumb bx lr
+                return false;
+        }
+        else
+        {
+            u32 ins = 0;
+            memcpy(&ins, ram + (cbAddr & mask), 4);
+            if (ins != 0xE12FFF1Eu) // ARM bx lr
+                return false;
+        }
+    }
+    retVal = val;
+    return true;
+}
+
 // Called by the core's ARM9 loop in place of interpreting one instruction.
 // Returns false if there is no recompiled code for the current PC.
 bool RecompRun(ARMv5* cpu)
@@ -970,6 +1040,17 @@ bool RecompRun(ARMv5* cpu)
         u32 id = *slot;
         if (__builtin_expect(!id || (bool)rc_chunks[id - 1].thumb != thumb, 0))
         {
+            u32 dspRet = 0;
+            if (__builtin_expect(TryHandleDSProtect(cpu, addr, thumb, dspRet), 0))
+            {
+                if (dsProtectSec < rc_num_sections) rc_section_last_frame[dsProtectSec] = curFrame;
+                cpu->R[0] = dspRet;
+                cpu->JumpTo(cpu->R[14]);
+                cpu->NDS.ARM9Timestamp += 32u;
+                ran = true;
+                stop = cpu->StopExecution;
+                continue;
+            }
             const u32 key = addr | (u32)thumb;
             NoChunk& known = NoChunkSlot(key);
             if (known.addr == key && known.epoch == rc_code_inval_epoch && known.until >= curFrame)
@@ -1018,6 +1099,17 @@ bool RecompRun(ARMv5* cpu)
                     id = Miss(cpu, addr, thumb);
                     if (!id)
                     {
+                        u32 dspRet = 0;
+                        if (__builtin_expect(TryHandleDSProtect(cpu, addr, thumb, dspRet), 0))
+                        {
+                            if (dsProtectSec < rc_num_sections) rc_section_last_frame[dsProtectSec] = curFrame;
+                            cpu->R[0] = dspRet;
+                            cpu->JumpTo(cpu->R[14]);
+                            cpu->NDS.ARM9Timestamp += 32u;
+                            ran = true;
+                            stop = cpu->StopExecution;
+                            continue;
+                        }
                         rc_stats.dispatches += localDispatches;
                         rc_stats.interpreted++;
                         return ran;
@@ -1047,6 +1139,17 @@ bool RecompRun(ARMv5* cpu)
                     id = Miss(cpu, addr, thumb);
                     if (!id)
                     {
+                        u32 dspRet = 0;
+                        if (__builtin_expect(TryHandleDSProtect(cpu, addr, thumb, dspRet), 0))
+                        {
+                            if (dsProtectSec < rc_num_sections) rc_section_last_frame[dsProtectSec] = curFrame;
+                            cpu->R[0] = dspRet;
+                            cpu->JumpTo(cpu->R[14]);
+                            cpu->NDS.ARM9Timestamp += 32u;
+                            ran = true;
+                            stop = cpu->StopExecution;
+                            continue;
+                        }
                         rc_stats.dispatches += localDispatches;
                         rc_stats.interpreted++;
                         return ran;
@@ -1410,14 +1513,28 @@ extern "C" void* rc_asm_resolve_pc(ARMv5* cpu, u32 target_thumb)
     return host_pc;
 }
 
+#ifdef __vita__
 extern "C" void* rc_asm_c_lookup(ARMv5* cpu, u32 target_thumb)
 {
     rc_asm_ind_miss_count++;
     if (void* host_pc = rc_asm_resolve_pc(cpu, target_thumb))
         return host_pc;
+    u32 dspRet = 0;
+    if (__builtin_expect(melonDS::TryHandleDSProtect(cpu, target_thumb & ~1u, (target_thumb & 1u) != 0, dspRet), 0))
+    {
+        if (dsProtectSec < rc_num_sections) rc_section_last_frame[dsProtectSec] = rc_frame;
+        cpu->R[0] = dspRet;
+        cpu->RcLeft -= 32;
+        const u32 retTarget = cpu->R[14];
+        if (void* host_pc = rc_asm_resolve_pc(cpu, retTarget))
+            return host_pc;
+        rc_asm_c_exit_at(cpu, retTarget & ~1u, retTarget & 1u);
+        return nullptr;
+    }
     rc_asm_c_exit_at(cpu, target_thumb & ~1u, target_thumb & 1u);
     return nullptr;
 }
+#endif
 
 extern "C" u32 rc_asm_c_send32_gxfifo(ARMv5* cpu, const u32* ptr, u32 words)
 {

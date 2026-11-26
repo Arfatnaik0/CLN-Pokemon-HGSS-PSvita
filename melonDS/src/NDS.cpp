@@ -603,6 +603,15 @@ void NDS::Start()
     if (HLE7 && HLE7Enabled)
     {
         IPCFIFOCnt7 = 0x8000;
+        MacAddress mac = DEFAULT_MAC;
+        if (auto* fwMem = SPI.GetFirmwareMem())
+        {
+            const MacAddress& fwMac = fwMem->GetFirmware().GetHeader().MacAddr;
+            if ((fwMac[0] | fwMac[1] | fwMac[2] | fwMac[3] | fwMac[4] | fwMac[5]) != 0)
+                mac = fwMac;
+        }
+        for (u32 i = 0; i < 6; i++)
+            ARM7Write8(0x027FFCF4u + i, mac[i]);
         ARM7Write16(0x027FFCFA, 0x2082);
     }
 

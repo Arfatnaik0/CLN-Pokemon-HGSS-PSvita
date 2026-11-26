@@ -5,6 +5,7 @@ cmake-build-*/
 out/
 dist/
 target/
+vpk/
 local-output/
 user-output/
 

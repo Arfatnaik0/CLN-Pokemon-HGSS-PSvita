@@ -88,6 +88,7 @@ extern "C" melonDS::u64 rc_diag_slow_gxfifo;
 extern "C" melonDS::u64 rc_diag_slow_ldm;
 extern "C" melonDS::u64 rc_diag_slow_stm;
 extern "C" melonDS::u64 rc_diag_sync_loop;
+extern "C" melonDS::u32 rc_diag_sync_loop_last_pc;
 
 // Guard failure paths: run the real instruction through the interpreter and drop the stale section.
 void rc_bail_arm(melonDS::ARMv5* cpu, melonDS::u32 section);

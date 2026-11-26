@@ -1044,8 +1044,8 @@ rc_asm_hle_MI_Send32:
     ldr     r12, [r9, #OFF_R14]
     b       rc_asm_indirect_nof
 .L_s32_partial:
-    @ Partial-slice GXFIFO burst progress when 14 <= RcLeft <= cost (eliminates rc_asm_try_loop spills!)
-    cmp     r8, #14
+    @ Partial-slice GXFIFO burst progress when 1 <= RcLeft <= cost (prevents 1..13 trap into 0x020D4834!)
+    cmp     r8, #1
     bxlt    lr
     push    {r4-r7, r12, lr}        @ [sp,#16]=cost, [sp,#20]=fallback_lr (24B, 8B aligned)
     bl      .L_hle_resolve_src

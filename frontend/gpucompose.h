@@ -97,7 +97,13 @@ public:
             {
                 SDL_RenderFlush(R);
                 const float fadeK = wide->fadeMode == 2 ? (16 - wide->fade) / 16.0f : 1.0f;
-                if (melonDS::VitaGLWide::RenderScene(dst.x, dst.y, dst.w, dst.h, outW, outH, fadeK, wide->serial))
+                const bool cropped = (el.sx != 0 || el.sy != 0 || el.sw != 256 || el.sh != 192);
+                const int vpW = cropped ? (int)(256.0f * s * el.stretchX + 0.5f) : dst.w;
+                const int vpH = cropped ? (int)(192.0f * s + 0.5f) : dst.h;
+                const int vpX = cropped ? (dst.x - (int)(el.sx * s * el.stretchX + 0.5f)) : dst.x;
+                const int vpY = cropped ? (dst.y - (int)(el.sy * s + 0.5f)) : dst.y;
+                if (melonDS::VitaGLWide::RenderScene(vpX, vpY, vpW, vpH, outW, outH, fadeK, wide->serial,
+                                                     dst.x, dst.y, dst.w, dst.h))
                 {
                     if (wide->fadeMode == 1 && wide->fade)
                     {

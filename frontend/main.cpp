@@ -1160,13 +1160,51 @@ static void SetClock(NDS& nds, bool fixed)
 // instead of between frames. Without them (the shared code alone), Build as before. (Overloads
 // chosen by whether the calls compile: the int one is preferred where it does.)
 template <class B> static auto BattleGrab(B& bw, melonDS::NDS& nds, const ScreenImage& top, int extend, const WideImage* world,
-    float viewWidth, int unitNum, int) -> decltype(bw.Grab(nds, top, extend, world, viewWidth, unitNum, true))
+    float viewWidth, int unitNum, bool sharePixels, int) -> decltype(bw.Grab(nds, top, extend, world, viewWidth, unitNum, true, sharePixels))
 {
-    return bw.Grab(nds, top, extend, world, viewWidth, unitNum, true); // (a copy of what it needs)
+    return bw.Grab(nds, top, extend, world, viewWidth, unitNum, true, sharePixels);
 }
-template <class B> static bool BattleGrab(B&, melonDS::NDS&, const ScreenImage&, int, const WideImage*, float, int, long)
+template <class B> static bool BattleGrab(B&, melonDS::NDS&, const ScreenImage&, int, const WideImage*, float, int, bool, long)
 {
     return false;
+}
+
+// Normalize downloaded .dsv (DeSmuME 122-byte footer) and .duc (Action Replay 500/164-byte header)
+// save files into raw flash images in memory without mutating the file on disk.
+static void NormalizeSaveBuffer(std::vector<uint8_t>& sav, const std::string& path)
+{
+    if (sav.empty()) return;
+    if (sav.size() > 122 && memcmp(sav.data() + sav.size() - 16, "|-DESMUME SAVE-|", 16) == 0)
+    {
+        const size_t orig = sav.size();
+        sav.resize(orig - 122);
+        fprintf(stderr, "[save] stripped 122-byte DeSmuME .dsv footer from %s (%zu -> %zu bytes)\n",
+                path.c_str(), orig, sav.size());
+    }
+    auto hasHgssMagicAt = [&](size_t off) -> bool {
+        if (off + 0x0F624 > sav.size()) return false;
+        const uint8_t* p = sav.data() + off + 0x0F620;
+        return p[0] == 0x20 && p[1] == 0x06 && p[2] == 0x06 && p[3] == 0x23;
+    };
+    if (sav.size() == 524288u + 500u &&
+        (memcmp(sav.data(), "ARDS", 4) == 0 || hasHgssMagicAt(500)))
+    {
+        sav.erase(sav.begin(), sav.begin() + 500);
+        fprintf(stderr, "[save] stripped 500-byte Action Replay .duc header from %s (524788 -> %zu bytes)\n",
+                path.c_str(), sav.size());
+    }
+    else if (sav.size() == 524288u + 164u &&
+             (memcmp(sav.data(), "ARDS", 4) == 0 || hasHgssMagicAt(164)))
+    {
+        sav.erase(sav.begin(), sav.begin() + 164);
+        fprintf(stderr, "[save] stripped 164-byte Action Replay DSi .duc header from %s (524452 -> %zu bytes)\n",
+                path.c_str(), sav.size());
+    }
+    if ((sav.size() & (sav.size() - 1)) != 0)
+    {
+        fprintf(stderr, "[save] WARNING: %s has non-power-of-two size %zu bytes (expected 524288 for HGSS); save may be truncated or wrapped\n",
+                path.c_str(), sav.size());
+    }
 }
 template <class B> static auto BattleRender(B& bw, WideImage& out, int) -> decltype(bw.Render(out), bool())
 {
@@ -1598,10 +1636,15 @@ struct AutoFocus
     // the start and end too, unlike the check below).
     void Update(const u32* top, const u32* bot, bool fieldNow = false, bool appBottom = false)
     {
-        bool topBlank = Blank(top), botBlank = Blank(bot);
+        bool topBlank = Blank(top);
+        int botBlankCached = -1;
+        auto isBotBlank = [&]() -> bool {
+            if (botBlankCached < 0) botBlankCached = Blank(bot) ? 1 : 0;
+            return botBlankCached != 0;
+        };
         bool want = wantBottom;
         int hold = 12;
-        if (topBlank && botBlank)
+        if (topBlank && isBotBlank())
             ; // fade or load: keep whatever is showing
         else if (appBottom && !fieldNow)
         {
@@ -1636,7 +1679,7 @@ struct AutoFocus
                 hold = 45;
             }
         }
-        else if (botBlank)
+        else if (isBotBlank())
             want = false;
         else
         {
@@ -2416,6 +2459,7 @@ int main(int argc, char** argv)
         cloudNote = CloudAuto::Start(cs == std::string::npos ? std::string(".") : at.substr(0, cs), opt.save);
     }
     std::vector<uint8_t> sav = ReadFile(opt.save);
+    NormalizeSaveBuffer(sav, opt.save);
     fprintf(stderr, "ROM %s: %lu bytes; save %s: %lu bytes\n", opt.rom.c_str(), (unsigned long)romSize, opt.save.c_str(), (unsigned long)sav.size());
     if (!opt.noSave && sav.empty())
     {
@@ -2513,6 +2557,7 @@ int main(int argc, char** argv)
         cloudNote = CloudAuto::Start(cs == std::string::npos ? std::string(".") : at.substr(0, cs), opt.save);
     }
     std::vector<uint8_t> sav = ReadFile(opt.save);
+    NormalizeSaveBuffer(sav, opt.save);
     fprintf(stderr, "ROM %s: %lu bytes; save %s: %lu bytes\n", opt.rom.c_str(), (unsigned long)rom.size(), opt.save.c_str(), (unsigned long)sav.size());
     // A save that is there but cannot be read (permissions, a failing drive) is not an empty one:
     // starting fresh would write over it at the first in-game save, and the backup at start
@@ -3263,6 +3308,7 @@ int main(int argc, char** argv)
     const int probeSave[] = { focusProbe("sub_0203D264"), focusProbe("sub_0203D288"), focusProbe("sub_0203D2CC"),
         focusProbe("sub_0203D2EC"), focusProbe("sub_0203D304"), focusProbe("TouchSaveApp_HandleSaveConfirmation") };
     const int probeChoice[] = { focusProbe("ov27_0225C434") };
+    const int probeListMenu = focusProbe("TouchscreenListMenu_HandleInput");
     const int probeMart = focusProbe("ov31_0225D7A0");
     const int probeTouch[] = { focusProbe("TouchscreenHitbox_FindRectAtTouchHeld"), focusProbe("TouchscreenHitbox_FindRectAtTouchNew"),
         focusProbe("TouchscreenHitbox_FindHitboxAtTouchNew"), focusProbe("TouchscreenHitbox_FindHitboxAtTouchHeld"),
@@ -5506,7 +5552,8 @@ int main(int argc, char** argv)
             sc.bgX = 6;
             sc.bgY = 100;
         }
-        else if (std::any_of(std::begin(probeChoice), std::end(probeChoice), probeActive))
+        else if (std::any_of(std::begin(probeChoice), std::end(probeChoice), probeActive) ||
+                 (probeActive(probeListMenu) && fieldActive() && !probeActive(probeStartMenu)))
         {
             // A question asked in the overworld: the answer buttons are on the bottom screen.
             // They are drawn, without that screen's background, at the right above the message box.
@@ -8919,11 +8966,14 @@ int main(int argc, char** argv)
                     lastSlow = rc_asm_slow_op_count; lastIndMiss = rc_asm_ind_miss_count;
                     lastSlowR = rc_diag_slow_r; lastSlowW = rc_diag_slow_w; lastSlowGx = rc_diag_slow_gxfifo;
                     lastSlowLdm = rc_diag_slow_ldm; lastSlowStm = rc_diag_slow_stm; lastSyncLp = rc_diag_sync_loop;
-                    snprintf(extra, sizeof(extra), "; rc: disp=%.0f/f interp=%.0f/f guard=%.1f/f flatOk=%u slow=%.0f/f indMiss=%.0f/f mem(R=%.0f,W=%.0f,gx=%.0f,ldm=%.0f,stm=%.0f,lp=%.0f)",
+                    char lpPcBuf[24] = {};
+                    if (dSyncLp >= (uint64_t)(20 * perfN) && rc_diag_sync_loop_last_pc)
+                        snprintf(lpPcBuf, sizeof(lpPcBuf), "(%08x)", (unsigned)rc_diag_sync_loop_last_pc);
+                    snprintf(extra, sizeof(extra), "; rc: disp=%.0f/f interp=%.0f/f guard=%.1f/f flatOk=%u slow=%.0f/f indMiss=%.0f/f mem(R=%.0f,W=%.0f,gx=%.0f,ldm=%.0f,stm=%.0f,lp=%.0f%s)",
                         (double)dDisp / perfN, (double)dInt / perfN, (double)dGuard / perfN,
                         (unsigned)rc_asm_flat_ok, (double)dSlow / perfN, (double)dIndMiss / perfN,
                         (double)dSlowR / perfN, (double)dSlowW / perfN, (double)dSlowGx / perfN,
-                        (double)dSlowLdm / perfN, (double)dSlowStm / perfN, (double)dSyncLp / perfN);
+                        (double)dSlowLdm / perfN, (double)dSlowStm / perfN, (double)dSyncLp / perfN, lpPcBuf);
                     tail += extra;
                 }
 #endif
@@ -10612,21 +10662,27 @@ int main(int argc, char** argv)
         // output. It is drawn at the size of the picture, up to 1440 lines.
         static int wideFrames = 0;
 #ifdef __vita__
-        const auto titleGpuAllowed = [&]() {
+        const auto sceneGpuAllowed = [&]() {
             const auto& engine = nds->GPU.GPU2D_A;
             const u32 disp = engine.DispCnt;
             const u16 blend = engine.BlendCnt;
             const bool blendWith3D = ((blend >> 6) & 3u) == 1u && (blend & 0x0100u) &&
                 (blend & 0x001Eu) && engine.EVB > 0;
             return ((disp >> 16) & 3u) == 1u && (disp & 0x108u) == 0x108u &&
+                !(nds->GPU.GPU3D.RenderDispCnt & (1u << 14)) &&
                 !blendWith3D && !(engine.CaptureCnt & (1u << 31));
         };
-        const bool titleGpu = merged && !singleView() && cfg.wide && !opt.noWide && !opt.headless &&
+        const bool sceneGpu3d = merged && !singleView() && cfg.wide && !opt.noWide && !opt.headless &&
             !opt.lockstep && melonDS::VitaGLWide::IsEnabled() &&
-            (appActive("TitleScreen") || appActive("IntroMovie"));
-        static bool wasTitleGpu = false;
-        if (titleGpu != wasTitleGpu) wideFrames = 0;
-        wasTitleGpu = titleGpu;
+            !fieldActive() && menuReturn <= 0 && !scene.edgeFill &&
+            std::strncmp(scene.name, "battle", 6) != 0 &&
+            (appActive("TitleScreen") || appActive("IntroMovie") || appActive("ChooseStarter") ||
+             probeActive(probeEvolution) || appActive("HatchEgg") || appActive("LegendaryCinematic") ||
+             appActive("Credits") || appActive("HallOfFameShowcase") || appActive("TradeSequence") ||
+             appActive("GeonetGlobe") || appActive("PokeathlonCourse"));
+        static bool wasSceneGpu = false;
+        if (sceneGpu3d != wasSceneGpu) wideFrames = 0;
+        wasSceneGpu = sceneGpu3d;
 #endif
         {
             int ww = opt.headless && opt.composeW ? opt.composeW : outW, wh = opt.headless && opt.composeH ? opt.composeH : outH;
@@ -10760,7 +10816,7 @@ int main(int argc, char** argv)
                 (fieldActive() || menuReturn > 0 || battleNeedsWide || (singleView() && singleFieldFrame && rc_current_frame() - singleFieldFrame < 20)));
             float worldViewWidth = view.width;
 #ifdef __vita__
-            if (titleGpu)
+            if (sceneGpu3d)
             {
                 wantWide = true;
                 worldViewWidth = 256.0f;
@@ -10799,7 +10855,7 @@ int main(int argc, char** argv)
                 const int extend = (int)std::ceil((vw - 256) / 2);
                 if (vw >= 300 && pipelined && BattleSplit(battleWide, 0))
                 {
-                    if (BattleGrab(battleWide, *nds, topImage, extend, &world, vw, tu, 0))
+                    if (BattleGrab(battleWide, *nds, topImage, extend, &world, vw, tu, !ahead && speed == 1, 0))
                     {
                         scene.wide = true;
                         battleRenderLater = true;
@@ -10822,7 +10878,7 @@ int main(int argc, char** argv)
             const bool show3D = ((dispA >> 16) & 3) == 1 && (dispA & (1 << 8)) && (dispA & (1 << 3));
             const auto& wideUnit = topUnitOf() == 0
 #ifdef __vita__
-                || titleGpu
+                || sceneGpu3d
 #endif
                 ? nds->GPU.GPU2D_A : nds->GPU.GPU2D_B;
             // (But while the screen is wholly white or black, the picture is kept: the fade below
@@ -10861,10 +10917,9 @@ int main(int argc, char** argv)
                 wideImage.fadeMode = mode;
                 wideImage.fade = f;
 #ifdef __vita__
-                if (titleGpu)
+                if (sceneGpu3d)
                 {
-                    const bool isTitleOrMovie = !strcmp(scene.name, "title") || !strcmp(scene.name, "movie");
-                    if (wideImage.vitaGL && titleGpuAllowed() && isTitleOrMovie)
+                    if (wideImage.vitaGL && sceneGpuAllowed())
                         wideImage.vitaGLScreen = topUnitOf() == 0 ? 0 : 1;
                     else
                         wideImage = WideImage();
@@ -11363,6 +11418,11 @@ int main(int argc, char** argv)
                 // while waiting for it.
                 if (auto* gl = melonDS::GLThreadRenderer::Current) gl->Service();
 #endif
+                if (emuSpeed > 1 && pendingJob.battleRender)
+                {
+                    BattleRender(battleWide, pendingJob.wide, 0);
+                    pendingJob.battleRender = false;
+                }
                 emuThread.Kick();
                 drawFrame(pendingJob);
                 pendingJob.valid = false;
@@ -11869,7 +11929,14 @@ int main(int argc, char** argv)
         {
             bool subNeeded = opt.headless || opt.lockstep || !merged || singleView() || menu.open ||
                 topUnit != 0 || appBottomNow || !fieldNow || touching ||
-                std::strncmp(scene.name, "battle", 6) == 0;
+                std::strcmp(scene.name, "top") != 0 ||
+                std::any_of(std::begin(probeChoice), std::end(probeChoice), probeActive) ||
+                probeActive(probeListMenu) ||
+                std::any_of(std::begin(probeSave), std::end(probeSave), probeActive) ||
+                probeActive(probeStartMenu) || probeActive(probeStartMenuWait) ||
+                probeActive(probeMart) || probeActive(probeBattleInput) ||
+                menuReturn > 0 || shoesStep > 0 || focus.wantBottom || focus.manualFlip ||
+                (!shoesSeen && (frame & 15) == 0);
             if (!subNeeded)
                 for (const Element& el : scene.items)
                     if (el.screen == 1) { subNeeded = true; break; }
@@ -11896,12 +11963,11 @@ int main(int argc, char** argv)
             bool engAVisible = false;
             for (const Element& el : scene.items)
                 if (el.screen == engAScreen) { engAVisible = true; break; }
-            const bool isTitleOrMovie = !strcmp(scene.name, "title") || !strcmp(scene.name, "movie");
-            const bool titleReplacesNow = titleGpu && titleGpuAllowed() && wideFrames >= 1 &&
-                melonDS::Wide.FrontVitaGL && isTitleOrMovie && engAVisible;
+            const bool sceneReplacesNow = sceneGpu3d && sceneGpuAllowed() && wideFrames >= 1 &&
+                melonDS::Wide.FrontVitaGL && engAVisible;
             const bool softKeepWide = !opt.headless && !opt.lockstep && merged && !singleView() &&
                 !menu.open && !appBottomNow && std::strncmp(scene.name, "battle", 6) != 0 && !scene.edgeFill;
-            if (wideReplacesNow || titleReplacesNow)
+            if (wideReplacesNow || sceneReplacesNow)
             {
                 if (wideSteadyFrames < 4) wideSteadyFrames++;
             }

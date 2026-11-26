@@ -1,0 +1,44 @@
+Pokémon HeartGold & SoulSilver PS Vita Port (`PKMNHGSS1`) — Attribution & Third-Party Notice
+
+This repository contains the PS Vita single-screen widescreen port (`PKMNHGSS1`), derived from FullDex and built on top of the upstream open-source projects listed below. It was initialized from a port snapshot; full upstream development commit histories reside in their respective upstream repositories.
+
+DIRECT UPSTREAM BASE — FULLDEX
+Derived from FullDex by mamesj:
+https://github.com/mamesj/pokemon-fulldex (GNU GPL v3)
+FullDex-specific modifications and multi-platform integration work have been developed since 2026.
+
+ORIGINAL UPSTREAM RECOMPILER — SSRECOMP
+FullDex is derived from ClickingMaster/ssrecomp:
+https://github.com/ClickingMaster/ssrecomp (GNU GPL v3)
+Original copyright and license notices are preserved across modified files.
+
+DSVITA (ARM7 HLE & NEON 3D MATH)
+ARM7 High-Level Emulation (HLE), Nitro Sound Driver, and ARMv7 NEON 4x4 fixed-point matrix math adapted under GNU GPL v3 from Grarak/DSVita:
+https://github.com/Grarak/DSVita
+
+POKEDAISY
+Companion readers and text decoders adapted under GNU GPL v3 from PokeDaisy by Lidor Itzhari:
+https://github.com/lidor30/pokedaisy (commit 52f959770de4085bacfda16e6d77be7e91134bc4)
+
+OTHER THIRD-PARTY COMPONENTS
+This project incorporates or builds upon other open-source components, including:
+- melonDS (https://github.com/melonDS-emu/melonDS, GNU GPL v3)
+- mGBA compatibility headers (MPL 2.0)
+- rcheevos (MIT), LZMA SDK (Public Domain), xxHash (BSD 2-Clause), libslirp (BSD/MIT)
+- Open-source UI fonts (SIL OFL 1.1 / DejaVu License; see LICENSE-Noto.txt, frontend/LICENSE-Nunito.txt, frontend/fonts/FONT-LICENSES.txt)
+
+Additional license texts and copyright notices for bundled components are
+included in the VPK under licenses/. The corresponding source notices are in
+frontend/thirdparty/rcheevos/LICENSE, frontend/LICENSE-Nunito.txt,
+frontend/fonts/FONT-LICENSES.txt, LICENSE-Noto.txt, docs/DejaVu-font-copyright.txt,
+docs/FreeBIOS-license.txt, docs/xxHash-license.txt, docs/stb-license.txt,
+docs/SDL2-license.txt, melonDS/src/blip-buf/license.txt, melonDS/src/fatfs/LICENSE.txt,
+melonDS/src/teakra/LICENSE, melonDS/src/tiny-AES-c/unlicense.txt,
+melonDS/src/net/libslirp/COPYRIGHT, and frontend/pokedaisy/NOTICE.
+
+blip-buf: Copyright (C) 2003-2009 Shay Green; LGPL 2.1 or later.
+FreeBIOS: Copyright (c) 2013 Gilead Kutnick; see the included BSD-style notice.
+
+See README.md, LICENSE, and CREDITS_REPOS.md for attribution and source details.
+Copyright in third-party code remains with its respective holders.
+This notice does not restrict rights granted by the applicable open-source licenses.

@@ -907,11 +907,48 @@ inline bool SmartOverlay(const ScreenImage screens[2], int screen, int cutX, int
     const uint8_t* flags = screens[screen].flags;
     if (!flags) return false;
     int x0 = 256, y0 = 192, x1 = -1, y1 = -1;
+#if defined(__vita__) && defined(__ARM_NEON)
+    const uint8x16_t vDrop = vdupq_n_u8(drop);
+    const uint8x16_t vZero = vdupq_n_u8(0);
+    const uint8x16_t vC0 = vdupq_n_u8(0xC0);
+    const uint8x16_t v40 = vdupq_n_u8(0x40);
+    const uint8x16_t vDF = vdupq_n_u8(0xDF);
+    const uint8x16_t v0F = vdupq_n_u8(0x0F);
+    const bool drop3D = (drop & LAYER_3D) != 0;
+    const bool dropBD = (drop & LAYER_BACKDROP) != 0;
+    const bool dropObj = (drop & LAYER_OBJ) != 0;
+#endif
     for (int y = 0; y < 192; y++)
     {
         const uint8_t* row = flags + y * 256;
         const int xLim = (y >= cutY && cutX < 256) ? cutX : 256;
         int x = 0;
+#if defined(__vita__) && defined(__ARM_NEON)
+        for (; x + 16 <= xLim; x += 16)
+        {
+            const uint8x16_t f = vld1q_u8(row + x);
+            // Quick 16-byte all-dropped reject when dropping backdrop + common BGs
+            const uint8x16_t isBD = vceqq_u8(vandq_u8(f, vDF), vZero);
+            uint8x16_t dropped = dropBD ? isBD : vZero;
+            const uint8x16_t is3D = vceqq_u8(vandq_u8(f, vC0), v40);
+            if (drop3D) dropped = vorrq_u8(dropped, is3D);
+            const uint8x16_t isObj = vorrq_u8(vtstq_u8(f, vdupq_n_u8(0x80)), vbicq_u8(vtstq_u8(f, vdupq_n_u8(0x10)), vtstq_u8(f, v40)));
+            if (dropObj) dropped = vorrq_u8(dropped, isObj);
+            const uint8x16_t isBG = vbicq_u8(vbicq_u8(vbicq_u8(vdupq_n_u8(0xFF), isObj), is3D), isBD);
+            const uint8x16_t bgDrop = vandq_u8(isBG, vtstq_u8(vandq_u8(f, v0F), vDrop));
+            dropped = vorrq_u8(dropped, bgDrop);
+            const uint8x16_t kept = vmvnq_u8(dropped);
+            const uint64x2_t k64 = vreinterpretq_u64_u8(kept);
+            const uint64_t lo = vgetq_lane_u64(k64, 0), hi = vgetq_lane_u64(k64, 1);
+            if ((lo | hi) == 0) continue;
+            const int firstK = lo ? (__builtin_ctzll(lo) >> 3) : (8 + (__builtin_ctzll(hi) >> 3));
+            const int lastK = hi ? (15 - (__builtin_clzll(hi) >> 3)) : (7 - (__builtin_clzll(lo) >> 3));
+            if (x + firstK < x0) x0 = x + firstK;
+            if (x + lastK > x1) x1 = x + lastK;
+            if (y < y0) y0 = y;
+            if (y > y1) y1 = y;
+        }
+#endif
         for (; x + 4 <= xLim; x += 4)
         {
             uint32_t w;
@@ -968,9 +1005,15 @@ inline bool SmartOverlay(const ScreenImage screens[2], int screen, int cutX, int
                 {
                     float px = (256 - w) * ax / 2, py = (192 - h) * ay / 2;
                     float cost = 0;
+#ifdef __vita__
+                    for (int y = (int)py; y < (int)(py + h) && y < 192; y += 4)
+                        for (int x = (int)px; x < (int)(px + w) && x < 256; x += 4)
+                            if (LayerClass(under[y * 256 + x]) & protect) cost += 4;
+#else
                     for (int y = (int)py; y < (int)(py + h) && y < 192; y += 2)
                         for (int x = (int)px; x < (int)(px + w) && x < 256; x += 2)
                             if (LayerClass(under[y * 256 + x]) & protect) cost += 1;
+#endif
                     // Mild preferences: larger, to the right, and off the centre.
                     cost += (1.0f - k) * 40 + (2 - ax) * 0.5f + (ax == 1 && ay == 1 ? 2.0f : 0.0f);
                     if (cost < best)

@@ -602,9 +602,135 @@ struct VitaEarlySplash
 {
     SDL_Window* win = nullptr;
     SDL_Renderer* ren = nullptr;
-    SDL_Texture* textTex = nullptr;
+    SDL_Texture* bgTex = nullptr;
+    SDL_Texture* statusTex = nullptr;
     Canvas cv;
     std::string lastLabel;
+    int lastPct = -1;
+
+    static void DrawPokeballMark(Canvas& c, float cx, float cy, float r, uint32_t bg, uint32_t topCol, uint32_t botCol, uint32_t innerDot)
+    {
+        const int x0 = std::max(0, (int)std::floor(cx - r - 2.0f));
+        const int y0 = std::max(0, (int)std::floor(cy - r - 2.0f));
+        const int x1 = std::min(c.w, (int)std::ceil(cx + r + 2.0f));
+        const int y1 = std::min(c.h, (int)std::ceil(cy + r + 2.0f));
+        const float bandHalf = 2.8f;
+        const float ringOutR = 9.4f;
+        const float ringInR  = 6.0f;
+        const float dotR     = 2.6f;
+
+        for (int py = y0; py < y1; py++)
+        {
+            const float dy = (py + 0.5f) - cy;
+            for (int px = x0; px < x1; px++)
+            {
+                const float dx = (px + 0.5f) - cx;
+                const float dist = std::sqrt(dx * dx + dy * dy);
+                const float outerCov = std::clamp(r - dist + 0.5f, 0.0f, 1.0f);
+                if (outerCov <= 0.0f) continue;
+
+                uint32_t col = bg;
+                if (dy < -bandHalf)
+                {
+                    const float bandCov = std::clamp((-bandHalf - dy) + 0.5f, 0.0f, 1.0f);
+                    col = Glass::Over(bg, topCol, (int)(bandCov * 255.0f));
+                }
+                else if (dy > bandHalf)
+                {
+                    const float bandCov = std::clamp((dy - bandHalf) + 0.5f, 0.0f, 1.0f);
+                    col = Glass::Over(bg, botCol, (int)(bandCov * 255.0f));
+                }
+
+                // Crisp center ring cut-out & button (flat solid colors, 1px AA only)
+                const float ringOutCov = std::clamp(ringOutR - dist + 0.5f, 0.0f, 1.0f);
+                if (ringOutCov > 0.0f)
+                    col = Glass::Over(col, bg, (int)(ringOutCov * 255.0f));
+                const float ringInCov = std::clamp(ringInR - dist + 0.5f, 0.0f, 1.0f);
+                if (ringInCov > 0.0f)
+                    col = Glass::Over(col, botCol, (int)(ringInCov * 255.0f));
+                const float dotCov = std::clamp(dotR - dist + 0.5f, 0.0f, 1.0f);
+                if (dotCov > 0.0f)
+                    col = Glass::Over(col, innerDot, (int)(dotCov * 255.0f));
+
+                uint32_t& dst = c.px[(size_t)py * c.w + px];
+                dst = Glass::Over(dst, col, (int)(outerCov * 255.0f));
+            }
+        }
+    }
+
+    void BuildBackdrop()
+    {
+        if (!ren) return;
+        const int W = VitaPlatform::kScreenWidth;
+        const int H = VitaPlatform::kScreenHeight;
+        Canvas bg;
+        bg.Resize(W, H);
+#ifdef VITA_GAME_SS
+        const uint32_t kBg       = 0xFF0D1016u;
+        const uint32_t kFrame    = 0xFF222936u;
+        const uint32_t kCorner   = 0xFF475874u;
+        const uint32_t kAccent   = 0xFFC2D2E8u;
+        const uint32_t kBallTop  = 0xFF8FA6C7u;
+        const uint32_t kBallBot  = 0xFFE2E7F0u;
+        const uint32_t kDivider  = 0xFF222936u;
+        const std::string verWord = "SoulSilver";
+#else
+        const uint32_t kBg       = 0xFF0D0F14u;
+        const uint32_t kFrame    = 0xFF242934u;
+        const uint32_t kCorner   = 0xFF6B5628u;
+        const uint32_t kAccent   = 0xFFE0AE3Cu;
+        const uint32_t kBallTop  = 0xFFCF9A2Eu;
+        const uint32_t kBallBot  = 0xFFE2E5ECu;
+        const uint32_t kDivider  = 0xFF242934u;
+        const std::string verWord = "HeartGold";
+#endif
+        std::fill(bg.px.begin(), bg.px.end(), kBg);
+
+        // Minimal 1px hardware bezel frame with crisp corner ticks (matte flat styling)
+        const int fx = 40, fy = 36, fw = W - 80, fh = H - 72;
+        bg.Fill(fx, fy, fw, 1, kFrame);
+        bg.Fill(fx, fy + fh - 1, fw, 1, kFrame);
+        bg.Fill(fx, fy, 1, fh, kFrame);
+        bg.Fill(fx + fw - 1, fy, 1, fh, kFrame);
+        const int cl = 10;
+        bg.Fill(fx, fy, cl, 1, kCorner); bg.Fill(fx, fy, 1, cl, kCorner);
+        bg.Fill(fx + fw - cl, fy, cl, 1, kCorner); bg.Fill(fx + fw - 1, fy, 1, cl, kCorner);
+        bg.Fill(fx, fy + fh - 1, cl, 1, kCorner); bg.Fill(fx, fy + fh - cl, 1, cl, kCorner);
+        bg.Fill(fx + fw - cl, fy + fh - 1, cl, 1, kCorner); bg.Fill(fx + fw - 1, fy + fh - cl, 1, cl, kCorner);
+
+        // Flat geometric Pokeball emblem
+        DrawPokeballMark(bg, (float)(W / 2), 166.0f, 28.0f, kBg, kBallTop, kBallBot, kFrame);
+
+        // Two-tone Noto Sans SemiBold title lockup
+        const std::string prefix = "Pok\xC3\xA9mon ";
+        const int titlePx = 42;
+        const int wPre = CleanFont::Width(prefix, titlePx, true);
+        const int wVer = CleanFont::Width(verWord, titlePx, true);
+        const int tx = (W - (wPre + wVer)) / 2;
+        CleanFont::Draw(bg, tx, 248, prefix, titlePx, 0xFFF2F4F8u, true);
+        CleanFont::Draw(bg, tx + wPre, 248, verWord, titlePx, kAccent, true);
+
+        // Muted edition subtitle
+        const std::string sub = "SINGLE-SCREEN EDITION  /  PS VITA";
+        const int subW = CleanFont::Width(sub, 14, false);
+        CleanFont::Draw(bg, (W - subW) / 2, 278, sub, 14, 0xFF7B8496u, false);
+
+        // Crisp 1px rule above progress bar
+        bg.Fill(250, 306, 460, 1, kDivider);
+
+        // Quiet bottom-inside metadata
+        CleanFont::Draw(bg, fx + 18, fy + fh - 16, VitaPlatform::kTitleId, 13, 0xFF4B5364u, false);
+        const std::string rightTag = "WIDESCREEN 16:9";
+        const int rw = CleanFont::Width(rightTag, 13, false);
+        CleanFont::Draw(bg, fx + fw - 18 - rw, fy + fh - 16, rightTag, 13, 0xFF4B5364u, false);
+
+        bgTex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STATIC, W, H);
+        if (bgTex)
+        {
+            SDL_SetTextureBlendMode(bgTex, SDL_BLENDMODE_NONE);
+            SDL_UpdateTexture(bgTex, nullptr, bg.px.data(), W * 4);
+        }
+    }
 
     void Init()
     {
@@ -676,9 +802,10 @@ struct VitaEarlySplash
             fprintf(stderr, "[vita] renderer=%s (software Wide fallback, hasShacc=%d)\n",
                     ri.name ? ri.name : "unknown", hasShacc ? 1 : 0);
         }
-        cv.Resize(VitaPlatform::kScreenWidth, 200);
-        textTex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, cv.w, cv.h);
-        if (textTex) SDL_SetTextureBlendMode(textTex, SDL_BLENDMODE_BLEND);
+        BuildBackdrop();
+        cv.Resize(460, 32);
+        statusTex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, cv.w, cv.h);
+        if (statusTex) SDL_SetTextureBlendMode(statusTex, SDL_BLENDMODE_NONE);
     }
 
     void Draw(const char* label, int pct)
@@ -686,41 +813,71 @@ struct VitaEarlySplash
         if (!ren) return;
         if (pct < 0) pct = 0;
         if (pct > 100) pct = 100;
-        if (textTex && lastLabel != label)
+        if (pct < lastPct) pct = lastPct;
+        if (lastPct == pct && lastLabel == label) return;
+
+#ifdef VITA_GAME_SS
+        const uint32_t kBg = 0xFF0D1016u;
+        const Uint8 bgR = 13, bgG = 16, bgB = 22;
+        const Uint8 bdR = 44, bdG = 53, bdB = 70;
+        const Uint8 trR = 23, trG = 28, trB = 38;
+        const Uint8 acR = 194, acG = 210, acB = 232;
+#else
+        const uint32_t kBg = 0xFF0D0F14u;
+        const Uint8 bgR = 13, bgG = 15, bgB = 20;
+        const Uint8 bdR = 45, bdG = 51, bdB = 66;
+        const Uint8 trR = 24, trG = 28, trB = 38;
+        const Uint8 acR = 224, acG = 174, acB = 60;
+#endif
+        lastLabel = label;
+        lastPct = pct;
+        if (statusTex)
         {
-            lastLabel = label;
-            std::fill(cv.px.begin(), cv.px.end(), 0u);
-            const std::string title = "POKEMON HEARTGOLD";
-            const int tw = Canvas::TextWidthRaw(title, 4);
-            cv.TextRaw((cv.w - tw) / 2, 40, title, 4, 0xFFF3C64Fu);
-            const std::string sub = label;
-            const int sw = Canvas::TextWidthRaw(sub, 2);
-            cv.TextRaw((cv.w - sw) / 2, 118, sub, 2, 0xFFD4DAE6u);
-            SDL_UpdateTexture(textTex, nullptr, cv.px.data(), cv.w * 4);
+            std::fill(cv.px.begin(), cv.px.end(), kBg);
+            CleanFont::Draw(cv, 0, 20, label, 15, 0xFFB6BFCEu, false);
+            char pctBuf[16];
+            snprintf(pctBuf, sizeof(pctBuf), "%d%%", pct);
+            const int pw = CleanFont::Width(pctBuf, 15, true);
+            CleanFont::Draw(cv, cv.w - pw, 20, pctBuf, 15, 0xFFE2E7F0u, true);
+            SDL_UpdateTexture(statusTex, nullptr, cv.px.data(), cv.w * 4);
         }
-        SDL_SetRenderDrawColor(ren, 12, 16, 26, 255);
-        SDL_RenderClear(ren);
-        if (textTex)
+
+        if (bgTex)
         {
-            const SDL_Rect td = { 0, 120, cv.w, cv.h };
-            SDL_RenderCopy(ren, textTex, nullptr, &td);
+            SDL_RenderCopy(ren, bgTex, nullptr, nullptr);
         }
-        const SDL_Rect track = { 230, 326, 500, 14 };
-        SDL_SetRenderDrawColor(ren, 34, 42, 60, 255);
+        else
+        {
+            SDL_SetRenderDrawColor(ren, bgR, bgG, bgB, 255);
+            SDL_RenderClear(ren);
+        }
+
+        // Crisp 1px-bordered matte progress bar
+        const SDL_Rect border = { 250, 334, 460, 8 };
+        SDL_SetRenderDrawColor(ren, bdR, bdG, bdB, 255);
+        SDL_RenderFillRect(ren, &border);
+        const SDL_Rect track = { 251, 335, 458, 6 };
+        SDL_SetRenderDrawColor(ren, trR, trG, trB, 255);
         SDL_RenderFillRect(ren, &track);
-        const int fw = (496 * pct) / 100;
+        const int fw = (456 * pct) / 100;
         if (fw > 0)
         {
-            const SDL_Rect fill = { 232, 328, fw, 10 };
-            SDL_SetRenderDrawColor(ren, 232, 178, 56, 255);
+            const SDL_Rect fill = { 252, 336, fw, 4 };
+            SDL_SetRenderDrawColor(ren, acR, acG, acB, 255);
             SDL_RenderFillRect(ren, &fill);
+        }
+        if (statusTex)
+        {
+            const SDL_Rect sd = { 250, 354, cv.w, cv.h };
+            SDL_RenderCopy(ren, statusTex, nullptr, &sd);
         }
         SDL_RenderPresent(ren);
     }
 
     void ReleaseSplashTexture()
     {
-        if (textTex) { SDL_DestroyTexture(textTex); textTex = nullptr; }
+        if (bgTex) { SDL_DestroyTexture(bgTex); bgTex = nullptr; }
+        if (statusTex) { SDL_DestroyTexture(statusTex); statusTex = nullptr; }
         cv = Canvas();
     }
 };
@@ -2446,11 +2603,11 @@ int main(int argc, char** argv)
     if (!opt.headless)
     {
         vitaSplash.Init();
-        vitaSplash.Draw("LOADING ROM...", 0);
+        vitaSplash.Draw("Loading ROM", 8);
     }
     size_t romSize = 0;
     auto ownedRom = ReadFileOwned(opt.rom, romSize, opt.headless ? nullptr : &vitaSplash);
-    if (!opt.headless) vitaSplash.Draw("INITIALIZING...", 100);
+    if (!opt.headless) vitaSplash.Draw("Initializing system", 28);
     FuncWatch::RomPath = opt.rom;
     const uint8_t* romPtr = ownedRom.get();
     const bool soulSilverRom = romPtr && romSize > 0x10 && (IsGame(std::string((const char*)&romPtr[0x0C], 4), "IPGE") || IsGame(std::string((const char*)&romPtr[0x0C], 4), "IPKE"));
@@ -2523,6 +2680,7 @@ int main(int argc, char** argv)
     auto nds = MakeConsoleOwned(std::move(ownedRom), romSize, largeMainRAM, sav, opt.headless);
     if (!nds) return 1;
     rc_vita_verify_offsets(&nds->ARM9);
+    if (!opt.headless) vitaSplash.Draw("Loading metadata", 44);
     fprintf(stderr, "[vita] MakeConsole done\n"); fflush(stderr);
     const u8* cartRom = nds->GetNDSCart() ? nds->GetNDSCart()->GetROM() : nullptr;
     const u32 cartLen = nds->GetNDSCart() ? nds->GetNDSCart()->GetROMLength() : 0;
@@ -2541,7 +2699,7 @@ int main(int argc, char** argv)
     if (cartRom && cartLen > 0)
         companionMetadata.Load(Companion::RomView(cartRom, cartLen), gameCode, companionProfile);
     fprintf(stderr, "[vita] companion metadata loaded\n"); fflush(stderr);
-    vitaSplash.Draw("STARTING GAME...", 10);
+    if (!opt.headless) vitaSplash.Draw("Starting game", 52);
     // (Keep vitaSplash alive until the first non-blank DS frame replaces the boot white screen.)
 #else
     std::vector<uint8_t> rom = ReadFile(opt.rom);
@@ -3265,7 +3423,7 @@ int main(int argc, char** argv)
         SDL_RenderClear(renderer);
         SDL_RenderPresent(renderer);
 #elif defined(__vita__)
-        vitaSplash.Draw("STARTING GAME...", 12);
+        vitaSplash.Draw("Starting game", 58);
 #endif
         if (opt.dekoProbe)
         {
@@ -8783,7 +8941,7 @@ int main(int argc, char** argv)
         if (rc_frame < 500 && isBlankPx(j.top) && isBlankPx(j.bot))
         {
             const int bootDenom = nds->HLE7Enabled ? 95 : 345;
-            vitaSplash.Draw("STARTING GAME...", std::min(99, 12 + (int)(rc_frame * 86 / bootDenom)));
+            vitaSplash.Draw("Starting game", std::min(99, 58 + (int)(rc_frame * 41 / bootDenom)));
             return true;
         }
         vitaWaitingFirstVisual.store(false, std::memory_order_release);
@@ -11702,7 +11860,7 @@ int main(int argc, char** argv)
                 else
                 {
                     const int bootDenom = nds->HLE7Enabled ? 95 : 345;
-                    vitaSplash.Draw("STARTING GAME...", std::min(99, 12 + (int)(rc_frame * 86 / bootDenom)));
+                    vitaSplash.Draw("Starting game", std::min(99, 58 + (int)(rc_frame * 41 / bootDenom)));
                 }
                 perfMark(2);
                 vitaBootSplashActive = true;

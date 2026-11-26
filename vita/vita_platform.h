@@ -36,11 +36,35 @@ void SetButtonPromptsByLabel(bool byLabel);
 inline void StopRomStream() { CloseRomPager(); }
 inline void EnsureRomRange(size_t, size_t) {}
 
+#ifndef VITA_TITLEID_STR
+#ifdef VITA_GAME_SS
+#define VITA_TITLEID_STR "PKMNSS001"
+#else
+#define VITA_TITLEID_STR "PKMNHG001"
+#endif
+#endif
+#ifndef VITA_DATA_DIR_STR
+#ifdef VITA_GAME_SS
+#define VITA_DATA_DIR_STR "PKMNSS"
+#else
+#define VITA_DATA_DIR_STR "PKMNHG"
+#endif
+#endif
+#ifndef VITA_APP_NAME_STR
+#ifdef VITA_GAME_SS
+#define VITA_APP_NAME_STR "Pokemon SoulSilver"
+#else
+#define VITA_APP_NAME_STR "Pokemon HeartGold"
+#endif
+#endif
+
 constexpr int kScreenWidth = 960;
 constexpr int kScreenHeight = 544;
-constexpr const char* kDataRoot = "ux0:data/PKMNHGSS";
-constexpr const char* kRomsDir = "ux0:data/PKMNHGSS/roms";
-constexpr const char* kSavesDir = "ux0:data/PKMNHGSS/saves";
+constexpr const char* kTitleId = VITA_TITLEID_STR;
+constexpr const char* kAppTitle = VITA_APP_NAME_STR;
+constexpr const char* kDataRoot = "ux0:data/" VITA_DATA_DIR_STR;
+constexpr const char* kRomsDir = "ux0:data/" VITA_DATA_DIR_STR "/roms";
+constexpr const char* kSavesDir = "ux0:data/" VITA_DATA_DIR_STR "/saves";
 
 /// Initialize Vita clocks, data directories, log redirection, and launch argv.
 bool Start(int& argc, char**& argv);

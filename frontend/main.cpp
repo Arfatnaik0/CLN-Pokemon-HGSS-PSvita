@@ -642,13 +642,13 @@ struct VitaEarlySplash
         }
         const bool tryGL2 = hasShacc && (gles2Idx >= 0);
         const Uint32 winFlags = SDL_WINDOW_SHOWN | (tryGL2 ? SDL_WINDOW_OPENGL : 0);
-        win = SDL_CreateWindow("Pokemon HeartGold Single Screen", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
+        win = SDL_CreateWindow(VitaPlatform::kAppTitle, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
             VitaPlatform::kScreenWidth, VitaPlatform::kScreenHeight, winFlags);
         if (!win && tryGL2)
         {
             fprintf(stderr, "[vita] SDL_CreateWindow(OPENGL) failed: %s\n", SDL_GetError());
             SDL_SetHint(SDL_HINT_RENDER_DRIVER, "VITA gxm");
-            win = SDL_CreateWindow("Pokemon HeartGold Single Screen", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
+            win = SDL_CreateWindow(VitaPlatform::kAppTitle, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
                 VitaPlatform::kScreenWidth, VitaPlatform::kScreenHeight, SDL_WINDOW_SHOWN);
         }
         if (!win) return;
@@ -2410,7 +2410,7 @@ int main(int argc, char** argv)
     // on the SD card (sdmc:/switch/ssrecomp), and the log goes there too.
     if (!SwitchPlatform::Start(argc, argv)) return 1;
 #elif defined(__vita__)
-    // PS Vita homebrew: ROM, save, settings, and game.log live under ux0:data/PKMNHGSS/.
+    // PS Vita homebrew: ROM, save, settings, and game.log live under ux0:data/<PKMNHG|PKMNSS>/.
     if (!VitaPlatform::Start(argc, argv)) return 1;
 #endif
 #ifdef SSR_PC_LAUNCHER
@@ -3103,6 +3103,7 @@ int main(int argc, char** argv)
         h *= opt.scale;
         const char* windowTitle = "Pokemon HeartGold Single Screen";
 #ifdef __vita__
+        windowTitle = VitaPlatform::kAppTitle;
         w = VitaPlatform::kScreenWidth;
         h = VitaPlatform::kScreenHeight;
 #endif

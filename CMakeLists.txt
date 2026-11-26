@@ -8,7 +8,31 @@ if(NOT DEFINED CMAKE_TOOLCHAIN_FILE)
   endif()
 endif()
 
-project(pokeheartgold_vita C CXX ASM)
+set(VITA_GAME "HG" CACHE STRING "Target game: HG (HeartGold) or SS (SoulSilver)")
+set_property(CACHE VITA_GAME PROPERTY STRINGS HG SS)
+if(NOT VITA_GAME MATCHES "^(HG|SS)$")
+  message(FATAL_ERROR "VITA_GAME must be HG or SS (got '${VITA_GAME}')")
+endif()
+
+if(VITA_GAME STREQUAL "SS")
+  project(pokesoulsilver_vita C CXX ASM)
+  set(VITA_APP_NAME "Pokemon SoulSilver")
+  set(VITA_TITLEID  "PKMNSS001")
+  set(VITA_DATA_DIR "PKMNSS")
+  set(VITA_GAME_DEF "VITA_GAME_SS=1")
+  set(_default_gen_dir "${CMAKE_CURRENT_SOURCE_DIR}/gen_ss")
+  set(_default_arm7_dir "${CMAKE_CURRENT_SOURCE_DIR}/gen_vita_arm7_ss")
+  set(VITA_SCE_SYS_DIR "vita/sce_sys_ss")
+else()
+  project(pokeheartgold_vita C CXX ASM)
+  set(VITA_APP_NAME "Pokemon HeartGold")
+  set(VITA_TITLEID  "PKMNHG001")
+  set(VITA_DATA_DIR "PKMNHG")
+  set(VITA_GAME_DEF "VITA_GAME_HG=1")
+  set(_default_gen_dir "${CMAKE_CURRENT_SOURCE_DIR}/gen")
+  set(_default_arm7_dir "${CMAKE_CURRENT_SOURCE_DIR}/gen_vita_arm7")
+  set(VITA_SCE_SYS_DIR "vita/sce_sys")
+endif()
 
 if(DEFINED ENV{VITASDK})
   set(_vitasdk_dir "$ENV{VITASDK}")
@@ -23,8 +47,6 @@ set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-set(VITA_APP_NAME "Pokemon HeartGold Single Screen")
-set(VITA_TITLEID  "PKMNHGSS1")
 set(VITA_VERSION  "01.00")
 set(VITA_CPU_MHZ "444" CACHE STRING "Vita CPU clock in MHz")
 set_property(CACHE VITA_CPU_MHZ PROPERTY STRINGS 333 444)
@@ -35,7 +57,7 @@ set_property(SOURCE vita/vita_main.cpp APPEND PROPERTY COMPILE_DEFINITIONS "VITA
 # ATTRIBUTE2=12 requests extra physical main RAM mode on PS Vita.
 set(VITA_MKSFOEX_FLAGS "${VITA_MKSFOEX_FLAGS} -d ATTRIBUTE2=12")
 
-set(SSR_GENERATED_DIR "${CMAKE_CURRENT_SOURCE_DIR}/gen" CACHE PATH "Static ARM9 generated sources")
+set(SSR_GENERATED_DIR "${_default_gen_dir}" CACHE PATH "Static ARM9 generated sources")
 if(NOT EXISTS "${SSR_GENERATED_DIR}/sources.cmake")
   message(FATAL_ERROR "Missing ${SSR_GENERATED_DIR}/sources.cmake; run tools/recomp.py first")
 endif()
@@ -92,7 +114,7 @@ foreach(_src IN LISTS RC_GENERATED_SOURCES)
 endforeach()
 
 option(SSR_VITA_ARM7_ASM "Use Track A direct AOT ARMv7-A .arm assembly chunks" ON)
-set(SSR_ARM7_DIR "${CMAKE_CURRENT_SOURCE_DIR}/gen_vita_arm7" CACHE PATH "Direct ARMv7-A .S generated sources")
+set(SSR_ARM7_DIR "${_default_arm7_dir}" CACHE PATH "Direct ARMv7-A .S generated sources")
 
 if(SSR_VITA_ARM7_ASM AND EXISTS "${SSR_ARM7_DIR}/sources_arm7.cmake")
   message(STATUS "[Track A] Using direct AOT ARMv7-A native assembly chunks from ${SSR_ARM7_DIR}")
@@ -228,6 +250,10 @@ target_compile_definitions(${PROJECT_NAME} PRIVATE
   SSR_NO_PNG=1
   SSR_RA_VERSION=\"1.0\"
   __vita__=1
+  ${VITA_GAME_DEF}
+  VITA_TITLEID_STR=\"${VITA_TITLEID}\"
+  VITA_DATA_DIR_STR=\"${VITA_DATA_DIR}\"
+  VITA_APP_NAME_STR=\"${VITA_APP_NAME}\"
 )
 
 target_compile_options(${PROJECT_NAME} PRIVATE
@@ -297,8 +323,8 @@ vita_create_vpk(${PROJECT_NAME}.vpk ${VITA_TITLEID} eboot.bin
     melonDS/src/tiny-AES-c/unlicense.txt licenses/tiny-AES-c.txt
     melonDS/src/net/libslirp/COPYRIGHT licenses/libslirp.txt
     frontend/pokedaisy/NOTICE licenses/PokeDaisy.txt
-    vita/sce_sys/icon0.png sce_sys/icon0.png
-    vita/sce_sys/livearea/contents/bg.png sce_sys/livearea/contents/bg.png
-    vita/sce_sys/livearea/contents/startup.png sce_sys/livearea/contents/startup.png
-    vita/sce_sys/livearea/contents/template.xml sce_sys/livearea/contents/template.xml
+    ${VITA_SCE_SYS_DIR}/icon0.png sce_sys/icon0.png
+    ${VITA_SCE_SYS_DIR}/livearea/contents/bg.png sce_sys/livearea/contents/bg.png
+    ${VITA_SCE_SYS_DIR}/livearea/contents/startup.png sce_sys/livearea/contents/startup.png
+    ${VITA_SCE_SYS_DIR}/livearea/contents/template.xml sce_sys/livearea/contents/template.xml
 )

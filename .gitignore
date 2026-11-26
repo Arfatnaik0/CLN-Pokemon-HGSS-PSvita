@@ -11,7 +11,9 @@ user-output/
 
 # Pre-generated ARM9 translation units & ROM-derived sources
 gen/
+gen_*/
 gen_vita_arm7/
+gen_vita_arm7*/
 generated/
 generated-assets/
 

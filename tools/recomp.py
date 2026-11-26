@@ -915,6 +915,8 @@ def main():
                     help='override section image binary: name=path (e.g. ds_protect=/tmp/rc_image_119_dec.bin)')
     ap.add_argument('--max-instrs', type=int, default=FILE_MAX,
                     help='max instructions per generated C++ file (default: %(default)s)')
+    ap.add_argument('--tables-only', action='store_true',
+                    help='emit rc_tables.cpp, rc_images.S, rc_image_*.bin, and sources.cmake only (skip C++ chunks)')
     args = ap.parse_args()
 
     arm_tbl, thumb_tbl = parse_instr_tables(os.path.join(args.melonds_src, 'ARM_InstrTable.h'))
@@ -946,7 +948,7 @@ def main():
             sec.index = si
 
     chunk_idx = ChunkIndex(sections)
-    all_targets = collect_all_targets(sections, arm_tbl, thumb_tbl, chunk_idx)
+    all_targets = None if args.tables_only else collect_all_targets(sections, arm_tbl, thumb_tbl, chunk_idx)
 
     final_dir = args.out_dir
     args.out_dir = final_dir + '.new'
@@ -977,21 +979,24 @@ def main():
         cur_has_loop = False
 
     for si, sec in enumerate(sections):
-        sec_targets = all_targets[si]
+        sec_targets = None if args.tables_only else all_targets[si]
         for start, end, thumb in sec.ranges:
             step = 2 if thumb else 4
             addr = start
             while addr < end:
                 cend = min(end, addr + CHUNK_MAX * step)
-                out, n, has_loop = emit_chunk(sec, addr, cend, thumb, arm_tbl, thumb_tbl, sec_targets, chunk_idx)
-                cur_lines += out
-                cur_count += n
-                cur_has_loop = cur_has_loop or has_loop
-                total += n
+                if args.tables_only:
+                    total += (cend - addr) // step
+                else:
+                    out, n, has_loop = emit_chunk(sec, addr, cend, thumb, arm_tbl, thumb_tbl, sec_targets, chunk_idx)
+                    cur_lines += out
+                    cur_count += n
+                    cur_has_loop = cur_has_loop or has_loop
+                    total += n
                 fn = f'rc_s{si}_{addr:08X}'
                 chunk_rows.append((addr, cend, int(thumb), si, fn))
                 addr = cend
-                if cur_count >= args.max_instrs:
+                if not args.tables_only and cur_count >= args.max_instrs:
                     flush()
     flush()
 

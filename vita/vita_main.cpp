@@ -1,4 +1,4 @@
-// PS Vita entry setup, Newlib heap configuration, clock scaling, and ux0:data/PKMNHGSS storage.
+// PS Vita entry setup, Newlib heap configuration, clock scaling, and ux0:data/PKMNHG|PKMNSS storage.
 #ifdef __vita__
 #include "vita_platform.h"
 #include "vita_diag.h"
@@ -115,7 +115,11 @@ std::string detect_save_name(const std::string& rom_path)
             if (memcmp(hdr + 0x0C, "IPGE", 4) == 0) return "soulsilver.sav";
         }
     }
+#ifdef VITA_GAME_SS
+    return "soulsilver.sav";
+#else
     return "heartgold.sav";
+#endif
 }
 } // namespace
 
@@ -124,7 +128,7 @@ namespace VitaPlatform
 namespace
 {
 bool ensure_cache_allocated();
-// Pass 22: Non-blocking ring-buffered async stderr -> ux0:data/PKMNHGSS/game.log writer.
+// Pass 22: Non-blocking ring-buffered async stderr -> ux0:data/<PKMNHG|PKMNSS>/game.log writer.
 // Eliminates ~340-351 ms synchronous ux0: sceIoWrite stalls on Core 2 during [perf]/[touch] logs
 // while still flushing safely every ~250 ms and draining completely on VitaPlatform::Finish().
 constexpr size_t kLogRingSize = 128 * 1024;
@@ -253,11 +257,12 @@ bool Start(int& argc, char**& argv)
         }
     }
 
-    fprintf(stderr, "[vita] PKMNHGSS1 booting (ARM=%dMHz BUS=%dMHz GPU=%dMHz)\n",
+    fprintf(stderr, "[vita] %s (%s) booting (ARM=%dMHz BUS=%dMHz GPU=%dMHz)\n",
+            kTitleId, kAppTitle,
             scePowerGetArmClockFrequency(),
             scePowerGetBusClockFrequency(),
             scePowerGetGpuClockFrequency());
-    fprintf(stderr, "[vita] build=vita-perf-pass-24 requestedARM=%dMHz result=0x%08x\n",
+    fprintf(stderr, "[vita] build=vita-perf-pass-25 requestedARM=%dMHz result=0x%08x\n",
             VITA_CPU_MHZ, (unsigned)clockResult);
 
     // Move main thread off Core 0 BEFORE SDL_Init / audio / splash so child OS threads inherit Core 2,
@@ -266,12 +271,17 @@ bool Start(int& argc, char**& argv)
     ProbeCore3();
     start_async_log_thread();
 
+#ifdef VITA_GAME_SS
     const char* preferred[] = {
-        "ux0:data/PKMNHGSS/heartgold.nds",
-        "ux0:data/PKMNHGSS/soulsilver.nds",
-        "ux0:data/PKMNHGSS/roms/heartgold.nds",
-        "ux0:data/PKMNHGSS/roms/soulsilver.nds",
+        "ux0:data/" VITA_DATA_DIR_STR "/soulsilver.nds",
+        "ux0:data/" VITA_DATA_DIR_STR "/roms/soulsilver.nds",
     };
+#else
+    const char* preferred[] = {
+        "ux0:data/" VITA_DATA_DIR_STR "/heartgold.nds",
+        "ux0:data/" VITA_DATA_DIR_STR "/roms/heartgold.nds",
+    };
+#endif
     for (const char* p : preferred)
     {
         if (file_exists(p))

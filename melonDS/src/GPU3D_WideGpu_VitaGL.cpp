@@ -19,6 +19,9 @@
 #ifdef __vita__
 #include <vitaGL.h>
 #endif
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+#include <arm_neon.h>
+#endif
 
 namespace melonDS::VitaGLWide
 {
@@ -73,10 +76,32 @@ struct VitaGLScene
 
 struct CpuTexMeta
 {
+    u64 key = 0;
     u32 tex0 = 0, tex1 = 0, pal0 = 0, pal1 = 0;
     u64 lastBuild = 0;
+    bool occupied = false;
     bool valid = false;
 };
+
+static inline u32 HashTexKey(u64 key) noexcept
+{
+    key ^= key >> 33;
+    key *= 0xff51afd7ed558ccdULL;
+    key ^= key >> 33;
+    return (u32)key;
+}
+
+static inline float FastInvSqrt(float x) noexcept
+{
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+    float32x2_t vx = vdup_n_f32(x);
+    float32x2_t est = vrsqrte_f32(vx);
+    est = vmul_f32(est, vrsqrts_f32(vmul_f32(vx, est), est));
+    return vget_lane_f32(est, 0);
+#else
+    return 1.0f / std::sqrt(x);
+#endif
+}
 
 std::atomic<bool> g_enabled { false };
 std::mutex g_sceneMutex;
@@ -95,12 +120,60 @@ std::vector<PendingTexUpload> g_pendingUploads;
 std::vector<u64> g_pendingEvictKeys;
 bool g_pendingClearGlCache = false;
 
-// Emulator-thread-only texture dirty tracker (no GL calls ever on Core 0!)
-std::unordered_map<u64, CpuTexMeta> g_cpuTexMeta;
+// Flat open-addressing CPU texture metadata cache (zero heap allocations, L2-resident on Cortex-A9).
+constexpr u32 kCpuTexCap = 1024;
+constexpr u32 kCpuTexMask = kCpuTexCap - 1u;
+CpuTexMeta g_cpuTexTable[kCpuTexCap];
+u32 g_cpuTexCount = 0;
 u64 g_buildCounter = 0;
 u64 g_dirtyTexBlocks[16] = {};
 u64 g_dirtyPalBlocks[4] = {};
 bool g_anyTexDirty = true;
+bool g_hintAllFullViewport = false;
+bool g_hintAnyExtended = true;
+
+CpuTexMeta* FindOrInsertCpuTex(u64 key) noexcept
+{
+    u32 idx = HashTexKey(key) & kCpuTexMask;
+    u32 firstFree = kCpuTexCap;
+    for (u32 step = 0; step < kCpuTexCap; step++)
+    {
+        CpuTexMeta& e = g_cpuTexTable[idx];
+        if (!e.occupied)
+        {
+            u32 ins = (firstFree < kCpuTexCap) ? firstFree : idx;
+            CpuTexMeta& dst = g_cpuTexTable[ins];
+            dst = {};
+            dst.key = key;
+            dst.occupied = true;
+            g_cpuTexCount++;
+            return &dst;
+        }
+        if (e.key == key) return &e;
+        idx = (idx + 1u) & kCpuTexMask;
+    }
+    return nullptr;
+}
+
+void RebuildCpuTexTable() noexcept
+{
+    static CpuTexMeta tmp[kCpuTexCap];
+    u32 n = 0;
+    for (u32 i = 0; i < kCpuTexCap; i++)
+    {
+        if (g_cpuTexTable[i].occupied)
+            tmp[n++] = g_cpuTexTable[i];
+        g_cpuTexTable[i].occupied = false;
+    }
+    g_cpuTexCount = 0;
+    for (u32 i = 0; i < n; i++)
+    {
+        u32 idx = HashTexKey(tmp[i].key) & kCpuTexMask;
+        while (g_cpuTexTable[idx].occupied) idx = (idx + 1u) & kCpuTexMask;
+        g_cpuTexTable[idx] = tmp[i];
+        g_cpuTexCount++;
+    }
+}
 
 void SourceRanges(u32 texParam, u32 texPal, u32& tex0, u32& tex1, u32& pal0, u32& pal1)
 {
@@ -583,6 +656,12 @@ void CaptureRenderRegs(const GPU& gpu, RenderRegs& out)
     out.PalMem = gpu.VRAMFlat_TexPal;
 }
 
+void SetReplayHints(bool allFullViewport, bool anyExtended)
+{
+    g_hintAllFullViewport = allFullViewport;
+    g_hintAnyExtended = anyExtended;
+}
+
 bool BuildScene(const GPU& gpu, Polygon* const* list, u32 count, int W, int H)
 {
     RenderRegs regs;
@@ -618,29 +697,30 @@ bool BuildSceneRegs(const RenderRegs& g, Polygon* const* list, u32 count, int W,
     g_buildCounter++;
 
     // Keep CPU & GL texture caches synchronized via safe LRU eviction (never wipe in-flight Frame N textures!)
-    if (g_cpuTexMeta.size() > 512)
+    if (g_cpuTexCount > 512u)
     {
-        for (auto it = g_cpuTexMeta.begin(); it != g_cpuTexMeta.end();)
+        bool evicted = false;
+        for (u32 i = 0; i < kCpuTexCap; i++)
         {
-            if (g_buildCounter - it->second.lastBuild >= 16)
+            CpuTexMeta& m = g_cpuTexTable[i];
+            if (m.occupied && (g_buildCounter - m.lastBuild) >= 16u)
             {
-                newEvicts.push_back(it->first);
-                it = g_cpuTexMeta.erase(it);
-            }
-            else
-            {
-                ++it;
+                newEvicts.push_back(m.key);
+                m.occupied = false;
+                m.valid = false;
+                evicted = true;
             }
         }
+        if (evicted) RebuildCpuTexTable();
     }
 
     // Invalidate any CPU texture metadata whose 512-byte VRAM source blocks changed
     if (g_anyTexDirty)
     {
-        for (auto& kv : g_cpuTexMeta)
+        for (u32 i = 0; i < kCpuTexCap; i++)
         {
-            CpuTexMeta& m = kv.second;
-            if (m.valid &&
+            CpuTexMeta& m = g_cpuTexTable[i];
+            if (m.occupied && m.valid &&
                 (AnyBlockChanged(g_dirtyTexBlocks, 16, m.tex0, m.tex1) ||
                  AnyBlockChanged(g_dirtyPalBlocks, 4, m.pal0, m.pal1)))
             {
@@ -727,20 +807,21 @@ bool BuildSceneRegs(const RenderRegs& g, Polygon* const* list, u32 count, int W,
     const u8* const texMem = g.TexMem;
     const u8* const palMem = g.PalMem;
 
-    // 1-entry MRU cache avoids g_cpuTexMeta unordered_map lookups on ~85% of consecutive polygons!
+    // 1-entry MRU cache + flat L2-resident table avoids unordered_map overhead on Core 3!
     u64 lastTexKey = ~0ull;
     auto ensureTexture = [&](u32 texParam, u32 texPal) -> u64 {
         const u32 fmt = (texParam >> 26) & 7u;
         if (!texturing || fmt == 0) return 0ull;
         const u64 key = (u64)(texParam & 0x3FFFFFFFu) | ((u64)(fmt == 7u ? 0u : texPal) << 32);
         if (key == lastTexKey) return key;
-        auto& meta = g_cpuTexMeta[key];
-        meta.lastBuild = g_buildCounter;
-        if (!meta.valid)
+        CpuTexMeta* meta = FindOrInsertCpuTex(key);
+        if (!meta) return 0ull;
+        meta->lastBuild = g_buildCounter;
+        if (!meta->valid)
         {
             const u16 tw = (u16)(8u << ((texParam >> 20) & 7u));
             const u16 th = (u16)(8u << ((texParam >> 23) & 7u));
-            SourceRanges(texParam, texPal, meta.tex0, meta.tex1, meta.pal0, meta.pal1);
+            SourceRanges(texParam, texPal, meta->tex0, meta->tex1, meta->pal0, meta->pal1);
             PendingTexUpload up;
             up.key = key;
             up.w = tw;
@@ -750,7 +831,7 @@ bool BuildSceneRegs(const RenderRegs& g, Polygon* const* list, u32 count, int W,
             up.rgba.resize((size_t)tw * th);
             DecodeTextureRGBA8(texMem, palMem, texParam, texPal, up.rgba.data());
             newUploads.push_back(std::move(up));
-            meta.valid = true;
+            meta->valid = true;
         }
         lastTexKey = key;
         return key;
@@ -787,23 +868,31 @@ bool BuildSceneRegs(const RenderRegs& g, Polygon* const* list, u32 count, int W,
         VitaGLVert v[10];
         const u32 nv = std::min<u32>(poly->NumVertices, 10u);
         // Use exact unquantized clip-space Position[0,1,3] whenever the polygon uses the full
-        // viewport and was not edge-stretched via HiresPosition only. Never let a bitmask-wrapped
-        // HiresPosition (> 4096 or > 3072) disable exact clip-space coordinates!
+        // viewport and was not edge-stretched via HiresPosition only. When Replay verified full
+        // viewport & zero ExtendToEdges mutations, skip the per-vertex float divide loop completely!
         bool useExactClip = (nv >= 3);
-        for (u32 i = 0; i < nv && useExactClip; i++)
+        if (g_hintAllFullViewport && !g_hintAnyExtended)
         {
-            const Vertex* vtx = poly->Vertices[i];
-            if (vtx->Position[3] <= 0) { useExactClip = false; break; }
-            const s32 hx = vtx->HiresPosition[0];
-            const s32 hy = vtx->HiresPosition[1];
-            if (hx < 0 || hx > 4096 || hy < 0 || hy > 3072) continue;
-            const float invRW = 1.0f / (float)vtx->Position[3];
-            const float rawNdcX = (float)vtx->Position[0] * invRW;
-            const float rawNdcY = (float)vtx->Position[1] * invRW;
-            const float hiNdcX = (float)hx * invX - 1.0f;
-            const float hiNdcY = 1.0f - (float)hy * invY;
-            if (std::fabs(rawNdcX - hiNdcX) > 0.008f || std::fabs(rawNdcY - hiNdcY) > 0.008f)
-                useExactClip = false;
+            for (u32 i = 0; i < nv; i++)
+                if (poly->Vertices[i]->Position[3] <= 0) { useExactClip = false; break; }
+        }
+        else
+        {
+            for (u32 i = 0; i < nv && useExactClip; i++)
+            {
+                const Vertex* vtx = poly->Vertices[i];
+                if (vtx->Position[3] <= 0) { useExactClip = false; break; }
+                const s32 hx = vtx->HiresPosition[0];
+                const s32 hy = vtx->HiresPosition[1];
+                if (hx < 0 || hx > 4096 || hy < 0 || hy > 3072) continue;
+                const float invRW = 1.0f / (float)vtx->Position[3];
+                const float rawNdcX = (float)vtx->Position[0] * invRW;
+                const float rawNdcY = (float)vtx->Position[1] * invRW;
+                const float hiNdcX = (float)hx * invX - 1.0f;
+                const float hiNdcY = 1.0f - (float)hy * invY;
+                if (std::fabs(rawNdcX - hiNdcX) > 0.008f || std::fabs(rawNdcY - hiNdcY) > 0.008f)
+                    useExactClip = false;
+            }
         }
         float maxPolyW = 0.0f;
         for (u32 i = 0; i < nv; i++)
@@ -941,7 +1030,7 @@ bool BuildSceneRegs(const RenderRegs& g, Polygon* const* list, u32 count, int W,
                         const float len2 = dx * dx + dy * dy;
                         if (len2 > 1e-4f)
                         {
-                            const float invL = 1.0f / std::sqrt(len2);
+                            const float invL = FastInvSqrt(len2);
                             nx[i] = sign * dy * invL;
                             ny[i] = -sign * dx * invL;
                         }
@@ -1383,8 +1472,11 @@ void Reset()
     g_prevFrontIdx = -1;
     g_renderIdx = -1;
     g_hasScene.store(false, std::memory_order_release);
-    g_cpuTexMeta.clear();
+    memset(g_cpuTexTable, 0, sizeof(g_cpuTexTable));
+    g_cpuTexCount = 0;
     g_buildCounter = 0;
+    g_hintAllFullViewport = false;
+    g_hintAnyExtended = true;
     memset(g_dirtyTexBlocks, 0xFF, sizeof(g_dirtyTexBlocks));
     memset(g_dirtyPalBlocks, 0xFF, sizeof(g_dirtyPalBlocks));
     g_anyTexDirty = true;

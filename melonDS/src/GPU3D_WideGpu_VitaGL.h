@@ -38,10 +38,13 @@ struct RenderRegs
     const u8* PalMem = nullptr;
 };
 
-// Snapshot render registers from gpu on Core 0 before handing off to Core 1 worker.
+// Snapshot render registers from gpu on Core 0 before handing off to Core 3 worker.
 void CaptureRenderRegs(const GPU& gpu, RenderRegs& out);
 
-// Build batched vertex/draw scene from snapshotted regs (safe to run asynchronously on Core 1!).
+// Hints from WideAccess::Replay/ExtendToEdges for fast BuildSceneRegs exact-clip path.
+void SetReplayHints(bool allFullViewport, bool anyExtended);
+
+// Build batched vertex/draw scene from snapshotted regs (safe to run asynchronously on Core 3!).
 bool BuildSceneRegs(const RenderRegs& regs, Polygon* const* list, u32 count, int w, int h);
 
 // Build batched vertex/draw scene for a widescreen 3D frame on the emulator thread (no GL calls!).

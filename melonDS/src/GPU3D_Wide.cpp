@@ -36,6 +36,7 @@ namespace melonDS
 WideState Wide;
 
 bool YSort(Polygon* a, Polygon* b);
+void SetVitaGLFastReplay(bool on) noexcept;
 
 namespace
 {
@@ -571,6 +572,33 @@ struct WideAccess
         // vertex moved more than an eighth of the screen: that is a different polygon or a
         // camera cut, not motion to smooth out.
         auto movement = [](const RawPolygon& a, const RawPolygon& b, int nverts, s64& mx, s64& my) -> bool {
+#ifdef __vita__
+            // Avoid slow software 64-bit __aeabi_ldivmod inside O(N*96) & O(N*512) pairing loops!
+            // |diff * 512 / w| > 128  <=>  |diff| * 4 > w (integer shift reject) + 1 VFP fdiv per vertex.
+            s32 sumX = 0, sumY = 0;
+            for (int i = 0; i < nverts; i++)
+            {
+                s32 wa = a.Vertices[i].Position[3], wb = b.Vertices[i].Position[3];
+                if (wa < 0) wa = -wa;
+                if (wb < 0) wb = -wb;
+                s32 w = (wa > wb ? wa : wb);
+                if (w < 4096) w = 4096;
+                const s32 dxRaw = b.Vertices[i].Position[0] - a.Vertices[i].Position[0];
+                const s32 dyRaw = b.Vertices[i].Position[1] - a.Vertices[i].Position[1];
+                const u32 adx = (u32)(dxRaw < 0 ? -dxRaw : dxRaw);
+                const u32 ady = (u32)(dyRaw < 0 ? -dyRaw : dyRaw);
+                if (adx > ((u32)w >> 2) || ady > ((u32)w >> 2)) return false;
+                const float scale = 512.0f / (float)w;
+                const s32 dx = (s32)((float)dxRaw * scale);
+                const s32 dy = (s32)((float)dyRaw * scale);
+                if (dx > 128 || dx < -128 || dy > 128 || dy < -128) return false;
+                sumX += dx;
+                sumY += dy;
+            }
+            mx = (nverts == 4) ? (sumX / 4) : (sumX / 3);
+            my = (nverts == 4) ? (sumY / 4) : (sumY / 3);
+            return true;
+#else
             s64 sum[2] = { 0, 0 };
             for (int i = 0; i < nverts; i++)
             {
@@ -589,6 +617,7 @@ struct WideAccess
             mx = sum[0] / nverts;
             my = sum[1] / nverts;
             return true;
+#endif
         };
         // How far a pairing is from what the rest of the picture does: the scene as a whole
         // moves with the camera, so the right partner of a polygon is the one that moved
@@ -596,6 +625,23 @@ struct WideAccess
         // with a different one of the same model whenever the picture moved by more than
         // half the distance between them: running, and most at the bottom of the screen.)
         auto unlike = [](const RawPolygon& a, const RawPolygon& b, int nverts, s64 rx, s64 ry) -> s64 {
+#ifdef __vita__
+            s32 total = 0;
+            const s32 irx = (s32)rx, iry = (s32)ry;
+            for (int i = 0; i < nverts; i++)
+            {
+                s32 wa = a.Vertices[i].Position[3], wb = b.Vertices[i].Position[3];
+                if (wa < 0) wa = -wa;
+                if (wb < 0) wb = -wb;
+                s32 w = (wa > wb ? wa : wb);
+                if (w < 4096) w = 4096;
+                const float scale = 512.0f / (float)w;
+                const s32 dx = (s32)((float)(b.Vertices[i].Position[0] - a.Vertices[i].Position[0]) * scale) - irx;
+                const s32 dy = (s32)((float)(b.Vertices[i].Position[1] - a.Vertices[i].Position[1]) * scale) - iry;
+                total += (dx < 0 ? -dx : dx) + (dy < 0 ? -dy : dy);
+            }
+            return total;
+#else
             s64 total = 0;
             for (int i = 0; i < nverts; i++)
             {
@@ -609,6 +655,7 @@ struct WideAccess
                 total += (dx < 0 ? -dx : dx) + (dy < 0 ? -dy : dy);
             }
             return total;
+#endif
         };
 
         // The movement most pairings agree on: every polygon votes with each candidate it
@@ -742,7 +789,7 @@ struct WideAccess
     static void Replay(GPU3D& g, bool interpolate, s64 xnum, s64 xden, Vertex* vram, Polygon* pram,
         Polygon** list, u32& numPolys, u32& matched, const std::vector<GPU3D::RawPolygon>& rawCur,
         const std::vector<GPU3D::RawPolygon>& rawPrev, u32 polyLimit = 2048, u32 vertLimit = 6144,
-        const Pairing* pairing = nullptr)
+        const Pairing* pairing = nullptr, bool vitaGLFast = false, bool* outAllFullVp = nullptr)
     {
         const u32 savedPolyLimit = g.PolygonLimit, savedVertLimit = g.VertexLimit;
         g.PolygonLimit = polyLimit;
@@ -768,6 +815,8 @@ struct WideAccess
         g.NumVertices = g.NumPolygons = g.NumOpaquePolygons = 0;
         g.LastStripPolygon = nullptr;
         g.InReplay = true;
+        if (vitaGLFast) SetVitaGLFastReplay(true);
+        bool allFullVp = true;
 
         // The pairs: worked out here, or already (see Pair).
         static thread_local Pairing local;
@@ -916,10 +965,14 @@ struct WideAccess
             g.Viewport[3] = cur.Viewport[3];
             g.Viewport[4] = (cur.Viewport[2] - cur.Viewport[0] + 1) & 0x1FFu;
             g.Viewport[5] = (cur.Viewport[1] - cur.Viewport[3] + 1) & 0xFFu;
+            if (cur.Viewport[0] != 0 || cur.Viewport[3] != 0 || g.Viewport[4] != 256u || g.Viewport[5] != 192u)
+                allFullVp = false;
             g.NumConsecutivePolygons = cur.NumConsecutivePolygons;
             if (cur.StripStart || !keepStrip) g.LastStripPolygon = nullptr;
             g.SubmitPolygon();
         }
+        if (vitaGLFast) SetVitaGLFastReplay(false);
+        if (outAllFullVp) *outAllFullVp = allFullVp;
 
         numPolys = g.NumPolygons;
         if (g.NumPolygons)
@@ -933,7 +986,16 @@ struct WideAccess
                 else
                     list[io++] = poly;
             }
-            std::stable_sort(list, list + ((g.FlushAttributes & 0x1) ? g.NumOpaquePolygons : g.NumPolygons), YSort);
+            if (vitaGLFast)
+            {
+                // Hardware Z-buffer resolves opaque occlusion; only auto-sort translucent polygons when requested.
+                if (!(g.FlushAttributes & 0x1) && g.NumOpaquePolygons < g.NumPolygons)
+                    std::stable_sort(list + g.NumOpaquePolygons, list + g.NumPolygons, YSort);
+            }
+            else
+            {
+                std::stable_sort(list, list + ((g.FlushAttributes & 0x1) ? g.NumOpaquePolygons : g.NumPolygons), YSort);
+            }
         }
         g.PolygonLimit = savedPolyLimit;
         g.VertexLimit = savedVertLimit;
@@ -994,6 +1056,9 @@ struct WideAccess
         static inline Pairing Shared;
         static inline bool Paired; // pairs are being worked out for this frame
         static inline std::vector<GPU3D::RawPolygon> Cur, Prev;
+        static inline u64 CurVBlankId = 0;
+        static inline bool VitaGLFullVp[2] = { false, false }; // [0]=real, [1]=interp
+        static inline bool VitaGLAnyExt[2] = { true, true };
         static inline s64 XNum = 1, XDen = 1;
         static inline float View = 256;
         static inline std::thread Thread;
@@ -1041,8 +1106,11 @@ struct WideAccess
                     }
                     else
                     {
-                        Polygon** lst = (VitaGLInterp && NumInterp) ? ListInterp.data() : ListReal.data();
-                        const u32 cnt = (VitaGLInterp && NumInterp) ? NumInterp : NumReal;
+                        const bool useInterp = VitaGLInterp && NumInterp;
+                        Polygon** lst = useInterp ? ListInterp.data() : ListReal.data();
+                        const u32 cnt = useInterp ? NumInterp : NumReal;
+                        const int hi = useInterp ? 1 : 0;
+                        VitaGLWide::SetReplayHints(VitaGLFullVp[hi], VitaGLAnyExt[hi]);
                         VitaGLWide::BuildSceneRegs(VitaGLRegs, lst, cnt, VitaGLW, VitaGLH);
                     }
                     VitaDiag::wideState[3].store(1, std::memory_order_relaxed);
@@ -1102,19 +1170,28 @@ struct WideAccess
         static void Build(int which)
         {
             u32 matched;
+#ifdef __vita__
+            const bool vglFast = VitaGLWide::IsEnabled();
+#else
+            const bool vglFast = false;
+#endif
             if (which == 0)
                 Pair(Cur, Prev, true, Shared);
             else if (which == 1)
             {
+                bool fullVp = false;
                 Replay(*Jobs[1].Engine, true, XNum, XDen, VtxInterp.data(), PolyInterp.data(), ListInterp.data(), NumInterp, matched,
-                    Cur, Prev, MaxPolygons, MaxVertices, &Shared);
-                ExtendToEdges(ListInterp.data(), NumInterp, View, true);
+                    Cur, Prev, MaxPolygons, MaxVertices, &Shared, vglFast, &fullVp);
+                VitaGLFullVp[1] = fullVp;
+                VitaGLAnyExt[1] = ExtendToEdges(ListInterp.data(), NumInterp, View, true);
             }
             else
             {
+                bool fullVp = false;
                 Replay(*Jobs[2].Engine, false, XNum, XDen, VtxReal.data(), PolyReal.data(), ListReal.data(), NumReal, matched,
-                    Cur, Prev, MaxPolygons, MaxVertices);
-                ExtendToEdges(ListReal.data(), NumReal, View, false);
+                    Cur, Prev, MaxPolygons, MaxVertices, nullptr, vglFast, &fullVp);
+                VitaGLFullVp[0] = fullVp;
+                VitaGLAnyExt[0] = ExtendToEdges(ListReal.data(), NumReal, View, false);
             }
         }
         // Waits for the in-between frame's pairs (0), also its lists (1), or everything (2).
@@ -1176,16 +1253,35 @@ struct WideAccess
 #endif
                 Thread = std::thread(Loop);
             }
-            if (!interpolate && !g.InterpolationEnabled)
+#ifdef __vita__
+            // Zero-copy swap on Vita: eliminates ~720 KB RawCurrent/RawPrevious memcpy on Core 0 at VCount 192!
+            if (VitaGLWide::IsEnabled())
             {
+                if (interpolate && CurVBlankId == g.LastFlushVBlank && !Cur.empty())
+                    Prev.swap(Cur);
+                else if (interpolate)
+                    Prev = g.RawPrevious;
+                else
+                    Prev.clear();
                 Cur.swap(g.RawCurrent);
                 g.RawCurrent.clear();
-                g.RawPrevious.clear();
+                CurVBlankId = g.VBlankCount;
             }
             else
-                Cur = g.RawCurrent;
-            if (interpolate) Prev = g.RawPrevious;
-            else Prev.clear();
+#endif
+            {
+                if (!interpolate && !g.InterpolationEnabled)
+                {
+                    Cur.swap(g.RawCurrent);
+                    g.RawCurrent.clear();
+                    g.RawPrevious.clear();
+                }
+                else
+                    Cur = g.RawCurrent;
+                if (interpolate) Prev = g.RawPrevious;
+                else Prev.clear();
+                CurVBlankId = g.VBlankCount;
+            }
             XNum = xnum;
             XDen = xden;
             View = view;
@@ -1255,6 +1351,7 @@ struct WideAccess
                 j.Busy = j.Started = false;
             }
             Paired = false;
+            CurVBlankId = 0;
         }
     };
 
@@ -1413,7 +1510,7 @@ struct WideAccess
     static constexpr u8 HoldFrames = 4;
     static bool Continued(const char* result) { return result[0] == 'c' || result[0] == 's'; }
 
-    static void ExtendToEdges(Polygon** list, u32 count, float view, bool interp)
+    static bool ExtendToEdges(Polygon** list, u32 count, float view, bool interp)
     {
         static const bool off = getenv("SSR_WIDE_NO_EXTEND") != nullptr; // (to compare)
         // Only the layers of the distance are continued, not what is nearer: on the stairs to
@@ -1429,8 +1526,9 @@ struct WideAccess
         if (trace) traceCall++;
         static const bool log = getenv("SSR_WIDE_EXTEND_LOG") != nullptr; // (development aid)
         static const bool hold = !getenv("SSR_WIDE_EXTEND_NO_HOLD"); // (to compare)
-        if (off || !Wide.ExtendEdges) { HeldPrev.clear(); return; }
+        if (off || !Wide.ExtendEdges) { HeldPrev.clear(); return false; }
         if (!interp) HeldNow.clear();
+        bool anyModified = false;
         static thread_local std::vector<u8> heldTaken;
         heldTaken.assign(HeldPrev.size(), 0);
         // Whether polygon i is shown continued on `side`, the rules wanting it or not (`want`).
@@ -1529,6 +1627,8 @@ struct WideAccess
                     b.x0, b.x1, b.y0, b.y1, b.w0, b.w1, b.side, list[i]->Translucent ? 1 : 0, (list[i]->Attr >> 16) & 31,
                     list[i]->TexParam, list[i]->NumVertices);
             }
+        if (!any && HeldPrev.empty())
+            return false;
         for (u32 i = 0; i < count && (any || hold); i++)
         {
             const Box b = boxes[i];
@@ -1574,6 +1674,7 @@ struct WideAccess
                     if (hold && strip && decide(i, side, false, b.x0, b.x1, b.y0, b.y1))
                     {
                         const char* r = Continue(list[i], side, nearX, limit, edge, layer, 2);
+                        anyModified = true;
                         if (trace)
                             fprintf(stderr, "[xt] %u %c %c %c tex %08x n %u x %d-%d y %d-%d w %d-%d far %d held-out-%s %d\n", traceCall, interp ? 'i' : 'r',
                                 side == 1 ? 'L' : 'R', layer ? 'F' : 'N', list[i]->TexParam, list[i]->NumVertices, b.x0, b.x1, b.y0, b.y1,
@@ -1620,12 +1721,14 @@ struct WideAccess
                     fprintf(stderr, "[extend]   beside it: polygon %d (x %d-%d, y %d-%d, w %d-%d)\n", blocker, boxes[blocker].x0, boxes[blocker].x1,
                         boxes[blocker].y0, boxes[blocker].y1, boxes[blocker].w0, boxes[blocker].w1);
                 const char* result = blocker >= 0 ? "blocked" : Continue(list[i], side, nearX, limit, edge, layer, hold ? 0 : 1);
+                if (!hold && blocker < 0 && Continued(result)) anyModified = true;
                 if (hold)
                 {
                     const bool want = Continued(result);
                     if (decide(i, side, want, b.x0, b.x1, b.y0, b.y1))
                     {
                         const char* r = Continue(list[i], side, nearX, limit, edge, layer, want ? 1 : 2);
+                        anyModified = true;
                         if (!want) result = r[0] == 'c' ? "held-carried" : "held-stretched";
                     }
                     else if (want)
@@ -1638,6 +1741,7 @@ struct WideAccess
             }
         }
         if (!interp) HeldPrev.swap(HeldNow);
+        return anyModified;
     }
 
     // Moves a polygon's corners at one end (in its outer half, `nearX` being its middle, and
@@ -1942,6 +2046,7 @@ struct WideAccess
             const bool palChanged = gpu.MakeVRAMFlat_TexPalCoherent(texPalDirty);
             if (texChanged || palChanged)
                 VitaGLWide::NoteTexChanges(textureDirty.Data, texPalDirty.Data);
+            VitaGLWide::SetReplayHints(false, true);
             if (VitaGLWide::BuildScene(gpu, list, npolys, W, H))
             {
                 WideBuffer& b = Bufs[Next];

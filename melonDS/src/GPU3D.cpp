@@ -74,6 +74,10 @@ void WideWaitForTextures();
 void WideReplay(GPU3D& g, bool interpolate, Vertex* vram, Polygon* pram, Polygon** list,
     u32& numPolys, u32& matched);
 
+// Pass 25: Thread-local fast Replay mode for SGX543MP4+ hardware 3D (zero GPU3D struct layout change).
+static thread_local bool g_vitaGLFastReplay = false;
+void SetVitaGLFastReplay(bool on) noexcept { g_vitaGLFastReplay = on; }
+
 using Platform::Log;
 using Platform::LogLevel;
 
@@ -2277,6 +2281,195 @@ void GPU3D::SubmitPolygon() noexcept
     }
 
     // clipping
+    if (__builtin_expect(InReplay && g_vitaGLFastReplay, 0))
+    {
+        // Pass 25: Fast VitaGL hardware-3D Replay path!
+        // SGX543MP4+ clips Left/Right/Top/Bottom in hardware with full projective precision.
+        // We only run software Sutherland-Hodgman ClipPolygon when near/far Z planes or w<=0
+        // are intersected (<2% of polygons), and skip SW-only FinalPosition/ViewportCache/YSort.
+        u32 allOut = 0x3Fu, anyOut = 0u;
+        bool anyWLe0 = false;
+        for (int i = 0; i < nverts; i++)
+        {
+            const s32 vx = clippedvertices[i].Position[0];
+            const s32 vy = clippedvertices[i].Position[1];
+            const s32 vz = clippedvertices[i].Position[2];
+            const s32 vw = clippedvertices[i].Position[3];
+            if (vw <= 0)
+            {
+                anyWLe0 = true;
+                break;
+            }
+            const u32 c = (vx > vw ? 1u : 0u) | (vx < -vw ? 2u : 0u) |
+                          (vy > vw ? 4u : 0u) | (vy < -vw ? 8u : 0u) |
+                          (vz > vw ? 16u : 0u) | (vz < -vw ? 32u : 0u);
+            allOut &= c;
+            anyOut |= c;
+        }
+        if (!anyWLe0)
+        {
+            if (allOut != 0u || (!(CurPolygonAttr & (1 << 12)) && (anyOut & 16u)))
+            {
+                LastStripPolygon = NULL;
+                return;
+            }
+        }
+        if (anyWLe0 || (anyOut & 48u))
+        {
+            nverts = ClipPolygon<true>(*this, clippedvertices, nverts, clipstart);
+            if (nverts == 0)
+            {
+                LastStripPolygon = NULL;
+                return;
+            }
+        }
+        if (NumPolygons >= PolygonLimit || NumVertices + nverts > VertexLimit)
+        {
+            LastStripPolygon = NULL;
+            return;
+        }
+
+        const float vpScaleX = (float)Viewport[4] * 8.0f;
+        const float vpScaleY = (float)Viewport[5] * 8.0f;
+        const s32 vpOffX = (s32)(Viewport[0] << 4);
+        const s32 vpOffY = (s32)(Viewport[3] << 4);
+        float invWF[10];
+        for (int i = clipstart; i < nverts; i++)
+        {
+            Vertex* vtx = &clippedvertices[i];
+            vtx->Position[3] &= 0x00FFFFFF;
+            const u32 w = (u32)vtx->Position[3];
+            if (w == 0x1000u)
+            {
+                const float invW = 1.0f / 4096.0f;
+                invWF[i] = invW;
+                vtx->HiresPosition[0] = (s32)((float)(vtx->Position[0] + 4096) * (vpScaleX * invW)) + vpOffX;
+                vtx->HiresPosition[1] = (s32)((float)(4096 - vtx->Position[1]) * (vpScaleY * invW)) + vpOffY;
+            }
+            else if (w != 0u)
+            {
+                const float invW = 1.0f / (float)w;
+                invWF[i] = invW;
+                const float fx = (float)(vtx->Position[0] + (s32)w) * invW * vpScaleX + (float)vpOffX;
+                const float fy = (float)((s32)w - vtx->Position[1]) * invW * vpScaleY + (float)vpOffY;
+                vtx->HiresPosition[0] = (s32)std::clamp(fx, -4096.0f, 8192.0f);
+                vtx->HiresPosition[1] = (s32)std::clamp(fy, -4096.0f, 8192.0f);
+            }
+            else
+            {
+                invWF[i] = 0.0f;
+                vtx->HiresPosition[0] = vpOffX;
+                vtx->HiresPosition[1] = vpOffY;
+            }
+        }
+
+        Polygon* poly = &CurPolygonRAM[NumPolygons++];
+        poly->NumVertices = 0;
+        poly->Attr = CurPolygonAttr;
+        poly->TexParam = TexParam;
+        poly->TexPalette = TexPalette;
+        poly->Degenerate = false;
+        poly->Type = polytype;
+        poly->FacingView = facingview;
+
+        const u32 texfmt = (TexParam >> 26) & 0x7u;
+        const u32 polyalpha = (CurPolygonAttr >> 16) & 0x1Fu;
+        poly->Translucent = (texfmt == 1u || texfmt == 6u) || (polyalpha > 0u && polyalpha < 31u);
+        poly->IsShadowMask = ((CurPolygonAttr & 0x3F000030u) == 0x00000030u);
+        poly->IsShadow = ((CurPolygonAttr & 0x30u) == 0x30u) && !poly->IsShadowMask;
+        if (!poly->Translucent) NumOpaquePolygons++;
+
+        if (LastStripPolygon && clipstart > 0)
+        {
+            if (nverts == lastpolyverts)
+            {
+                poly->Vertices[0] = reusedvertices[0];
+                poly->Vertices[1] = reusedvertices[1];
+            }
+            else
+            {
+                CurVertexRAM[NumVertices] = *reusedvertices[0];
+                poly->Vertices[0] = &CurVertexRAM[NumVertices];
+                CurVertexRAM[NumVertices + 1] = *reusedvertices[1];
+                poly->Vertices[1] = &CurVertexRAM[NumVertices + 1];
+                NumVertices += 2;
+            }
+            poly->NumVertices += 2;
+        }
+        for (int i = clipstart; i < nverts; i++)
+        {
+            Vertex* vtx = &CurVertexRAM[NumVertices++];
+            *vtx = clippedvertices[i];
+            poly->Vertices[i] = vtx;
+            poly->NumVertices++;
+            vtx->FinalColor[0] = vtx->Color[0] >> 12;
+            if (vtx->FinalColor[0]) vtx->FinalColor[0] = (vtx->FinalColor[0] << 4) + 0xF;
+            vtx->FinalColor[1] = vtx->Color[1] >> 12;
+            if (vtx->FinalColor[1]) vtx->FinalColor[1] = (vtx->FinalColor[1] << 4) + 0xF;
+            vtx->FinalColor[2] = vtx->Color[2] >> 12;
+            if (vtx->FinalColor[2]) vtx->FinalColor[2] = (vtx->FinalColor[2] << 4) + 0xF;
+        }
+
+        u32 wsize = 0;
+        s32 ytop = 192, ybot = 0;
+        const bool needTransSort = poly->Translucent && !(FlushAttributes & 0x1);
+        for (int i = 0; i < nverts; i++)
+        {
+            Vertex* vtx = poly->Vertices[i];
+            const u32 w = (u32)vtx->Position[3];
+            if (w == 0u) poly->Degenerate = true;
+            else
+            {
+                const u32 ws = (35u - (u32)__builtin_clz(w)) & ~3u;
+                if (ws > wsize) wsize = ws;
+            }
+            if (needTransSort)
+            {
+                const s32 py = std::clamp(vtx->HiresPosition[1] >> 4, 0, 192);
+                if (py < ytop) ytop = py;
+                if (py > ybot) ybot = py;
+            }
+        }
+        poly->SortKey = needTransSort ? ((ybot << 8) | ytop | 0x10000) : 0;
+        poly->WBuffer = (FlushAttributes & 0x2);
+        const bool isWBuf = poly->WBuffer;
+        for (int i = 0; i < nverts; i++)
+        {
+            Vertex* vtx = poly->Vertices[i];
+            const s32 rw = vtx->Position[3];
+            s32 wn, wshifted;
+            if (wsize < 16u)
+            {
+                wn = rw << (16u - wsize);
+                wshifted = wn >> (16u - wsize);
+            }
+            else
+            {
+                wn = rw >> (wsize - 16u);
+                wshifted = wn << (wsize - 16u);
+            }
+            s32 z;
+            if (isWBuf)
+                z = wshifted;
+            else if (rw == 0x1000)
+            {
+                const s32 depth = vtx->Position[2];
+                z = depth <= -4096 ? 0 : depth > 4096 ? 0xFFFFFF : (depth * 4 + 0x3FFF) * 0x200;
+            }
+            else if (rw > 0)
+            {
+                const float invW = (i >= clipstart) ? invWF[i] : (1.0f / (float)rw);
+                const float zf = ((float)vtx->Position[2] * 16384.0f * invW + 16383.0f) * 512.0f;
+                z = (s32)std::clamp(zf, 0.0f, 16777215.0f);
+            }
+            else
+                z = 0x7FFE00;
+            poly->FinalZ[i] = z;
+            poly->FinalW[i] = wn;
+        }
+        LastStripPolygon = (PolygonMode >= 2) ? poly : NULL;
+        return;
+    }
 
     nverts = ClipPolygon<true>(*this, clippedvertices, nverts, clipstart);
     if (nverts == 0)

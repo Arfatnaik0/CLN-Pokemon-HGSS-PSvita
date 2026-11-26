@@ -251,10 +251,12 @@ void PinHelperThread(int role)
     }
     if (role == -1)
     {
-        // Wide polygon list builder + async VitaGLWide::BuildScene runs on Core 1 (which is idle
-        // whenever wide 3D replaces DS SoftRenderer!) so it never contends with Core 0 or Core 2 UI.
+        // Pass 25: True 4-Core 3D pipeline split! Run wide polygon lists + async VitaGLWide::BuildSceneRegs
+        // on unlocked Core 3 (0x80000, prio 92: below SPU=86, 3D w1=89, 2D A=90) so Core 1 runs 3D geom
+        // (prio 91) 100% uncontended in parallel with Core 3's Pair/Replay/VitaGL scene building!
         VitaDiag::wideThread[3].store((uint32_t)self, std::memory_order_relaxed);
-        configure_thread("wide lists", self, SCE_KERNEL_CPU_MASK_USER_1, 92);
+        const int mask = c3 ? SCE_KERNEL_CPU_MASK_SYSTEM : SCE_KERNEL_CPU_MASK_USER_1;
+        configure_thread("wide lists", self, mask, 92);
         return;
     }
 

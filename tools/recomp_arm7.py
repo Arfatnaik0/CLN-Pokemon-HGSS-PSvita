@@ -77,6 +77,51 @@ ASM_INLINE_HLES_KEEPF = {
     'rc_hle_CP_SaveContext': 'rc_asm_hle_CP_SaveContext',
     'rc_hle_CP_RestoreContext': 'rc_asm_hle_CP_RestoreContext',
 }
+# Track A Vita-only pure-ASM HLEs (ARM & Thumb, exact opcode-fingerprinted, HG == SS).
+ARM7_EXTRA_HLE = {
+    (0x020D4794, 0xE1530002): ('rc_asm_hle_MI_CpuFill16_Loop', (0xBA000000, 0xEA000000, 0xE18100B3, 0xBA000000, 0xEA000000, 0xE2833002, 0xBAFFFFF7, 0xE12FFF1E)),
+    (0x020D47BC, 0xE15C0002): ('rc_asm_hle_MI_CpuCopy16_Loop', (0xBA000000, 0xEA000000, 0xE19030BC, 0xBA000000, 0xEA000000, 0xE18130BC, 0xBA000000, 0xEA000000, 0xE28CC002, 0xBAFFFFF4, 0xE12FFF1E)),
+    (0x020D47F0, 0xE151000C): ('rc_asm_hle_MI_CpuFill32_Loop', (0xBA000000, 0xEA000000, 0xE8A10001, 0xBAFFFFFA, 0xE12FFF1E)),
+    (0x020D480C, 0xE151000C): ('rc_asm_hle_MI_CpuCopy32_Loop', (0xBA000000, 0xEA000000, 0xE8B00004, 0xBA000000, 0xEA000000, 0xE8A10004, 0xBAFFFFF7, 0xE12FFF1E)),
+    (0x020BAB58, 0xE92D40F8): ('rc_asm_hle_NNS_G2dMtxConcat32', (0xE24DD018, 0xE5904004, 0xE5913008, 0xE1A0C002, 0xE0C56394)),
+    (0x020F2998, 0xE020C001): ('rc_asm_hle_s32_div', (0xE20CC102, 0xE3500000, 0xB2600000, 0xB28CC001, 0xE3510000)),
+    (0x020F2BAC, 0xE1500001): ('rc_asm_hle_u32_div', (0x31A01000, 0x33A00000, 0x312FFF1E, 0xE3A0201C)),
+    (0x020D1004, 0xE92D43F8): ('rc_asm_hle_OS_SetIrqFunction', (0xE3A08000, 0xE3A0200C, 0xE59F406C, 0xE59F606C)),
+    (0x020D108C, 0xE59F207C): ('rc_asm_hle_OS_GetIrqFunction', (0xE3A01000, 0xE3100001, 0x0A000015, 0xE3510008)),
+}
+THUMB_ASM_HLE = {
+    (0x0201FF28, 0xB418): ('rc_asm_hle_CalcMonChecksum', (0x2300, 0x1C1C, 0x2900, 0xD905, 0x7802, 0x1C64, 0x1C40, 0x189B, 0x428C, 0xD3F9, 0x1C18, 0xBC18, 0x4770)),
+    (0x0201FF44, 0xB40F): ('rc_asm_hle_CryptMonData', (0xB5F8, 0x1C05, 0x2400, 0x084E, 0xD00A, 0xAF08, 0x1C38, 0xF000, 0xF810, 0x8829)),
+    (0x0201FF78, 0x6802): ('rc_asm_hle_LCRNG_Next', (0x4905, 0x1C13, 0x434B, 0x4904, 0x1859, 0x6001, 0x0C08, 0x0400, 0x0C00, 0x4770)),
+}
+
+
+def arm7_extra_hle_match(img, off, opc, a):
+    entry = ARM7_EXTRA_HLE.get((a, opc))
+    if not entry:
+        return None
+    name, follow = entry
+    need = (len(follow) + 1) * 4
+    if off + need > len(img):
+        return None
+    for j, exp in enumerate(follow):
+        if struct.unpack_from('<I', img, off + (j + 1) * 4)[0] != exp:
+            return None
+    return name
+
+
+def thumb_asm_hle_match(img, off, opc, a):
+    entry = THUMB_ASM_HLE.get((a, opc))
+    if not entry:
+        return None
+    name, follow = entry
+    need = (len(follow) + 1) * 2
+    if off + need > len(img):
+        return None
+    for j, exp in enumerate(follow):
+        if struct.unpack_from('<H', img, off + (j + 1) * 2)[0] != exp:
+            return None
+    return name
 # C++ HLEs that follow AAPCS (never read NZCV on entry, callers never read NZCV on return).
 # Excludes CP_SaveContext/CP_RestoreContext (assembly context-switch callers) & OS_IrqHandler*.
 NOF_CPP_HLES = set()
@@ -307,12 +352,18 @@ def compute_global_flag_liveness(sections, arm_tbl, thumb_tbl):
         img, base = sec.image, sec.base
         for r_start, r_end, thumb in sec.ranges:
             if thumb:
+                for a in range(r_start, r_end, 2):
+                    off = a - base
+                    opc = struct.unpack_from('<H', img, off)[0]
+                    hfn = thumb_asm_hle_match(img, off, opc, a)
+                    if hfn and (True, a) in nodes:
+                        nodes[(True, a)] = (FL_NONE, FL_NZCV, (), None, None, 'RET')
                 continue
             for a in range(r_start, r_end, 4):
                 off = a - base
                 opc = struct.unpack_from('<I', img, off)[0]
-                hfn = recomp.hle_match(img, off, opc, a)
-                if (hfn in ASM_INLINE_HLES or hfn in NOF_CPP_HLES) and (False, a) in nodes:
+                hfn = recomp.hle_match(img, off, opc, a) or arm7_extra_hle_match(img, off, opc, a)
+                if (hfn in ASM_INLINE_HLES or hfn in NOF_CPP_HLES or (hfn and hfn.startswith('rc_asm_hle_'))) and (False, a) in nodes:
                     r, kill, succs, ctgt, ret_k, kind = nodes[(False, a)]
                     nodes[(False, a)] = (FL_NONE, FL_NZCV, (), None, None, 'RET')
 
@@ -622,13 +673,15 @@ class Arm7Emitter:
                         i += 2
                         continue
                 kind, cond_cc, tgt = self._classify_thumb(a, opc, handler, local)
+                is_game = self.sec.base < 0xFFFF0000
+                thle = thumb_asm_hle_match(img, off, opc, a) if is_game else None
                 insns.append(dict(i=i, a=a, opc=opc, handler=handler, kind=kind, cond_cc=cond_cc,
-                                  cyc=cyc, tgt=tgt, hle_fn=None, loop_sc=None, skipcard=False))
+                                  cyc=cyc, tgt=tgt, hle_fn=thle, loop_sc=None, skipcard=False))
             else:
                 opc = struct.unpack_from('<I', img, off)[0]
                 is_game = self.sec.base < 0xFFFF0000
                 loop_sc = recomp.loop_match(img, off, opc, a, self.cend) if is_game else None
-                hle_fn = recomp.hle_match(img, off, opc, a) if is_game else None
+                hle_fn = (recomp.hle_match(img, off, opc, a) or arm7_extra_hle_match(img, off, opc, a)) if is_game else None
                 skipcard = False
                 if is_game and (opc & 0xFFF00FFF) == 0xE5900000 and off + 8 <= len(img):
                     opc1 = struct.unpack_from('<I', img, off + 4)[0]
@@ -2378,7 +2431,8 @@ class Arm7Emitter:
             if ins['hle_fn']:
                 emit_sub_r8(out, pending_cyc)
                 pending_cyc = 0
-                asm_hle = ASM_INLINE_HLES.get(ins['hle_fn']) or ASM_INLINE_HLES_KEEPF.get(ins['hle_fn'])
+                asm_hle = ins['hle_fn'] if ins['hle_fn'].startswith('rc_asm_hle_') else (
+                    ASM_INLINE_HLES.get(ins['hle_fn']) or ASM_INLINE_HLES_KEEPF.get(ins['hle_fn']))
                 if asm_hle:
                     out.append(f'    bl      {asm_hle}')
                 else:

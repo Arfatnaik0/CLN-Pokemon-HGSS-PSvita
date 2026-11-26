@@ -85,6 +85,9 @@
     .extern rc_asm_c_send32_gxfifo
     .extern rc_asm_c_g3d_send
     .extern rc_asm_c_copy16_oam
+    .extern rc_asm_c_copy_gpu
+    .extern rc_asm_c_fill16_gpu
+    .extern rc_asm_c_fill32_gpu
     .extern rc_asm_c_dma3_gxfifo
     .extern rc_asm_c_gxfifo_word
     .extern rc_async_g3d_active
@@ -539,6 +542,35 @@ rc_asm_hle_u32_div:
     ldr     r12, [r9, #OFF_R14]
     b       rc_asm_indirect_nof
 
+// Pure-ASM VFP s32_div (__aeabi_idivmod, 0x020F2998): exact 53-bit double signed
+// quotient (vcvt.s32.f64 always truncates toward zero), zero spill, zero MRS/MSR!
+    .global rc_asm_hle_s32_div
+    .align 2
+rc_asm_hle_s32_div:
+    cmp     r8, #48
+    bxle    lr
+    cmp     r1, #0
+    bxeq    lr
+    asm_hle_check_stop
+    cmn     r1, #1
+    bne     1f
+    cmp     r0, #0x80000000
+    bxeq    lr
+1:  mov     r12, r0
+    vmov    s0, r0
+    vmov    s2, r1
+    vcvt.f64.s32 d0, s0
+    vcvt.f64.s32 d1, s2
+    vdiv.f64 d0, d0, d1
+    vcvt.s32.f64 s0, d0
+    vmov    r0, s0
+    mls     r3, r0, r1, r12
+    mov     r1, r3
+    mov     r2, #0
+    sub     r8, r8, #32
+    ldr     r12, [r9, #OFF_R14]
+    b       rc_asm_indirect_nof
+
 // Pure-ASM NEON MI_Copy{32,36,48,64}B (MainRAM non-overlapping inactive-page fast path):
 // Zero spill, zero C++ call, zero MRS/MSR; falls back cleanly via bx lr on any guard fail.
     .macro asm_hle_mi_copy name, bytes, cost
@@ -625,78 +657,95 @@ rc_asm_hle_u32_div:
     asm_hle_mi_copy rc_asm_hle_MI_Copy64B, 64, 40
 
 // ============================================================================
-// Pure-ASM NEON/word HLEs for MI_CpuFill16 (0x020D4790), MI_CpuCopy16 (0x020D47B8),
-// MI_CpuFill32 (0x020D47EC), and MI_CpuCopy32 (0x020D4808).
-// Eliminates 350-800 rc_asm_try_loop spills/frame on MainRAM/DTCM copies & fills;
-// falls back cleanly via bx lr for VRAM/OAM/Pal/overlap/active-code/low-budget.
+// Pure-ASM NEON/GPU HLEs with exact partial-slice progress for MI_CpuFill16,
+// MI_CpuCopy16, MI_CpuFill32, MI_CpuCopy32, MI_Send32, MI_CpuFill8, MI_CpuCopy8.
+// Eliminates rc_asm_try_loop spills on MainRAM/DTCM AND Palette/VRAM/OAM bursts!
 // ============================================================================
-    @ Helper: validate guest write range [r1, r1 + r2) in MainRAM (inactive pages) or DTCM.
-    @ Input:  r1 = guest dst, r2 = size (>0, <=0x4000), r9 = cpu, r10 = MainRAM
-    @ Output: r4 = host dst ptr (or 0 on reject). Clobbers r6, r7.
+    @ Helper: validate guest write range [r4, r4 + r6) in MainRAM (inactive pages) or DTCM.
+    @ Input:  r4 = guest dst, r6 = size (>0, <=0x40000), r9 = cpu, r10 = MainRAM
+    @ Output: r4 = host dst ptr (or 0 on reject). Clobbers r7, r11, r12.
     .align 2
-.L_hle_resolve_dst:
-    sub     r6, r1, #0x02000000
-    add     r7, r6, r2
-    cmp     r6, #0x00400000
-    bhs     .L_hle_dst_dtcm
+.L_hle_resolve_dst_range:
+    sub     r11, r4, #0x02000000
+    add     r7, r11, r6
+    cmp     r11, #0x00400000
+    bhs     .L_hle_dr_dtcm
     cmp     r7, #0x00400000
-    bhi     .L_hle_dst_fail
-    lsr     r4, r6, #12             @ p0 = dst_off >> 12
+    bhi     .L_hle_dr_fail
+    push    {r5, lr}
+    lsr     r4, r11, #12
     sub     r7, r7, #1
-    lsr     r7, r7, #12             @ p1 = (dst_off + size - 1) >> 12
+    lsr     r7, r7, #12
     movw    r12, #:lower16:rc_ram_page_active
     movt    r12, #:upper16:rc_ram_page_active
-.L_hle_dst_pg:
-    ldrb    r11, [r12, r4]
-    cmp     r11, #0
-    bne     .L_hle_dst_fail
+.L_hle_dr_pg:
+    ldrb    r5, [r12, r4]
+    cmp     r5, #0
+    bne     .L_hle_dr_pg_fail
     add     r4, r4, #1
     cmp     r4, r7
-    bls     .L_hle_dst_pg
-    add     r4, r10, r6
-    bx      lr
-.L_hle_dst_dtcm:
-    sub     r6, r6, #0x007E0000
-    add     r7, r6, r2
-    cmp     r6, #0x4000
-    bhs     .L_hle_dst_fail
+    bls     .L_hle_dr_pg
+    add     r4, r10, r11
+    pop     {r5, pc}
+.L_hle_dr_pg_fail:
+    mov     r4, #0
+    pop     {r5, pc}
+.L_hle_dr_dtcm:
+    sub     r11, r11, #0x007E0000
+    add     r7, r11, r6
+    cmp     r11, #0x4000
+    bhs     .L_hle_dr_fail
     cmp     r7, #0x4000
-    bhi     .L_hle_dst_fail
+    bhi     .L_hle_dr_fail
     add     r12, r9, #0x8100
     ldr     r12, [r12, #0x24]       @ DTCM ptr
-    add     r4, r12, r6
+    add     r4, r12, r11
     bx      lr
-.L_hle_dst_fail:
+.L_hle_dr_fail:
     mov     r4, #0
     bx      lr
 
-    @ Helper: validate guest read range [r0, r0 + r2) in MainRAM or DTCM.
-    @ Input:  r0 = guest src, r2 = size (>0, <=0x40000), r9 = cpu, r10 = MainRAM
-    @ Output: r5 = host src ptr (or 0 on reject). Clobbers r6, r7, r12.
+    @ Compatibility wrapper: r1 = guest dst, r2 = size -> r4 = host dst (or 0)
     .align 2
-.L_hle_resolve_src:
-    sub     r6, r0, #0x02000000
-    add     r7, r6, r2
-    cmp     r6, #0x00400000
-    bhs     .L_hle_src_dtcm
+.L_hle_resolve_dst:
+    mov     r4, r1
+    mov     r6, r2
+    b       .L_hle_resolve_dst_range
+
+    @ Helper: validate guest read range [r5, r5 + r6) in MainRAM or DTCM.
+    @ Input:  r5 = guest src, r6 = size (>0, <=0x40000), r9 = cpu, r10 = MainRAM
+    @ Output: r5 = host src ptr (or 0 on reject). Clobbers r7, r11, r12.
+    .align 2
+.L_hle_resolve_src_range:
+    sub     r11, r5, #0x02000000
+    add     r7, r11, r6
+    cmp     r11, #0x00400000
+    bhs     .L_hle_sr_dtcm
     cmp     r7, #0x00400000
-    bhi     .L_hle_src_fail
-    add     r5, r10, r6
+    bhi     .L_hle_sr_fail
+    add     r5, r10, r11
     bx      lr
-.L_hle_src_dtcm:
-    sub     r6, r6, #0x007E0000
-    add     r7, r6, r2
-    cmp     r6, #0x4000
-    bhs     .L_hle_src_fail
+.L_hle_sr_dtcm:
+    sub     r11, r11, #0x007E0000
+    add     r7, r11, r6
+    cmp     r11, #0x4000
+    bhs     .L_hle_sr_fail
     cmp     r7, #0x4000
-    bhi     .L_hle_src_fail
+    bhi     .L_hle_sr_fail
     add     r12, r9, #0x8100
     ldr     r12, [r12, #0x24]
-    add     r5, r12, r6
+    add     r5, r12, r11
     bx      lr
-.L_hle_src_fail:
+.L_hle_sr_fail:
     mov     r5, #0
     bx      lr
+
+    @ Compatibility wrapper: r0 = guest src, r2 = size -> r5 = host src (or 0)
+    .align 2
+.L_hle_resolve_src:
+    mov     r5, r0
+    mov     r6, r2
+    b       .L_hle_resolve_src_range
 
     .global rc_asm_hle_MI_CpuFill16
     .align 2
@@ -705,52 +754,134 @@ rc_asm_hle_MI_CpuFill16:
     cmp     r2, #0
     bxlt    lr
     beq     .L_f16_zero
-    cmp     r2, #0x4000
+    cmp     r2, #0x40000
     bxhi    lr
     orr     r12, r1, r2
     tst     r12, #1
     bxne    lr
-    lsr     r11, r2, #1             @ n = size >> 1
+    cmp     r8, #1
+    bge     1f
+    movw    r12, #0x4790
+    movt    r12, #0x020D
+    b       rc_asm_exit_at
+1:  push    {r4-r7, r11, lr}        @ 24B, 8B aligned
+    mov     r5, #0                  @ cur_off = 0
+    mov     r6, r2                  @ rem = size
+    mov     r7, #16                 @ entry overhead
+    b       .L_f16_common
+
+    .global rc_asm_hle_MI_CpuFill16_Loop
+    .align 2
+rc_asm_hle_MI_CpuFill16_Loop:
+    asm_hle_check_stop
+    cmp     r3, #0
+    bxlt    lr
+    cmp     r3, r2
+    bge     .L_f16_lp_done
+    sub     r11, r2, r3
+    cmp     r11, #0x40000
+    bxhi    lr
+    orr     r12, r1, r2
+    orr     r12, r12, r3
+    tst     r12, #1
+    bxne    lr
+    cmp     r8, #1
+    bge     1f
+    movw    r12, #0x4794
+    movt    r12, #0x020D
+    b       rc_asm_exit_at
+1:  push    {r4-r7, r11, lr}        @ 24B, 8B aligned
+    mov     r5, r3                  @ cur_off = r3
+    mov     r6, r11                 @ rem = r2 - r3
+    mov     r7, #12                 @ loop overhead
+.L_f16_common:
+    lsr     r11, r6, #1             @ n = rem >> 1
     add     r12, r11, r11, lsl #4   @ n * 17
-    add     r12, r12, #16           @ cost = n * 17 + 16
-    add     r11, r12, #8
-    cmp     r8, r11
-    bxle    lr
-    push    {r4-r7, r12, lr}        @ [sp,#16]=cost, [sp,#20]=ret_fallback (8B aligned)
-    bl      .L_hle_resolve_dst
+    add     r12, r12, r7            @ full_cost
+    add     r4, r12, #8
+    cmp     r8, r4
+    bgt     .L_f16_full_setup
+    add     r4, r8, #16
+    movw    r7, #0x0F10
+    movt    r7, #0x0F0F
+    umull   r7, r4, r4, r7          @ k = (RcLeft + 16) / 17 >= 1
+    cmp     r4, r11
+    bhs     .L_f16_full_setup
+    lsl     r6, r4, #1              @ bytes_k = k * 2 < rem
+    add     r12, r4, r4, lsl #4     @ cost = k * 17
+    mov     r7, #1                  @ is_partial = 1
+    b       .L_f16_exec
+.L_f16_full_setup:
+    mov     r7, #0                  @ is_partial = 0
+.L_f16_exec:
+    push    {r7, r12}               @ +8B = 32B, 8B aligned ([sp,#0]=partial, [sp,#4]=cost)
+    add     r4, r1, r5              @ guest dst = r1 + cur_off
+    bl      .L_hle_resolve_dst_range
     cmp     r4, #0
-    beq     .L_f16_fail
-    @ Committed! Fill r2 bytes at r4 with u16(r0)
-    mov     r6, r2
+    beq     .L_f16_gpu
+    mov     r11, r6
     uxth    r7, r0
     orr     r7, r7, r7, lsl #16
-    cmp     r6, #16
+    cmp     r11, #16
     blo     .L_f16_w4
     vdup.32 q0, r7
 .L_f16_q16:
     vst1.8  {q0}, [r4]!
-    sub     r6, r6, #16
-    cmp     r6, #16
+    sub     r11, r11, #16
+    cmp     r11, #16
     bhs     .L_f16_q16
 .L_f16_w4:
-    cmp     r6, #4
+    cmp     r11, #4
     blo     .L_f16_h2
 .L_f16_w4_lp:
     str     r7, [r4], #4
-    sub     r6, r6, #4
-    cmp     r6, #4
+    sub     r11, r11, #4
+    cmp     r11, #4
     bhs     .L_f16_w4_lp
 .L_f16_h2:
-    cmp     r6, #2
+    cmp     r11, #2
     strhhs  r0, [r4]
-    pop     {r4-r7, r12, lr}
-    mov     r3, r2                  @ exit R3 = size
+    b       .L_f16_commit
+.L_f16_gpu:
+    add     r11, r1, r5
+    lsr     r12, r11, #24
+    sub     r12, r12, #5
+    cmp     r12, #2
+    bhi     .L_f16_fail_pop2
+    push    {r0-r3}                 @ +16B = 48B, 8B aligned
+    mov     r3, r6                  @ size
+    mov     r2, r11                 @ dstAddr
+    uxth    r1, r0                  @ val16
+    mov     r0, r9                  @ cpu
+    blx     rc_asm_c_fill16_gpu
+    cmp     r0, #0
+    pop     {r0-r3}
+    beq     .L_f16_fail_pop2
+.L_f16_commit:
+    pop     {r7, r12}
+    add     r3, r5, r6              @ new r3 = cur_off + bytes_filled
     sub     r8, r8, r12
+    cmp     r7, #0
+    bne     .L_f16_partial_exit
+    pop     {r4-r7, r11, lr}
     cmp     r0, r0                  @ APSR = EQ (0x60000000)
     ldr     r12, [r9, #OFF_R14]
     b       rc_asm_indirect_nof
-.L_f16_fail:
-    pop     {r4-r7, r12, pc}
+.L_f16_partial_exit:
+    pop     {r4-r7, r11, lr}
+    movw    r12, #0x4794
+    movt    r12, #0x020D
+    b       rc_asm_exit_at
+.L_f16_fail_pop2:
+    add     sp, sp, #8
+    pop     {r4-r7, r11, pc}
+.L_f16_lp_done:
+    cmp     r8, #20
+    bxle    lr
+    cmp     r3, r2
+    sub     r8, r8, #12
+    ldr     r12, [r9, #OFF_R14]
+    b       rc_asm_indirect_nof
 .L_f16_zero:
     cmp     r8, #24
     bxle    lr
@@ -767,7 +898,7 @@ rc_asm_hle_MI_CpuCopy16:
     cmp     r2, #0
     bxlt    lr
     beq     .L_c16_zero
-    cmp     r2, #0x4000
+    cmp     r2, #0x40000
     bxhi    lr
     orr     r12, r0, r1
     orr     r12, r12, r2
@@ -779,78 +910,151 @@ rc_asm_hle_MI_CpuCopy16:
     sub     r11, r0, r1
     cmp     r11, r2
     bxlo    lr
-    lsr     r11, r2, #1             @ n = size >> 1
+    cmp     r8, #1
+    bge     1f
+    movw    r12, #0x47B8
+    movt    r12, #0x020D
+    b       rc_asm_exit_at
+1:  push    {r4-r7, r11, lr}        @ 24B, 8B aligned
+    mov     r5, #0                  @ cur_off = 0
+    mov     r6, r2                  @ rem = size
+    mov     r7, #18                 @ entry overhead
+    b       .L_c16_common
+
+    .global rc_asm_hle_MI_CpuCopy16_Loop
+    .align 2
+rc_asm_hle_MI_CpuCopy16_Loop:
+    asm_hle_check_stop
+    ldr     r12, [r9, #OFF_R12]     @ cur_off = guest ip
+    cmp     r12, #0
+    bxlt    lr
+    cmp     r12, r2
+    bge     .L_c16_lp_done
+    sub     r11, r2, r12            @ rem = r2 - cur_off
+    cmp     r11, #0x40000
+    bxhi    lr
+    orr     r12, r12, r0
+    orr     r12, r12, r1
+    orr     r12, r12, r2
+    tst     r12, #1
+    bxne    lr
+    sub     r12, r1, r0
+    cmp     r12, r11
+    bxlo    lr
+    sub     r12, r0, r1
+    cmp     r12, r11
+    bxlo    lr
+    cmp     r8, #1
+    bge     1f
+    movw    r12, #0x47BC
+    movt    r12, #0x020D
+    b       rc_asm_exit_at
+1:  push    {r4-r7, r11, lr}        @ 24B, 8B aligned
+    ldr     r5, [r9, #OFF_R12]      @ cur_off
+    mov     r6, r11                 @ rem
+    mov     r7, #12                 @ loop overhead
+.L_c16_common:
+    lsr     r11, r6, #1             @ n = rem >> 1
     add     r12, r11, r11, lsl #1   @ n * 3
-    mov     r12, r12, lsl #3        @ n * 24
-    add     r12, r12, #18           @ cost = n * 24 + 18
-    add     r11, r12, #8
-    cmp     r8, r11
-    bxle    lr
-    push    {r4-r7, r12, lr}
-    bl      .L_hle_resolve_dst
-    cmp     r4, #0
-    beq     .L_c16_check_oam
-    bl      .L_hle_resolve_src
+    lsl     r12, r12, #3            @ n * 24
+    add     r12, r12, r7            @ full_cost
+    add     r4, r12, #8
+    cmp     r8, r4
+    bgt     .L_c16_full_setup
+    add     r4, r8, #23
+    movw    r7, #0xAAAB
+    movt    r7, #0x0AAA
+    umull   r7, r4, r4, r7          @ k = (RcLeft + 23) / 24 >= 1
+    cmp     r4, r11
+    bhs     .L_c16_full_setup
+    lsl     r6, r4, #1              @ bytes_k = k * 2 < rem
+    add     r12, r4, r4, lsl #1
+    lsl     r12, r12, #3            @ cost = k * 24
+    mov     r7, #1                  @ is_partial = 1
+    b       .L_c16_exec
+.L_c16_full_setup:
+    mov     r7, #0
+.L_c16_exec:
+    push    {r5, r7, r11, r12}      @ +16B = 40B, 8B aligned ([sp,#0]=cur_off,[sp,#4]=partial,[sp,#12]=cost)
+    add     r5, r0, r5              @ guest src = r0 + cur_off
+    bl      .L_hle_resolve_src_range
     cmp     r5, #0
-    beq     .L_c16_fail
-    @ Committed! Copy r2 bytes from r5 -> r4; capture last halfword in r3
-    sub     r6, r2, #2
-    ldrh    r3, [r5, r6]            @ exit R3 = last copied halfword (zero-extended)
-    mov     r6, r2
-    cmp     r6, #16
+    beq     .L_c16_fail_pop4
+    ldr     r11, [sp, #0]           @ cur_off
+    add     r4, r1, r11             @ guest dst = r1 + cur_off
+    bl      .L_hle_resolve_dst_range
+    cmp     r4, #0
+    beq     .L_c16_gpu
+    sub     r11, r6, #2
+    ldrh    r3, [r5, r11]           @ exit/progress R3 = last copied halfword
+    mov     r11, r6
+    cmp     r11, #16
     blo     .L_c16_w4
 .L_c16_q16:
     vld1.8  {q0}, [r5]!
     vst1.8  {q0}, [r4]!
-    sub     r6, r6, #16
-    cmp     r6, #16
+    sub     r11, r11, #16
+    cmp     r11, #16
     bhs     .L_c16_q16
 .L_c16_w4:
-    cmp     r6, #4
+    cmp     r11, #4
     blo     .L_c16_h2
 .L_c16_w4_lp:
     ldr     r7, [r5], #4
     str     r7, [r4], #4
-    sub     r6, r6, #4
-    cmp     r6, #4
+    sub     r11, r11, #4
+    cmp     r11, #4
     bhs     .L_c16_w4_lp
 .L_c16_h2:
-    cmp     r6, #2
+    cmp     r11, #2
     ldrhhs  r7, [r5]
     strhhs  r7, [r4]
-    pop     {r4-r7, r12, lr}
-    str     r2, [r9, #OFF_R12]      @ exit R12 = size
-    sub     r8, r8, r12
-    cmp     r0, r0                  @ APSR = EQ
-    ldr     r12, [r9, #OFF_R14]
-    b       rc_asm_indirect_nof
-.L_c16_check_oam:
-    @ Fast OAM 16-bit copy (0x07000000..0x070007FF) — eliminates ~320/f sync_loop spills!
-    lsr     r6, r1, #16
-    cmp     r6, #0x0700
-    bne     .L_c16_fail
-    bl      .L_hle_resolve_src
-    cmp     r5, #0
-    beq     .L_c16_fail
-    push    {r0-r3}                 @ +16B = 40B, 8-byte aligned
-    mov     r3, r2                  @ size
-    mov     r2, r1                  @ dstAddr
+    b       .L_c16_commit
+.L_c16_gpu:
+    ldr     r11, [sp, #0]           @ cur_off
+    add     r11, r1, r11            @ guest dst
+    lsr     r12, r11, #24
+    sub     r12, r12, #5
+    cmp     r12, #2
+    bhi     .L_c16_fail_pop4
+    push    {r0-r3}                 @ +16B = 56B, 8B aligned
+    mov     r3, r6                  @ size
+    mov     r2, r11                 @ dstAddr
     mov     r1, r5                  @ host src ptr
     mov     r0, r9                  @ cpu
-    blx     rc_asm_c_copy16_oam
+    blx     rc_asm_c_copy_gpu
     cmp     r0, #0
     pop     {r0-r3}
-    beq     .L_c16_fail
-    sub     r6, r2, #2
-    ldrh    r3, [r5, r6]            @ exit R3 = last copied halfword (zero-extended)
-    pop     {r4-r7, r12, lr}
-    str     r2, [r9, #OFF_R12]      @ exit R12 = size
+    beq     .L_c16_fail_pop4
+    sub     r11, r6, #2
+    ldrh    r3, [r5, r11]           @ exit/progress R3 = last copied halfword
+.L_c16_commit:
+    pop     {r5, r7, r11, r12}      @ r5=cur_off, r7=is_partial, r12=cost
+    add     r5, r5, r6              @ new cur_off
+    str     r5, [r9, #OFF_R12]      @ guest ip = new cur_off
     sub     r8, r8, r12
+    cmp     r7, #0
+    bne     .L_c16_partial_exit
+    pop     {r4-r7, r11, lr}
     cmp     r0, r0                  @ APSR = EQ
     ldr     r12, [r9, #OFF_R14]
     b       rc_asm_indirect_nof
-.L_c16_fail:
-    pop     {r4-r7, r12, pc}
+.L_c16_partial_exit:
+    pop     {r4-r7, r11, lr}
+    movw    r12, #0x47BC
+    movt    r12, #0x020D
+    b       rc_asm_exit_at
+.L_c16_fail_pop4:
+    add     sp, sp, #16
+    pop     {r4-r7, r11, pc}
+.L_c16_lp_done:
+    cmp     r8, #20
+    bxle    lr
+    ldr     r12, [r9, #OFF_R12]
+    cmp     r12, r2
+    sub     r8, r8, #12
+    ldr     r12, [r9, #OFF_R14]
+    b       rc_asm_indirect_nof
 .L_c16_zero:
     cmp     r8, #26
     bxle    lr
@@ -868,49 +1072,129 @@ rc_asm_hle_MI_CpuFill32:
     cmp     r2, #0
     bxlt    lr
     beq     .L_f32_zero
-    cmp     r2, #0x4000
+    cmp     r2, #0x40000
     bxhi    lr
     orr     r12, r1, r2
     tst     r12, #3
     bxne    lr
-    lsr     r11, r2, #2             @ n = size >> 2
+    cmp     r8, #1
+    bge     1f
+    movw    r12, #0x47EC
+    movt    r12, #0x020D
+    b       rc_asm_exit_at
+1:  push    {r4-r7, r11, lr}        @ 24B, 8B aligned
+    add     r5, r1, r2              @ end_dst
+    mov     r6, r2                  @ rem
+    mov     r7, #14                 @ entry overhead
+    b       .L_f32_common
+
+    .global rc_asm_hle_MI_CpuFill32_Loop
+    .align 2
+rc_asm_hle_MI_CpuFill32_Loop:
+    asm_hle_check_stop
+    ldr     r12, [r9, #OFF_R12]     @ end_dst
+    cmp     r1, r12
+    bge     .L_f32_lp_done
+    sub     r11, r12, r1            @ rem
+    cmp     r11, #0x40000
+    bxhi    lr
+    orr     r12, r1, r11
+    tst     r12, #3
+    bxne    lr
+    cmp     r8, #1
+    bge     1f
+    movw    r12, #0x47F0
+    movt    r12, #0x020D
+    b       rc_asm_exit_at
+1:  push    {r4-r7, r11, lr}        @ 24B, 8B aligned
+    ldr     r5, [r9, #OFF_R12]      @ end_dst
+    mov     r6, r11                 @ rem
+    mov     r7, #10                 @ loop overhead
+.L_f32_common:
+    lsr     r11, r6, #2             @ n = rem >> 2
     add     r12, r11, r11, lsl #1   @ n * 3
-    mov     r12, r12, lsl #2        @ n * 12
-    add     r12, r12, #14           @ cost = n * 12 + 14
-    add     r11, r12, #8
-    cmp     r8, r11
-    bxle    lr
-    push    {r4-r7, r12, lr}
-    bl      .L_hle_resolve_dst
+    lsl     r12, r12, #2            @ n * 12
+    add     r12, r12, r7            @ full_cost
+    add     r4, r12, #8
+    cmp     r8, r4
+    bgt     .L_f32_full_setup
+    add     r4, r8, #11
+    movw    r7, #0x5556
+    movt    r7, #0x1555
+    umull   r7, r4, r4, r7          @ k = (RcLeft + 11) / 12 >= 1
+    cmp     r4, r11
+    bhs     .L_f32_full_setup
+    lsl     r6, r4, #2              @ bytes_k = k * 4 < rem
+    add     r12, r4, r4, lsl #1
+    lsl     r12, r12, #2            @ cost = k * 12
+    mov     r7, #1
+    b       .L_f32_exec
+.L_f32_full_setup:
+    mov     r7, #0
+.L_f32_exec:
+    push    {r7, r12}               @ +8B = 32B, 8B aligned
+    mov     r4, r1
+    bl      .L_hle_resolve_dst_range
     cmp     r4, #0
-    beq     .L_f32_fail
-    mov     r6, r2
-    cmp     r6, #16
+    beq     .L_f32_gpu
+    mov     r11, r6
+    cmp     r11, #16
     blo     .L_f32_w4
     vdup.32 q0, r0
 .L_f32_q16:
     vst1.32 {q0}, [r4]!
-    sub     r6, r6, #16
-    cmp     r6, #16
+    sub     r11, r11, #16
+    cmp     r11, #16
     bhs     .L_f32_q16
 .L_f32_w4:
-    cmp     r6, #4
-    blo     .L_f32_done
+    cmp     r11, #4
+    blo     .L_f32_commit
 .L_f32_w4_lp:
     str     r0, [r4], #4
-    sub     r6, r6, #4
-    cmp     r6, #4
+    sub     r11, r11, #4
+    cmp     r11, #4
     bhs     .L_f32_w4_lp
-.L_f32_done:
-    pop     {r4-r7, r12, lr}
-    add     r1, r1, r2              @ exit R1 = dst + size
-    str     r1, [r9, #OFF_R12]      @ exit R12 = dst + size
+    b       .L_f32_commit
+.L_f32_gpu:
+    lsr     r12, r1, #24
+    sub     r12, r12, #5
+    cmp     r12, #2
+    bhi     .L_f32_fail_pop2
+    push    {r0-r3}                 @ +16B = 48B, 8B aligned
+    mov     r3, r6                  @ size
+    mov     r2, r1                  @ dstAddr
+    mov     r1, r0                  @ val32
+    mov     r0, r9                  @ cpu
+    blx     rc_asm_c_fill32_gpu
+    cmp     r0, #0
+    pop     {r0-r3}
+    beq     .L_f32_fail_pop2
+.L_f32_commit:
+    pop     {r7, r12}
+    add     r1, r1, r6              @ advance dst (r2 untouched!)
+    str     r5, [r9, #OFF_R12]      @ guest ip = end_dst
     sub     r8, r8, r12
+    cmp     r7, #0
+    bne     .L_f32_partial_exit
+    pop     {r4-r7, r11, lr}
     cmp     r0, r0                  @ APSR = EQ
     ldr     r12, [r9, #OFF_R14]
     b       rc_asm_indirect_nof
-.L_f32_fail:
-    pop     {r4-r7, r12, pc}
+.L_f32_partial_exit:
+    pop     {r4-r7, r11, lr}
+    movw    r12, #0x47F0
+    movt    r12, #0x020D
+    b       rc_asm_exit_at
+.L_f32_fail_pop2:
+    add     sp, sp, #8
+    pop     {r4-r7, r11, pc}
+.L_f32_lp_done:
+    cmp     r8, #18
+    bxle    lr
+    cmp     r1, r12
+    sub     r8, r8, #10
+    ldr     r12, [r9, #OFF_R14]
+    b       rc_asm_indirect_nof
 .L_f32_zero:
     cmp     r8, #22
     bxle    lr
@@ -927,7 +1211,7 @@ rc_asm_hle_MI_CpuCopy32:
     cmp     r2, #0
     bxlt    lr
     beq     .L_c32_zero
-    cmp     r2, #0x4000
+    cmp     r2, #0x40000
     bxhi    lr
     orr     r12, r0, r1
     orr     r12, r12, r2
@@ -939,52 +1223,141 @@ rc_asm_hle_MI_CpuCopy32:
     sub     r11, r0, r1
     cmp     r11, r2
     bxlo    lr
-    lsr     r11, r2, #2             @ n = size >> 2
+    cmp     r8, #1
+    bge     1f
+    movw    r12, #0x4808
+    movt    r12, #0x020D
+    b       rc_asm_exit_at
+1:  push    {r4-r7, r11, lr}        @ 24B, 8B aligned
+    add     r4, r1, r2              @ end_dst
+    mov     r6, r2                  @ rem
+    mov     r7, #16                 @ entry overhead
+    b       .L_c32_common
+
+    .global rc_asm_hle_MI_CpuCopy32_Loop
+    .align 2
+rc_asm_hle_MI_CpuCopy32_Loop:
+    asm_hle_check_stop
+    ldr     r12, [r9, #OFF_R12]     @ end_dst
+    cmp     r1, r12
+    bge     .L_c32_lp_done
+    sub     r11, r12, r1            @ rem
+    cmp     r11, #0x40000
+    bxhi    lr
+    orr     r12, r0, r1
+    orr     r12, r12, r11
+    tst     r12, #3
+    bxne    lr
+    sub     r12, r1, r0
+    cmp     r12, r11
+    bxlo    lr
+    sub     r12, r0, r1
+    cmp     r12, r11
+    bxlo    lr
+    cmp     r8, #1
+    bge     1f
+    movw    r12, #0x480C
+    movt    r12, #0x020D
+    b       rc_asm_exit_at
+1:  push    {r4-r7, r11, lr}        @ 24B, 8B aligned
+    ldr     r4, [r9, #OFF_R12]      @ end_dst
+    mov     r6, r11                 @ rem
+    mov     r7, #12                 @ loop overhead
+.L_c32_common:
+    lsr     r11, r6, #2             @ n = rem >> 2
     add     r12, r11, r11, lsl #1   @ n * 3
     add     r12, r12, r11, lsl #4   @ n * 19
-    add     r12, r12, #16           @ cost = n * 19 + 16
-    add     r11, r12, #8
-    cmp     r8, r11
-    bxle    lr
-    push    {r4-r7, r12, lr}
-    bl      .L_hle_resolve_dst
-    cmp     r4, #0
-    beq     .L_c32_fail
-    bl      .L_hle_resolve_src
+    add     r12, r12, r7            @ full_cost
+    add     r5, r12, #8
+    cmp     r8, r5
+    bgt     .L_c32_full_setup
+    add     r5, r8, #18
+    movw    r7, #0x435F
+    movt    r7, #0x0D79
+    umull   r7, r5, r5, r7          @ k = (RcLeft + 18) / 19 >= 1
+    cmp     r5, r11
+    bhs     .L_c32_full_setup
+    lsl     r6, r5, #2              @ bytes_k = k * 4 < rem
+    add     r12, r5, r5, lsl #1
+    add     r12, r12, r5, lsl #4    @ cost = k * 19
+    mov     r7, #1
+    b       .L_c32_exec
+.L_c32_full_setup:
+    mov     r7, #0
+.L_c32_exec:
+    push    {r4, r7, r11, r12}      @ +16B = 40B, 8B aligned ([sp,#0]=end_dst,[sp,#4]=partial,[sp,#12]=cost)
+    mov     r5, r0
+    bl      .L_hle_resolve_src_range
     cmp     r5, #0
-    beq     .L_c32_fail
-    sub     r6, r2, #4
-    ldr     r11, [r5, r6]           @ r11 = last copied word
-    mov     r6, r2
-    cmp     r6, #16
+    beq     .L_c32_fail_pop4
+    mov     r4, r1
+    bl      .L_hle_resolve_dst_range
+    cmp     r4, #0
+    beq     .L_c32_gpu
+    sub     r11, r6, #4
+    ldr     r2, [r5, r11]           @ exit/progress R2 = last copied word
+    mov     r11, r6
+    cmp     r11, #16
     blo     .L_c32_w4
 .L_c32_q16:
     vld1.32 {q0}, [r5]!
     vst1.32 {q0}, [r4]!
-    sub     r6, r6, #16
-    cmp     r6, #16
+    sub     r11, r11, #16
+    cmp     r11, #16
     bhs     .L_c32_q16
 .L_c32_w4:
-    cmp     r6, #4
-    blo     .L_c32_done
+    cmp     r11, #4
+    blo     .L_c32_commit
 .L_c32_w4_lp:
     ldr     r7, [r5], #4
     str     r7, [r4], #4
-    sub     r6, r6, #4
-    cmp     r6, #4
+    sub     r11, r11, #4
+    cmp     r11, #4
     bhs     .L_c32_w4_lp
-.L_c32_done:
-    add     r0, r0, r2              @ exit R0 = src + size
-    add     r1, r1, r2              @ exit R1 = dst + size
-    mov     r2, r11                 @ exit R2 = last word
-    pop     {r4-r7, r12, lr}
-    str     r1, [r9, #OFF_R12]      @ exit R12 = dst + size
+    b       .L_c32_commit
+.L_c32_gpu:
+    lsr     r12, r1, #24
+    sub     r12, r12, #5
+    cmp     r12, #2
+    bhi     .L_c32_fail_pop4
+    push    {r0-r3}                 @ +16B = 56B, 8B aligned
+    mov     r3, r6                  @ size
+    mov     r2, r1                  @ dstAddr
+    mov     r1, r5                  @ host src ptr
+    mov     r0, r9                  @ cpu
+    blx     rc_asm_c_copy_gpu
+    cmp     r0, #0
+    pop     {r0-r3}
+    beq     .L_c32_fail_pop4
+    sub     r11, r6, #4
+    ldr     r2, [r5, r11]
+.L_c32_commit:
+    pop     {r4, r7, r11, r12}      @ r4=end_dst, r7=partial, r12=cost
+    add     r0, r0, r6
+    add     r1, r1, r6
+    str     r4, [r9, #OFF_R12]
     sub     r8, r8, r12
+    cmp     r7, #0
+    bne     .L_c32_partial_exit
+    pop     {r4-r7, r11, lr}
     cmp     r0, r0                  @ APSR = EQ
     ldr     r12, [r9, #OFF_R14]
     b       rc_asm_indirect_nof
-.L_c32_fail:
-    pop     {r4-r7, r12, pc}
+.L_c32_partial_exit:
+    pop     {r4-r7, r11, lr}
+    movw    r12, #0x480C
+    movt    r12, #0x020D
+    b       rc_asm_exit_at
+.L_c32_fail_pop4:
+    add     sp, sp, #16
+    pop     {r4-r7, r11, pc}
+.L_c32_lp_done:
+    cmp     r8, #20
+    bxle    lr
+    cmp     r1, r12
+    sub     r8, r8, #12
+    ldr     r12, [r9, #OFF_R14]
+    b       rc_asm_indirect_nof
 .L_c32_zero:
     cmp     r8, #24
     bxle    lr
@@ -1044,10 +1417,13 @@ rc_asm_hle_MI_Send32:
     ldr     r12, [r9, #OFF_R14]
     b       rc_asm_indirect_nof
 .L_s32_partial:
-    @ Partial-slice GXFIFO burst progress when 1 <= RcLeft <= cost (prevents 1..13 trap into 0x020D4834!)
+    @ Yield cleanly at entry if RcLeft <= 0 (eliminates 0x020D4834 loop trap!)
     cmp     r8, #1
-    bxlt    lr
-    push    {r4-r7, r12, lr}        @ [sp,#16]=cost, [sp,#20]=fallback_lr (24B, 8B aligned)
+    bge     1f
+    movw    r12, #0x4830
+    movt    r12, #0x020D
+    b       rc_asm_exit_at
+1:  push    {r4-r7, r12, lr}        @ [sp,#16]=cost, [sp,#20]=fallback_lr (24B, 8B aligned)
     bl      .L_hle_resolve_src
     cmp     r5, #0
     beq     .L_s32_fail
@@ -1056,6 +1432,7 @@ rc_asm_hle_MI_Send32:
     movt    r12, #0x9249
     umull   r7, r6, r4, r12
     lsr     r6, r6, #3              @ k = (RcLeft + 13) / 14 >= 1, RcLeft - k*14 <= 0
+    lsr     r11, r2, #2             @ recompute words (clobbered by .L_hle_resolve_src)
     cmp     r6, r11                 @ k >= words -> finish entire burst and exit at R14
     bhs     .L_s32_do_full
     push    {r0-r3}                 @ +16B = 40B, 8B aligned
@@ -1093,57 +1470,110 @@ rc_asm_hle_MI_CpuFill8:
     asm_hle_check_stop
     cmp     r2, #0
     bxeq    lr
-    cmp     r2, #0x4000
+    cmp     r2, #0x40000
     bxhi    lr
-    lsr     r11, r2, #2
+    cmp     r8, #1
+    bge     1f
+    movw    r12, #0x4994
+    movt    r12, #0x020D
+    b       rc_asm_exit_at
+1:  lsr     r11, r2, #2
     rsb     r12, r11, r11, lsl #3   @ (size >> 2) * 7
-    add     r12, r12, #24           @ cost
-    add     r11, r12, #8
-    cmp     r8, r11
-    bxle    lr
-    push    {r1, r3-r7, r12, lr}    @ 32B (8B aligned); [sp,#0]=val, [sp,#24]=cost
-    mov     r1, r0                  @ dst -> r1 for .L_hle_resolve_dst
-    bl      .L_hle_resolve_dst
-    ldr     r1, [sp, #0]            @ restore val
+    add     r12, r12, #24           @ full_cost
+    push    {r4-r7, r11, lr}        @ 24B, 8B aligned
+    add     r4, r12, #8
+    cmp     r8, r4
+    bgt     .L_f8_full_setup
+    cmp     r2, #4
+    blo     .L_f8_full_setup
+    add     r4, r8, #6
+    movw    r7, #0x4925
+    movt    r7, #0x2492
+    umull   r7, r4, r4, r7          @ k_words = (RcLeft + 6) / 7 >= 1
+    lsl     r6, r4, #2              @ bytes_k = k_words * 4
+    cmp     r6, r2
+    bhs     .L_f8_full_setup
+    rsb     r12, r4, r4, lsl #3     @ cost = k_words * 7
+    mov     r7, #1                  @ is_partial = 1
+    b       .L_f8_exec
+.L_f8_full_setup:
+    mov     r6, r2
+    mov     r7, #0
+.L_f8_exec:
+    push    {r7, r12}               @ +8B = 32B, 8B aligned
+    mov     r4, r0
+    bl      .L_hle_resolve_dst_range
     cmp     r4, #0
-    beq     .L_f8_fail
+    beq     .L_f8_gpu
     uxtb    r7, r1
     orr     r7, r7, r7, lsl #8
     orr     r7, r7, r7, lsl #16
-    mov     r6, r2
-    cmp     r6, #16
+    mov     r11, r6
+    cmp     r11, #16
     blo     .L_f8_w4
     vdup.32 q0, r7
 .L_f8_q16:
     vst1.8  {q0}, [r4]!
-    sub     r6, r6, #16
-    cmp     r6, #16
+    sub     r11, r11, #16
+    cmp     r11, #16
     bhs     .L_f8_q16
 .L_f8_w4:
-    cmp     r6, #4
+    cmp     r11, #4
     blo     .L_f8_b1
 .L_f8_w4_lp:
     str     r7, [r4], #4
-    sub     r6, r6, #4
-    cmp     r6, #4
+    sub     r11, r11, #4
+    cmp     r11, #4
     bhs     .L_f8_w4_lp
 .L_f8_b1:
-    cmp     r6, #0
-    beq     .L_f8_done
+    cmp     r11, #0
+    beq     .L_f8_commit
 .L_f8_b1_lp:
     strb    r1, [r4], #1
-    subs    r6, r6, #1
+    subs    r11, r11, #1
     bne     .L_f8_b1_lp
-.L_f8_done:
+    b       .L_f8_commit
+.L_f8_gpu:
+    orr     r12, r0, r6
+    tst     r12, #3
+    bne     .L_f8_fail_pop2
+    lsr     r12, r0, #24
+    sub     r12, r12, #5
+    cmp     r12, #2
+    bhi     .L_f8_fail_pop2
+    uxtb    r7, r1
+    orr     r7, r7, r7, lsl #8
+    orr     r7, r7, r7, lsl #16
+    push    {r0-r3}                 @ +16B = 48B, 8B aligned
+    mov     r3, r6                  @ size
+    mov     r2, r0                  @ dstAddr
+    mov     r1, r7                  @ val32
+    mov     r0, r9                  @ cpu
+    blx     rc_asm_c_fill32_gpu
+    cmp     r0, #0
+    pop     {r0-r3}
+    beq     .L_f8_fail_pop2
+.L_f8_commit:
+    pop     {r7, r12}
+    sub     r8, r8, r12
+    cmp     r7, #0
+    bne     .L_f8_partial_exit
     bic     r6, r2, #1
     add     r0, r0, r6              @ exit R0 = dst + (size & ~1)
     and     r2, r2, #1              @ exit R2 = size & 1
-    pop     {r1, r3-r7, r12, lr}
-    sub     r8, r8, r12
+    pop     {r4-r7, r11, lr}
     ldr     r12, [r9, #OFF_R14]
     b       rc_asm_indirect_nof
-.L_f8_fail:
-    pop     {r1, r3-r7, r12, pc}
+.L_f8_partial_exit:
+    add     r0, r0, r6
+    sub     r2, r2, r6
+    pop     {r4-r7, r11, lr}
+    movw    r12, #0x4994
+    movt    r12, #0x020D
+    b       rc_asm_exit_at
+.L_f8_fail_pop2:
+    add     sp, sp, #8
+    pop     {r4-r7, r11, pc}
 
     .global rc_asm_hle_MI_CpuCopy8
     .align 2
@@ -1151,7 +1581,7 @@ rc_asm_hle_MI_CpuCopy8:
     asm_hle_check_stop
     cmp     r2, #0
     bxeq    lr
-    cmp     r2, #0x4000
+    cmp     r2, #0x40000
     bxhi    lr
     sub     r11, r1, r0
     cmp     r11, r2
@@ -1159,56 +1589,110 @@ rc_asm_hle_MI_CpuCopy8:
     sub     r11, r0, r1
     cmp     r11, r2
     bxlo    lr
-    lsr     r11, r2, #2
+    cmp     r8, #1
+    bge     1f
+    movw    r12, #0x4A50
+    movt    r12, #0x020D
+    b       rc_asm_exit_at
+1:  lsr     r11, r2, #2
     add     r12, r11, r11, lsl #2   @ (size >> 2) * 5
     lsl     r12, r12, #1            @ (size >> 2) * 10
     add     r12, r12, #28
-    add     r11, r12, #8
-    cmp     r8, r11
-    bxle    lr
-    push    {r4-r7, r12, lr}        @ 24B (8B aligned)
-    bl      .L_hle_resolve_dst
-    cmp     r4, #0
-    beq     .L_c8_fail
-    bl      .L_hle_resolve_src
-    cmp     r5, #0
-    beq     .L_c8_fail
+    push    {r4-r7, r11, lr}        @ 24B, 8B aligned
+    add     r4, r12, #8
+    cmp     r8, r4
+    bgt     .L_c8_full_setup
+    cmp     r2, #4
+    blo     .L_c8_full_setup
+    add     r4, r8, #9
+    movw    r7, #0x999A
+    movt    r7, #0x1999
+    umull   r7, r4, r4, r7          @ k_words = (RcLeft + 9) / 10 >= 1
+    lsl     r6, r4, #2              @ bytes_k = k_words * 4
+    cmp     r6, r2
+    bhs     .L_c8_full_setup
+    add     r12, r4, r4, lsl #2
+    lsl     r12, r12, #1            @ cost = k_words * 10
+    mov     r7, #1
+    b       .L_c8_exec
+.L_c8_full_setup:
     mov     r6, r2
-    cmp     r6, #16
+    mov     r7, #0
+.L_c8_exec:
+    push    {r7, r12}               @ +8B = 32B, 8B aligned
+    mov     r5, r0
+    bl      .L_hle_resolve_src_range
+    cmp     r5, #0
+    beq     .L_c8_fail_pop2
+    mov     r4, r1
+    bl      .L_hle_resolve_dst_range
+    cmp     r4, #0
+    beq     .L_c8_gpu
+    mov     r11, r6
+    cmp     r11, #16
     blo     .L_c8_w4
 .L_c8_q16:
     vld1.8  {q0}, [r5]!
     vst1.8  {q0}, [r4]!
-    sub     r6, r6, #16
-    cmp     r6, #16
+    sub     r11, r11, #16
+    cmp     r11, #16
     bhs     .L_c8_q16
 .L_c8_w4:
-    cmp     r6, #4
+    cmp     r11, #4
     blo     .L_c8_b1
 .L_c8_w4_lp:
     ldr     r7, [r5], #4
     str     r7, [r4], #4
-    sub     r6, r6, #4
-    cmp     r6, #4
+    sub     r11, r11, #4
+    cmp     r11, #4
     bhs     .L_c8_w4_lp
 .L_c8_b1:
-    cmp     r6, #0
-    beq     .L_c8_done
+    cmp     r11, #0
+    beq     .L_c8_commit
 .L_c8_b1_lp:
     ldrb    r7, [r5], #1
     strb    r7, [r4], #1
-    subs    r6, r6, #1
+    subs    r11, r11, #1
     bne     .L_c8_b1_lp
-.L_c8_done:
-    add     r0, r0, r2
-    add     r1, r1, r2
-    mov     r2, #0
-    pop     {r4-r7, r12, lr}
+    b       .L_c8_commit
+.L_c8_gpu:
+    orr     r12, r0, r1
+    orr     r12, r12, r6
+    tst     r12, #3
+    bne     .L_c8_fail_pop2
+    lsr     r12, r1, #24
+    sub     r12, r12, #5
+    cmp     r12, #2
+    bhi     .L_c8_fail_pop2
+    push    {r0-r3}                 @ +16B = 48B, 8B aligned
+    mov     r3, r6                  @ size
+    mov     r2, r1                  @ dstAddr
+    mov     r1, r5                  @ host src ptr
+    mov     r0, r9                  @ cpu
+    blx     rc_asm_c_copy_gpu
+    cmp     r0, #0
+    pop     {r0-r3}
+    beq     .L_c8_fail_pop2
+.L_c8_commit:
+    pop     {r7, r12}
     sub     r8, r8, r12
+    add     r0, r0, r6
+    add     r1, r1, r6
+    cmp     r7, #0
+    bne     .L_c8_partial_exit
+    mov     r2, #0
+    pop     {r4-r7, r11, lr}
     ldr     r12, [r9, #OFF_R14]
     b       rc_asm_indirect_nof
-.L_c8_fail:
-    pop     {r4-r7, r12, pc}
+.L_c8_partial_exit:
+    sub     r2, r2, r6
+    pop     {r4-r7, r11, lr}
+    movw    r12, #0x4A50
+    movt    r12, #0x020D
+    b       rc_asm_exit_at
+.L_c8_fail_pop2:
+    add     sp, sp, #8
+    pop     {r4-r7, r11, pc}
 
     .global rc_asm_hle_NNS_G3dGeBufferData_N
     .align 2
@@ -1571,51 +2055,98 @@ rc_asm_hle_MI_CpuFillFast:
     orr     r12, r1, r2
     tst     r12, #3
     bxne    lr
-    lsr     r11, r2, #2             @ words = size >> 2
+    cmp     r8, #1
+    bge     1f
+    movw    r12, #0x4858
+    movt    r12, #0x020D
+    b       rc_asm_exit_at
+1:  lsr     r11, r2, #2             @ words = size >> 2
     bic     r12, r11, #7
     lsl     r12, r12, #1            @ (words >> 3) * 16
     and     r11, r11, #7
     add     r12, r12, r11, lsl #3   @ + (words & 7) * 8
-    add     r12, r12, #30           @ cost
-    add     r11, r12, #8
-    cmp     r8, r11
-    bxle    lr
-    push    {r4-r7, r12, lr}        @ [sp,#16]=cost, [sp,#20]=lr (24B, 8B aligned)
-    bl      .L_hle_resolve_dst
-    cmp     r4, #0
-    beq     .L_ffast_fail
+    add     r12, r12, #30           @ full_cost
+    push    {r4-r7, r11, lr}        @ 24B, 8B aligned
+    add     r4, r12, #8
+    cmp     r8, r4
+    bgt     .L_ffast_full_setup
+    cmp     r2, #32
+    blo     .L_ffast_full_setup
+    add     r4, r8, #15
+    lsr     r4, r4, #4              @ k_blk = (RcLeft + 15) / 16 >= 1
+    lsl     r6, r4, #5              @ bytes_k = k_blk * 32
+    cmp     r6, r2
+    bhs     .L_ffast_full_setup
+    lsl     r12, r4, #4             @ cost = k_blk * 16
+    mov     r7, #1                  @ is_partial = 1
+    b       .L_ffast_exec
+.L_ffast_full_setup:
     mov     r6, r2
-    cmp     r6, #32
+    mov     r7, #0
+.L_ffast_exec:
+    push    {r7, r12}               @ +8B = 32B, 8B aligned
+    mov     r4, r1
+    bl      .L_hle_resolve_dst_range
+    cmp     r4, #0
+    beq     .L_ffast_gpu
+    mov     r11, r6
+    cmp     r11, #32
     blo     .L_ffast_w4
     vdup.32 q0, r0
     vmov    q1, q0
 .L_ffast_q32:
     vst1.32 {q0, q1}, [r4]!
-    sub     r6, r6, #32
-    cmp     r6, #32
+    sub     r11, r11, #32
+    cmp     r11, #32
     bhs     .L_ffast_q32
 .L_ffast_w4:
-    cmp     r6, #4
-    blo     .L_ffast_done
+    cmp     r11, #4
+    blo     .L_ffast_commit
 .L_ffast_w4_lp:
     str     r0, [r4], #4
-    sub     r6, r6, #4
-    cmp     r6, #4
+    sub     r11, r11, #4
+    cmp     r11, #4
     bhs     .L_ffast_w4_lp
-.L_ffast_done:
+    b       .L_ffast_commit
+.L_ffast_gpu:
+    lsr     r12, r1, #24
+    sub     r12, r12, #5
+    cmp     r12, #2
+    bhi     .L_ffast_fail_pop2
+    push    {r0-r3}                 @ +16B = 48B, 8B aligned
+    mov     r3, r6                  @ size
+    mov     r2, r1                  @ dstAddr
+    mov     r1, r0                  @ val32
+    mov     r0, r9                  @ cpu
+    blx     rc_asm_c_fill32_gpu
+    cmp     r0, #0
+    pop     {r0-r3}
+    beq     .L_ffast_fail_pop2
+.L_ffast_commit:
+    pop     {r7, r12}
+    sub     r8, r8, r12
+    cmp     r7, #0
+    bne     .L_ffast_partial_exit
     bic     r11, r2, #31
     add     r11, r1, r11
     str     r11, [r9, #OFF_R12]
     add     r1, r1, r2
     mov     r2, r0
     mov     r3, r0
-    pop     {r4-r7, r12, lr}
-    sub     r8, r8, r12
+    pop     {r4-r7, r11, lr}
     cmp     r0, r0                  @ APSR = EQ (SetCPSR_CMP_Eq)
     ldr     r12, [r9, #OFF_R14]
     b       rc_asm_indirect_nof
-.L_ffast_fail:
-    pop     {r4-r7, r12, pc}
+.L_ffast_partial_exit:
+    add     r1, r1, r6
+    sub     r2, r2, r6
+    pop     {r4-r7, r11, lr}
+    movw    r12, #0x4858
+    movt    r12, #0x020D
+    b       rc_asm_exit_at
+.L_ffast_fail_pop2:
+    add     sp, sp, #8
+    pop     {r4-r7, r11, pc}
 
     .global rc_asm_hle_MI_CpuCopyFast
     .align 2
@@ -1635,54 +2166,85 @@ rc_asm_hle_MI_CpuCopyFast:
     sub     r11, r0, r1
     cmp     r11, r2
     bxlo    lr
-    lsr     r11, r2, #2             @ words = size >> 2
+    cmp     r8, #1
+    bge     1f
+    movw    r12, #0x48B4
+    movt    r12, #0x020D
+    b       rc_asm_exit_at
+1:  lsr     r11, r2, #2             @ words = size >> 2
     lsr     r12, r11, #3            @ words >> 3
     rsb     r12, r12, r12, lsl #3   @ * 7
     lsl     r12, r12, #2            @ * 28
     and     r11, r11, #7            @ words & 7
     add     r11, r11, r11, lsl #1   @ * 3
     add     r12, r12, r11, lsl #2   @ + (words & 7) * 12
-    add     r12, r12, #34           @ cost
-    add     r11, r12, #8
-    cmp     r8, r11
-    bxle    lr
-    push    {r4-r7, r12, lr}        @ [sp,#16]=cost, [sp,#20]=lr (24B, 8B aligned)
-    bl      .L_hle_resolve_dst
-    cmp     r4, #0
-    beq     .L_cfast_fail
-    bl      .L_hle_resolve_src
+    add     r12, r12, #34           @ full_cost
+    push    {r4-r7, r11, lr}        @ 24B, 8B aligned
+    add     r4, r12, #8
+    cmp     r8, r4
+    bgt     .L_cfast_full_setup
+    cmp     r2, #32
+    blo     .L_cfast_full_setup
+    add     r4, r8, #27
+    movw    r7, #0x924A
+    movt    r7, #0x0924
+    umull   r7, r4, r4, r7          @ k_blk = (RcLeft + 27) / 28 >= 1
+    lsl     r6, r4, #5              @ bytes_k = k_blk * 32
+    cmp     r6, r2
+    bhs     .L_cfast_full_setup
+    rsb     r12, r4, r4, lsl #3     @ k_blk * 7
+    lsl     r12, r12, #2            @ cost = k_blk * 28
+    mov     r7, #1
+    b       .L_cfast_exec
+.L_cfast_full_setup:
+    mov     r6, r2
+    mov     r7, #0
+.L_cfast_exec:
+    push    {r7, r12}               @ +8B = 32B, 8B aligned ([sp,#0]=partial,[sp,#4]=cost)
+    mov     r5, r0
+    bl      .L_hle_resolve_src_range
     cmp     r5, #0
-    beq     .L_cfast_fail
-    tst     r2, #31
+    beq     .L_cfast_fail_pop2
+    mov     r4, r1
+    bl      .L_hle_resolve_dst_range
+    cmp     r4, #0
+    beq     .L_cfast_gpu
+    ldr     r7, [sp, #0]            @ is_partial
+    cmp     r7, #0
+    bne     .L_cfast_copy_body
+    tst     r6, #31
     beq     .L_cfast_tail_blk
-    sub     r6, r2, #4
-    ldr     r6, [r5, r6]            @ exit R2 = sp[words - 1]
-    mov     r7, r3                  @ exit R3 unchanged
-    b       .L_cfast_copy
+    sub     r7, r6, #4
+    ldr     r7, [r5, r7]            @ exit R2 = sp[words - 1]
+    mov     r11, r3                 @ exit R3 unchanged
+    b       .L_cfast_copy_save_tail
 .L_cfast_tail_blk:
-    add     r11, r5, r2
-    ldr     r6, [r11, #-32]         @ exit R2 = sp[words - 8]
-    ldr     r7, [r11, #-28]         @ exit R3 = sp[words - 7]
-.L_cfast_copy:
-    mov     r11, r2
+    add     r11, r5, r6
+    ldr     r7, [r11, #-32]         @ exit R2 = sp[words - 8]
+    ldr     r11, [r11, #-28]        @ exit R3 = sp[words - 7]
+.L_cfast_copy_save_tail:
+    push    {r7, r11}               @ +8B = 40B, 8B aligned
+    mov     r11, r6
     cmp     r11, #32
-    blo     .L_cfast_w4
-.L_cfast_q32:
+    blo     .L_cfast_w4_f
+.L_cfast_q32_f:
     vld1.32 {q0, q1}, [r5]!
     vst1.32 {q0, q1}, [r4]!
     sub     r11, r11, #32
     cmp     r11, #32
-    bhs     .L_cfast_q32
-.L_cfast_w4:
+    bhs     .L_cfast_q32_f
+.L_cfast_w4_f:
     cmp     r11, #4
-    blo     .L_cfast_done
-.L_cfast_w4_lp:
+    blo     .L_cfast_full_pop_tail
+.L_cfast_w4_f_lp:
     ldr     r12, [r5], #4
     str     r12, [r4], #4
     sub     r11, r11, #4
     cmp     r11, #4
-    bhs     .L_cfast_w4_lp
-.L_cfast_done:
+    bhs     .L_cfast_w4_f_lp
+.L_cfast_full_pop_tail:
+    pop     {r6, r7}                @ r6=exit R2, r7=exit R3
+    pop     {r11, r12}              @ r11=0, r12=cost
     bic     r11, r2, #31
     add     r11, r1, r11
     str     r11, [r9, #OFF_R12]
@@ -1690,13 +2252,424 @@ rc_asm_hle_MI_CpuCopyFast:
     add     r1, r1, r2
     mov     r2, r6
     mov     r3, r7
-    pop     {r4-r7, r12, lr}
+    pop     {r4-r7, r11, lr}
     sub     r8, r8, r12
     cmp     r0, r0                  @ APSR = EQ (SetCPSR_CMP_Eq)
     ldr     r12, [r9, #OFF_R14]
     b       rc_asm_indirect_nof
-.L_cfast_fail:
+.L_cfast_copy_body:
+    @ Partial slice: r6 is a positive multiple of 32 bytes (< r2)
+    mov     r11, r6
+.L_cfast_q32_p:
+    vld1.32 {q0, q1}, [r5]!
+    vst1.32 {q0, q1}, [r4]!
+    sub     r11, r11, #32
+    cmp     r11, #32
+    bhs     .L_cfast_q32_p
+    pop     {r7, r12}               @ r7=1, r12=cost
+    sub     r8, r8, r12
+    add     r0, r0, r6
+    add     r1, r1, r6
+    sub     r2, r2, r6
+    pop     {r4-r7, r11, lr}
+    movw    r12, #0x48B4
+    movt    r12, #0x020D
+    b       rc_asm_exit_at
+.L_cfast_gpu:
+    lsr     r12, r1, #24
+    sub     r12, r12, #5
+    cmp     r12, #2
+    bhi     .L_cfast_fail_pop2
+    push    {r0-r3}                 @ +16B = 48B, 8B aligned
+    mov     r3, r6                  @ size
+    mov     r2, r1                  @ dstAddr
+    mov     r1, r5                  @ host src ptr
+    mov     r0, r9                  @ cpu
+    blx     rc_asm_c_copy_gpu
+    cmp     r0, #0
+    pop     {r0-r3}
+    beq     .L_cfast_fail_pop2
+    pop     {r7, r12}               @ r7=is_partial, r12=cost
+    sub     r8, r8, r12
+    cmp     r7, #0
+    bne     .L_cfast_gpu_partial
+    tst     r6, #31
+    beq     .L_cfast_gpu_tail_blk
+    sub     r7, r6, #4
+    ldr     r6, [r5, r7]            @ exit R2 = sp[words - 1]
+    mov     r7, r3                  @ exit R3 unchanged
+    b       .L_cfast_gpu_done
+.L_cfast_gpu_tail_blk:
+    add     r11, r5, r6
+    ldr     r6, [r11, #-32]         @ exit R2 = sp[words - 8]
+    ldr     r7, [r11, #-28]         @ exit R3 = sp[words - 7]
+.L_cfast_gpu_done:
+    bic     r11, r2, #31
+    add     r11, r1, r11
+    str     r11, [r9, #OFF_R12]
+    add     r0, r0, r2
+    add     r1, r1, r2
+    mov     r2, r6
+    mov     r3, r7
+    pop     {r4-r7, r11, lr}
+    cmp     r0, r0
+    ldr     r12, [r9, #OFF_R14]
+    b       rc_asm_indirect_nof
+.L_cfast_gpu_partial:
+    add     r0, r0, r6
+    add     r1, r1, r6
+    sub     r2, r2, r6
+    pop     {r4-r7, r11, lr}
+    movw    r12, #0x48B4
+    movt    r12, #0x020D
+    b       rc_asm_exit_at
+.L_cfast_fail_pop2:
+    add     sp, sp, #8
+    pop     {r4-r7, r11, pc}
+
+// ============================================================================
+// Pure-ASM Pass 25 Goldenrod Hot HLEs (HG == SS 100% byte-identical):
+//   - CalcMonChecksum    (0x0201FF28, Thumb, NEON 16B/step — 7.54% Goldenrod CPU)
+//   - CryptMonData       (0x0201FF44, Thumb, inline LCRNG + partial-slice — 9.70%)
+//   - LCRNG_Next         (0x0201FF78, Thumb, zero-spill inline)
+//   - NNS_G2dMtxConcat32 (0x020BAB58, ARM, NEON 3x2 fixed-point — 1.29%)
+//   - OS_SetIrqFunction  (0x020D1004, ARM, O(popcnt) rbit+clz — 1.08%)
+//   - OS_GetIrqFunction  (0x020D108C, ARM, O(1) rbit+clz — 1.19%)
+// ============================================================================
+    .global rc_asm_hle_CalcMonChecksum
+    .align 2
+rc_asm_hle_CalcMonChecksum:
+    asm_hle_check_stop
+    cmp     r1, #0
+    beq     .L_cmc_zero
+    cmp     r1, #0x4000
+    bxhi    lr
+    cmp     r8, #1
+    bge     1f
+    movw    r12, #0xFF29
+    movt    r12, #0x0201
+    b       rc_asm_exit_at
+1:  add     r12, r1, r1, lsl #3     @ len * 9
+    add     r12, r12, #18           @ cost = len * 9 + 18
+    cmp     r1, #256
+    bls     2f
+    add     r11, r12, #8
+    cmp     r8, r11
+    bxle    lr
+2:  push    {r4-r7, r12, lr}        @ 24B, 8B aligned ([sp,#16]=cost)
+    mov     r5, r0
+    mov     r6, r1
+    bl      .L_hle_resolve_src_range
+    cmp     r5, #0
+    beq     .L_cmc_fail
+    sub     r7, r1, #1
+    ldrb    r2, [r5, r7]            @ exact exit R2 = last byte
+    mov     r7, r1
+    cmp     r7, #16
+    blo     .L_cmc_b1_init
+    vmov.u32 q0, #0
+.L_cmc_q16:
+    vld1.8  {q1}, [r5]!
+    vpaddl.u8 q1, q1
+    vpadal.u16 q0, q1
+    sub     r7, r7, #16
+    cmp     r7, #16
+    bhs     .L_cmc_q16
+    vpadd.u32 d0, d0, d1
+    vpadd.u32 d0, d0, d0
+    vmov.32 r0, d0[0]
+    b       .L_cmc_b1
+.L_cmc_b1_init:
+    mov     r0, #0
+.L_cmc_b1:
+    cmp     r7, #0
+    beq     .L_cmc_done
+.L_cmc_b1_lp:
+    ldrb    r11, [r5], #1
+    add     r0, r0, r11
+    subs    r7, r7, #1
+    bne     .L_cmc_b1_lp
+.L_cmc_done:
+    pop     {r4-r7, r12, lr}
+    adds    r0, r0, #0              @ exact APSR = adds r0, r3, #0
+    sub     r8, r8, r12
+    ldr     r12, [r9, #OFF_R14]
+    b       rc_asm_indirect_nof
+.L_cmc_fail:
     pop     {r4-r7, r12, pc}
+.L_cmc_zero:
+    cmp     r8, #26
+    bxle    lr
+    movs    r0, #0
+    sub     r8, r8, #18
+    ldr     r12, [r9, #OFF_R14]
+    b       rc_asm_indirect_nof
+
+    .global rc_asm_hle_CryptMonData
+    .align 2
+rc_asm_hle_CryptMonData:
+    asm_hle_check_stop
+    tst     r0, #1
+    bxne    lr
+    lsrs    r11, r1, #1             @ count = len >> 1
+    beq     .L_cmd_zero
+    cmp     r11, #0x2000
+    bxhi    lr
+    cmp     r8, #1
+    bge     1f
+    movw    r12, #0xFF45
+    movt    r12, #0x0201
+    b       rc_asm_exit_at
+1:  push    {r4-r7, r11, lr}        @ 24B, 8B aligned
+    add     r12, r11, r11, lsl #2   @ count * 5
+    lsl     r12, r12, #3            @ count * 40
+    add     r12, r12, #28           @ full_cost
+    add     r4, r12, #8
+    cmp     r8, r4
+    bgt     .L_cmd_full_setup
+    add     r4, r8, #39
+    movw    r7, #0x6667
+    movt    r7, #0x0666
+    umull   r7, r4, r4, r7          @ k = (RcLeft + 39) / 40 >= 1
+    cmp     r4, r11
+    bhs     .L_cmd_full_setup
+    mov     r5, r4                  @ k (< count)
+    add     r12, r4, r4, lsl #2
+    lsl     r12, r12, #3            @ cost = k * 40
+    mov     r7, #1                  @ is_partial = 1
+    b       .L_cmd_exec
+.L_cmd_full_setup:
+    mov     r5, r11                 @ k = count
+    mov     r7, #0                  @ is_partial = 0
+.L_cmd_exec:
+    push    {r5, r7, r11, r12}      @ +16B = 40B, 8B aligned ([sp,#0]=k,[sp,#4]=partial,[sp,#12]=cost)
+    mov     r4, r0
+    lsl     r6, r5, #1              @ bytes_k = k * 2
+    bl      .L_hle_resolve_dst_range
+    cmp     r4, #0
+    beq     .L_cmd_fail_pop4
+    ldr     r5, [sp, #0]            @ k (>= 1)
+    mov     r11, r2                 @ seed
+    movw    r6, #0x4E6D
+    movt    r6, #0x41C6             @ LCRNG mult = 0x41C64E6D
+    movw    r7, #0x6073             @ LCRNG add  = 0x00006073
+.L_cmd_lp:
+    mov     r2, r11                 @ prev_seed
+    mla     r11, r11, r6, r7        @ seed = seed * 0x41C64E6D + 0x6073
+    ldrh    r12, [r4]               @ old_hw
+    eor     lr, r12, r11, lsr #16
+    strh    lr, [r4], #2
+    subs    r5, r5, #1
+    bne     .L_cmd_lp
+    pop     {r4, r5, r6, r7}        @ r4=k, r5=partial, r6=count, r7=cost
+    sub     r8, r8, r7
+    cmp     r5, #0
+    bne     .L_cmd_partial_exit
+    mov     r0, lr                  @ last xored halfword (0..0xFFFF)
+    mov     r1, r12                 @ last old halfword
+    ldr     r3, [r9, #OFF_R14]      @ exact exit R3 = caller LR (bx r3)
+    movw    r11, #0xFF59
+    movt    r11, #0x0201
+    str     r11, [r9, #OFF_R14]     @ exact R14 left by bl 0x0201FF78
+    pop     {r4-r7, r11, lr}
+    mov     r12, r3
+    b       rc_asm_indirect_nof
+.L_cmd_partial_exit:
+    add     r0, r0, r4, lsl #1      @ advance data ptr
+    sub     r1, r1, r4, lsl #1      @ remaining byte count
+    mov     r2, r11                 @ updated seed
+    pop     {r4-r7, r11, lr}
+    movw    r12, #0xFF45
+    movt    r12, #0x0201            @ resume at CryptMonData entry (Thumb)
+    b       rc_asm_exit_at
+.L_cmd_fail_pop4:
+    add     sp, sp, #16
+    pop     {r4-r7, r11, pc}
+.L_cmd_zero:
+    cmp     r8, #28
+    bxle    lr
+    ldr     r3, [r9, #OFF_R14]
+    sub     r8, r8, #20
+    mov     r12, r3
+    b       rc_asm_indirect_nof
+
+    .global rc_asm_hle_LCRNG_Next
+    .align 2
+rc_asm_hle_LCRNG_Next:
+    asm_hle_check_stop
+    cmp     r8, #28
+    bxle    lr
+    tst     r0, #3
+    bxne    lr
+    sub     r11, r0, #0x02000000
+    cmp     r11, #0x00400000
+    bhs     .L_rng_dtcm
+    movw    r12, #:lower16:rc_ram_page_active
+    movt    r12, #:upper16:rc_ram_page_active
+    ldrb    r12, [r12, r11, lsr #12]
+    cmp     r12, #0
+    bxne    lr
+    add     r12, r10, r11
+    b       .L_rng_do
+.L_rng_dtcm:
+    sub     r11, r11, #0x007E0000
+    cmp     r11, #0x4000
+    bxhs    lr
+    add     r12, r9, #0x8100
+    ldr     r12, [r12, #0x24]
+    add     r12, r12, r11
+.L_rng_do:
+    ldr     r2, [r12]               @ old_seed
+    movw    r11, #0x4E6D
+    movt    r11, #0x41C6
+    mul     r3, r2, r11
+    movw    r11, #0x6073
+    adds    r1, r3, r11
+    str     r1, [r12]
+    lsrs    r0, r1, #16
+    sub     r8, r8, #20
+    ldr     r12, [r9, #OFF_R14]
+    b       rc_asm_indirect_nof
+
+    .global rc_asm_hle_NNS_G2dMtxConcat32
+    .align 2
+rc_asm_hle_NNS_G2dMtxConcat32:
+    asm_hle_check_stop
+    cmp     r8, #118
+    bxle    lr
+    orr     r12, r0, r1
+    orr     r12, r12, r2
+    tst     r12, #3
+    bxne    lr
+    push    {r4-r7, r11, lr}        @ 24B, 8B aligned
+    mov     r6, #24
+    mov     r4, r2
+    bl      .L_hle_resolve_dst_range
+    cmp     r4, #0
+    beq     .L_mtx_fail
+    mov     r5, r1
+    bl      .L_hle_resolve_src_range
+    cmp     r5, #0
+    beq     .L_mtx_fail
+    push    {r4, r5}                @ save host ab (r4) and host b (r5) across 2nd src resolve
+    mov     r5, r0
+    bl      .L_hle_resolve_src_range
+    pop     {r4, r11}               @ r4 = host ab, r11 = host b
+    cmp     r5, #0
+    beq     .L_mtx_fail             @ r5 = host a
+    vld1.32   {d0, d1, d2}, [r5]    @ a[0..5]
+    vld1.32   {d3, d4, d5}, [r11]   @ b[0..5]
+    vmull.s32 q8, d3, d0[0]
+    vmlal.s32 q8, d4, d0[1]
+    vshrn.i64 d16, q8, #12          @ ab[0], ab[1]
+    vmull.s32 q9, d3, d1[0]
+    vmlal.s32 q9, d4, d1[1]
+    vshrn.i64 d17, q9, #12          @ ab[2], ab[3]
+    vmull.s32 q10, d3, d2[0]
+    vmlal.s32 q10, d4, d2[1]
+    vshrn.i64 d18, q10, #12
+    vadd.i32  d18, d18, d5          @ ab[4], ab[5]
+    vst1.32   {d16, d17, d18}, [r4]
+    pop     {r4-r7, r11, lr}
+    sub     r8, r8, #110
+    ldr     r12, [r9, #OFF_R14]
+    b       rc_asm_indirect_nof
+.L_mtx_fail:
+    pop     {r4-r7, r11, pc}
+
+    .global rc_asm_hle_OS_SetIrqFunction
+    .align 2
+rc_asm_hle_OS_SetIrqFunction:
+    asm_hle_check_stop
+    cmp     r8, #130
+    bxle    lr
+    movw    r12, #:lower16:rc_ram_page_active
+    movt    r12, #:upper16:rc_ram_page_active
+    ldrb    r11, [r12, #0x1E1]
+    cmp     r11, #0
+    bxne    lr
+    push    {r4-r7, r11, lr}        @ 24B, 8B aligned
+    movw    r4, #0xFFFF
+    movt    r4, #0x003F
+    and     r4, r0, r4              @ mask & 0x3FFFFF
+    add     r5, r9, #0x8100
+    ldr     r5, [r5, #0x24]         @ DTCM ptr (0x027E0000)
+    movw    r6, #0x1618
+    movt    r6, #0x001E
+    add     r6, r10, r6             @ MainRAM + 0x1E1618 (OSi_IrqCallbackInfo)
+    mov     r2, #1
+    mov     r3, #0
+.L_sif_lp:
+    cmp     r4, #0
+    beq     .L_sif_done
+    rbit    r7, r4
+    clz     r7, r7                  @ bit = 0..21
+    sub     r11, r4, #1
+    and     r4, r4, r11             @ clear lowest set bit
+    sub     r11, r7, #8
+    cmp     r11, #3
+    bls     .L_sif_cb               @ bits 8..11 -> idx = bit - 8
+    sub     r11, r7, #3
+    cmp     r11, #3
+    bhi     .L_sif_dtcm
+    add     r11, r7, #1             @ bits 3..6 -> idx = bit + 1
+.L_sif_cb:
+    add     r11, r11, r11, lsl #1   @ idx * 3
+    add     r12, r6, r11, lsl #2    @ r6 + idx * 12
+    stmia   r12, {r1, r2, r3}       @ {fn, 1, 0}
+    b       .L_sif_lp
+.L_sif_dtcm:
+    str     r1, [r5, r7, lsl #2]
+    b       .L_sif_lp
+.L_sif_done:
+    lsr     r0, r0, #22
+    mov     r11, #1
+    str     r11, [r9, #OFF_R12]
+    pop     {r4-r7, r11, lr}
+    sub     r8, r8, #120
+    ldr     r12, [r9, #OFF_R14]
+    b       rc_asm_indirect_nof
+
+    .global rc_asm_hle_OS_GetIrqFunction
+    .align 2
+rc_asm_hle_OS_GetIrqFunction:
+    asm_hle_check_stop
+    cmp     r8, #80
+    bxle    lr
+    movw    r11, #0xFFFF
+    movt    r11, #0x003F
+    ands    r11, r0, r11
+    beq     .L_gif_none
+    rbit    r12, r11
+    clz     r12, r12                @ lowest set bit (0..21)
+    sub     r11, r12, #8
+    cmp     r11, #3
+    bls     .L_gif_cb               @ bits 8..11 -> idx = bit - 8
+    sub     r11, r12, #3
+    cmp     r11, #3
+    bhi     .L_gif_dtcm
+    add     r11, r12, #1            @ bits 3..6 -> idx = bit + 1
+.L_gif_cb:
+    add     r11, r11, r11, lsl #1   @ idx * 3
+    movw    r12, #0x1618
+    movt    r12, #0x001E
+    add     r12, r10, r12
+    ldr     r0, [r12, r11, lsl #2]
+    sub     r8, r8, #40
+    ldr     r12, [r9, #OFF_R14]
+    b       rc_asm_indirect_nof
+.L_gif_dtcm:
+    add     r11, r9, #0x8100
+    ldr     r11, [r11, #0x24]
+    ldr     r0, [r11, r12, lsl #2]
+    sub     r8, r8, #40
+    ldr     r12, [r9, #OFF_R14]
+    b       rc_asm_indirect_nof
+.L_gif_none:
+    mov     r0, #0
+    sub     r8, r8, #70
+    ldr     r12, [r9, #OFF_R14]
+    b       rc_asm_indirect_nof
 
     .global rc_asm_hle_CP_SaveContext
     .align 2

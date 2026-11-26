@@ -562,6 +562,262 @@ public:
         }
     }
 
+    static inline void FillMemTyped(u8* dst, u32 size, u32 val, u32 width) noexcept
+    {
+        if (width == 2u)
+        {
+            const u16 v16 = (u16)val;
+            const u8 lo = (u8)(v16 & 0xFFu);
+            if (v16 == (u16)((lo << 8) | lo))
+            {
+                memset(dst, lo, size);
+                return;
+            }
+            const u32 v32 = (u32)v16 | ((u32)v16 << 16);
+            u32 i = 0;
+            if (((uintptr_t)dst & 3u) == 0u)
+            {
+                for (; i + 4u <= size; i += 4u)
+                    *(u32*)(dst + i) = v32;
+            }
+            for (; i + 2u <= size; i += 2u)
+                *(u16*)(dst + i) = v16;
+            return;
+        }
+        const u8 lo = (u8)(val & 0xFFu);
+        if (val == (u32)lo * 0x01010101u)
+        {
+            memset(dst, lo, size);
+            return;
+        }
+        for (u32 i = 0; i + 4u <= size; i += 4u)
+            *(u32*)(dst + i) = val;
+    }
+
+    inline void FillOAMBlock(u32 addr, u32 val, u32 size, u32 width, u32 powerCnt9) noexcept
+    {
+        const u32 off0 = addr & 0x7FFu;
+        const u32 off1 = off0 + size;
+        if (off0 < 0x400u)
+        {
+            const u32 lenA = (off1 < 0x400u ? off1 : 0x400u) - off0;
+            if (powerCnt9 & (1u << 1))
+            {
+                FillMemTyped(&OAM[off0], lenA, val, width);
+                OAMDirty |= 1u;
+                OamSeq[0]++;
+            }
+        }
+        if (off1 > 0x400u)
+        {
+            const u32 startB = (off0 > 0x400u ? off0 : 0x400u);
+            const u32 lenB = off1 - startB;
+            if (powerCnt9 & (1u << 9))
+            {
+                FillMemTyped(&OAM[startB], lenB, val, width);
+                OAMDirty |= 2u;
+                OamSeq[1]++;
+            }
+        }
+    }
+
+    inline void WritePaletteBlock(u32 addr, const u8* src, u32 size, u32 powerCnt9) noexcept
+    {
+        const u32 off0 = addr & 0x7FFu;
+        const u32 off1 = off0 + size;
+        if (off0 < 0x400u)
+        {
+            const u32 endA = (off1 < 0x400u ? off1 : 0x400u);
+            if (powerCnt9 & (1u << 1))
+            {
+                memcpy(&Palette[off0], src, endA - off0);
+                for (u32 g = off0 / VRAMDirtyGranularity; g <= (endA - 1u) / VRAMDirtyGranularity; ++g)
+                    PaletteDirty |= 1u << g;
+                PalSeq[0]++;
+            }
+        }
+        if (off1 > 0x400u)
+        {
+            const u32 startB = (off0 > 0x400u ? off0 : 0x400u);
+            if (powerCnt9 & (1u << 9))
+            {
+                memcpy(&Palette[startB], src + (startB - off0), off1 - startB);
+                for (u32 g = startB / VRAMDirtyGranularity; g <= (off1 - 1u) / VRAMDirtyGranularity; ++g)
+                    PaletteDirty |= 1u << g;
+                PalSeq[1]++;
+            }
+        }
+    }
+
+    inline void FillPaletteBlock(u32 addr, u32 val, u32 size, u32 width, u32 powerCnt9) noexcept
+    {
+        const u32 off0 = addr & 0x7FFu;
+        const u32 off1 = off0 + size;
+        if (off0 < 0x400u)
+        {
+            const u32 endA = (off1 < 0x400u ? off1 : 0x400u);
+            if (powerCnt9 & (1u << 1))
+            {
+                FillMemTyped(&Palette[off0], endA - off0, val, width);
+                for (u32 g = off0 / VRAMDirtyGranularity; g <= (endA - 1u) / VRAMDirtyGranularity; ++g)
+                    PaletteDirty |= 1u << g;
+                PalSeq[0]++;
+            }
+        }
+        if (off1 > 0x400u)
+        {
+            const u32 startB = (off0 > 0x400u ? off0 : 0x400u);
+            if (powerCnt9 & (1u << 9))
+            {
+                FillMemTyped(&Palette[startB], off1 - startB, val, width);
+                for (u32 g = startB / VRAMDirtyGranularity; g <= (off1 - 1u) / VRAMDirtyGranularity; ++g)
+                    PaletteDirty |= 1u << g;
+                PalSeq[1]++;
+            }
+        }
+    }
+
+    inline void MarkVRAMDirtyRange(int bank, u32 off, u32 len) noexcept
+    {
+        const u32 g0 = off / VRAMDirtyGranularity;
+        const u32 g1 = (off + len - 1u) / VRAMDirtyGranularity;
+        for (u32 g = g0; g <= g1; ++g)
+            VRAMDirty[bank][g] = true;
+    }
+
+    inline void WriteOrFillVRAMBlock(u32 addr, const u8* src, u32 fillVal, u32 size, u32 width) noexcept
+    {
+        u32 cur = addr;
+        u32 rem = size;
+        const u8* s = src;
+        while (rem > 0u)
+        {
+            const u32 slotRem = 0x4000u - (cur & 0x3FFFu);
+            const u32 chunk = rem < slotRem ? rem : slotRem;
+            const u32 sub = cur & 0x00E00000u;
+            u32 mask = 0u;
+            if (sub == 0x00000000u)
+            {
+                mask = VRAMMap_ABG[(cur >> 14) & 0x1Fu];
+                for (int b = 0; b <= 6; ++b)
+                {
+                    if (mask & (1u << b))
+                    {
+                        const u32 off = cur & VRAMMask[b];
+                        if (s) memcpy(VRAM[b] + off, s, chunk);
+                        else   FillMemTyped(VRAM[b] + off, chunk, fillVal, width);
+                        MarkVRAMDirtyRange(b, off, chunk);
+                    }
+                }
+                if (mask)
+                {
+                    VramWriteSeq++;
+                    if (++rc_vram2d_bg_seq[0] == 0) rc_vram2d_bg_seq[0] = 1;
+                    BgVramWriteSeq[0]++;
+                    BgVramDirtyMask[0] |= 1u << ((cur & 0x7FFFFu) >> 14);
+                }
+            }
+            else if (sub == 0x00200000u)
+            {
+                mask = VRAMMap_BBG[(cur >> 14) & 0x7u];
+                static constexpr int kBbgBanks[3] = {2, 7, 8};
+                for (int b : kBbgBanks)
+                {
+                    if (mask & (1u << b))
+                    {
+                        const u32 off = cur & VRAMMask[b];
+                        if (s) memcpy(VRAM[b] + off, s, chunk);
+                        else   FillMemTyped(VRAM[b] + off, chunk, fillVal, width);
+                        MarkVRAMDirtyRange(b, off, chunk);
+                    }
+                }
+                if (mask)
+                {
+                    VramWriteSeq++;
+                    if (++rc_vram2d_bg_seq[1] == 0) rc_vram2d_bg_seq[1] = 1;
+                    BgVramWriteSeq[1]++;
+                    BgVramDirtyMask[1] |= 1u << ((cur & 0x1FFFFu) >> 14);
+                }
+            }
+            else if (sub == 0x00400000u)
+            {
+                mask = VRAMMap_AOBJ[(cur >> 14) & 0xFu];
+                static constexpr int kAobjBanks[5] = {0, 1, 4, 5, 6};
+                for (int b : kAobjBanks)
+                {
+                    if (mask & (1u << b))
+                    {
+                        const u32 off = cur & VRAMMask[b];
+                        if (s) memcpy(VRAM[b] + off, s, chunk);
+                        else   FillMemTyped(VRAM[b] + off, chunk, fillVal, width);
+                        MarkVRAMDirtyRange(b, off, chunk);
+                    }
+                }
+                if (mask)
+                {
+                    VramWriteSeq++;
+                    if (++rc_vram2d_obj_seq[0] == 0) rc_vram2d_obj_seq[0] = 1;
+                    rc_obj_vram_dirty_mask[0] |= 1u << ((cur >> 14) & 0xFu);
+                }
+            }
+            else if (sub == 0x00600000u)
+            {
+                mask = VRAMMap_BOBJ[(cur >> 14) & 0x7u];
+                static constexpr int kBobjBanks[2] = {3, 8};
+                for (int b : kBobjBanks)
+                {
+                    if (mask & (1u << b))
+                    {
+                        const u32 off = cur & VRAMMask[b];
+                        if (s) memcpy(VRAM[b] + off, s, chunk);
+                        else   FillMemTyped(VRAM[b] + off, chunk, fillVal, width);
+                        MarkVRAMDirtyRange(b, off, chunk);
+                    }
+                }
+                if (mask)
+                {
+                    VramWriteSeq++;
+                    if (++rc_vram2d_obj_seq[1] == 0) rc_vram2d_obj_seq[1] = 1;
+                    rc_obj_vram_dirty_mask[1] |= 1u << ((cur >> 14) & 0x7u);
+                }
+            }
+            else
+            {
+                int bank = -1;
+                switch (cur & 0xFF8FC000u)
+                {
+                case 0x06800000u: case 0x06804000u: case 0x06808000u: case 0x0680C000u:
+                case 0x06810000u: case 0x06814000u: case 0x06818000u: case 0x0681C000u: bank = 0; break;
+                case 0x06820000u: case 0x06824000u: case 0x06828000u: case 0x0682C000u:
+                case 0x06830000u: case 0x06834000u: case 0x06838000u: case 0x0683C000u: bank = 1; break;
+                case 0x06840000u: case 0x06844000u: case 0x06848000u: case 0x0684C000u:
+                case 0x06850000u: case 0x06854000u: case 0x06858000u: case 0x0685C000u: bank = 2; break;
+                case 0x06860000u: case 0x06864000u: case 0x06868000u: case 0x0686C000u:
+                case 0x06870000u: case 0x06874000u: case 0x06878000u: case 0x0687C000u: bank = 3; break;
+                case 0x06880000u: case 0x06884000u: case 0x06888000u: case 0x0688C000u: bank = 4; break;
+                case 0x06890000u: bank = 5; break;
+                case 0x06894000u: bank = 6; break;
+                case 0x06898000u: case 0x0689C000u: bank = 7; break;
+                case 0x068A0000u: bank = 8; break;
+                default: break;
+                }
+                if (bank >= 0 && (VRAMMap_LCDC & (1u << bank)))
+                {
+                    const u32 off = cur & VRAMMask[bank];
+                    if (s) memcpy(VRAM[bank] + off, s, chunk);
+                    else   FillMemTyped(VRAM[bank] + off, chunk, fillVal, width);
+                    MarkVRAMDirtyRange(bank, off, chunk);
+                    VramWriteSeq++;
+                    if (((GPU2D_A.DispCnt >> 16) & 3u) == 2u)
+                        if (++rc_vram2d_bg_seq[0] == 0) rc_vram2d_bg_seq[0] = 1;
+                }
+            }
+            cur += chunk;
+            if (s) s += chunk;
+            rem -= chunk;
+        }
+    }
+
     template <typename T>
     inline T ReadVRAMFlat_Texture(u32 addr) const
     {

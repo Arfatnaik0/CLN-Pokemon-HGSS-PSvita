@@ -1,4 +1,5 @@
 // Dispatcher for recompiled chunks.
+// Modified 2026 for the PS Vita single-screen port.
 //
 // Several overlays are linked at the same addresses, so an address alone does not
 // identify code. A chunk is only entered after its bytes have been compared with
@@ -1565,6 +1566,82 @@ extern "C" u32 rc_asm_c_copy16_oam(ARMv5* cpu, const u8* src, u32 dstAddr, u32 s
     if (__builtin_expect((dstAddr & 0x7FFu) + size > 0x800u, 0)) return 0u;
     cpu->NDS.GPU.WriteOAMBlock(dstAddr, src, size, cpu->NDS.PowerControl9);
     return 1u;
+}
+
+static inline bool RcGpuDstPermOk(ARMv5* cpu, u32 dstAddr, u32 size) noexcept
+{
+    if (__builtin_expect(size == 0u, 0)) return true;
+    const u32 end = dstAddr + size - 1u;
+    if (__builtin_expect(end < dstAddr, 0)) return false;
+    if (__builtin_expect((dstAddr >> 24) != (end >> 24), 0)) return false;
+    if (__builtin_expect(dstAddr < cpu->ITCMSize, 0)) return false;
+    if (__builtin_expect((dstAddr & cpu->DTCMMask) == cpu->DTCMBase ||
+                         (end & cpu->DTCMMask) == cpu->DTCMBase, 0)) return false;
+    const u32 p0 = dstAddr >> 12;
+    const u32 p1 = end >> 12;
+    for (u32 p = p0; p <= p1; ++p)
+        if (__builtin_expect(!(cpu->PU_Map[p] & 2u), 0)) return false;
+    return true;
+}
+
+extern "C" u32 rc_asm_c_copy_gpu(ARMv5* cpu, const u8* src, u32 dstAddr, u32 size)
+{
+    if (__builtin_expect(!RcGpuDstPermOk(cpu, dstAddr, size), 0)) return 0u;
+    const u32 reg = dstAddr >> 24;
+    auto& gpu = cpu->NDS.GPU;
+    if (reg == 0x06u)
+    {
+        gpu.WriteOrFillVRAMBlock(dstAddr, src, 0u, size, 4u);
+        return 1u;
+    }
+    if (reg == 0x05u)
+    {
+        if (__builtin_expect((dstAddr & 0x7FFu) + size > 0x800u, 0)) return 0u;
+        gpu.WritePaletteBlock(dstAddr, src, size, cpu->NDS.PowerControl9);
+        return 1u;
+    }
+    if (reg == 0x07u)
+    {
+        if (__builtin_expect((dstAddr & 0x7FFu) + size > 0x800u, 0)) return 0u;
+        gpu.WriteOAMBlock(dstAddr, src, size, cpu->NDS.PowerControl9);
+        return 1u;
+    }
+    return 0u;
+}
+
+static inline u32 RcAsmFillGpuImpl(ARMv5* cpu, u32 val, u32 dstAddr, u32 size, u32 width)
+{
+    if (__builtin_expect(!RcGpuDstPermOk(cpu, dstAddr, size), 0)) return 0u;
+    const u32 reg = dstAddr >> 24;
+    auto& gpu = cpu->NDS.GPU;
+    if (reg == 0x06u)
+    {
+        gpu.WriteOrFillVRAMBlock(dstAddr, nullptr, val, size, width);
+        return 1u;
+    }
+    if (reg == 0x05u)
+    {
+        if (__builtin_expect((dstAddr & 0x7FFu) + size > 0x800u, 0)) return 0u;
+        gpu.FillPaletteBlock(dstAddr, val, size, width, cpu->NDS.PowerControl9);
+        return 1u;
+    }
+    if (reg == 0x07u)
+    {
+        if (__builtin_expect((dstAddr & 0x7FFu) + size > 0x800u, 0)) return 0u;
+        gpu.FillOAMBlock(dstAddr, val, size, width, cpu->NDS.PowerControl9);
+        return 1u;
+    }
+    return 0u;
+}
+
+extern "C" u32 rc_asm_c_fill16_gpu(ARMv5* cpu, u32 val, u32 dstAddr, u32 size)
+{
+    return RcAsmFillGpuImpl(cpu, val & 0xFFFFu, dstAddr, size, 2u);
+}
+
+extern "C" u32 rc_asm_c_fill32_gpu(ARMv5* cpu, u32 val, u32 dstAddr, u32 size)
+{
+    return RcAsmFillGpuImpl(cpu, val, dstAddr, size, 4u);
 }
 
 extern "C" u32 rc_asm_c_dma3_gxfifo(ARMv5* cpu, u32 val)

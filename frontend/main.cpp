@@ -10722,16 +10722,19 @@ int main(int argc, char** argv)
             !opt.lockstep && melonDS::VitaGLWide::IsEnabled();
         const bool bagGpu3d = vitaGlReadyBase && !fieldActive() && menuReturn <= 0 && !scene.edgeFill && appActive("Bag");
         const bool battleGpu3d = vitaGlReadyBase && scene.edgeFill && std::strncmp(scene.name, "battle", 6) == 0;
-        const bool sceneGpu3d = vitaGlReadyBase &&
+        const bool sceneGpuRaw = vitaGlReadyBase &&
             !fieldActive() && menuReturn <= 0 && !scene.edgeFill &&
             std::strncmp(scene.name, "battle", 6) != 0 &&
             (appActive("TitleScreen") || appActive("IntroMovie") || appActive("ChooseStarter") ||
              probeActive(probeEvolution) || appActive("HatchEgg") || appActive("LegendaryCinematic") ||
              appActive("Credits") || appActive("HallOfFameShowcase") || appActive("TradeSequence") ||
              appActive("GeonetGlobe") || appActive("PokeathlonCourse"));
-        static bool wasSceneGpu = false;
-        if (sceneGpu3d != wasSceneGpu) wideFrames = 0;
-        wasSceneGpu = sceneGpu3d;
+        // 5-frame grace across IntroMovie <-> TitleScreen app switches prevents cold SoftRenderer spikes!
+        static int sceneGpuGrace = 0;
+        if (sceneGpuRaw) sceneGpuGrace = 5;
+        else if (fieldActive() || menu.open || battleGpu3d || bagGpu3d) sceneGpuGrace = 0;
+        else if (sceneGpuGrace > 0) sceneGpuGrace--;
+        const bool sceneGpu3d = sceneGpuRaw || (sceneGpuGrace > 0 && vitaGlReadyBase && !scene.edgeFill);
         const bool layeredGpu3d = bagGpu3d || battleGpu3d;
 #endif
         {
@@ -12054,7 +12057,7 @@ int main(int argc, char** argv)
                     : ((wideFrames > 3) && (melonDS::Wide.Front || melonDS::Wide.FrontVitaGL))) &&
                 melonDS::Wide.FrontW > 0 && melonDS::Wide.FrontH > 0 && show3D && !scene.edgeFill;
             const bool fieldWideLayout = !opt.headless && !opt.lockstep && merged && !singleView() &&
-                fieldNow && topUnit == 0 && !appBottomNow && !extraTopItem && !menu.open &&
+                (fieldNow || menuReturn > 0) && topUnit == 0 && !appBottomNow && !extraTopItem && !menu.open &&
                 std::strncmp(scene.name, "battle", 6) != 0 &&
                 scene.wide && !scene.narrow && !scene.edgeFill &&
                 !scene.items.empty() && scene.items[0].screen == 0;

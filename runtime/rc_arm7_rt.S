@@ -148,6 +148,25 @@
 99:
     .endm
 
+// Same stop/unmasked-IRQ guard, but exits cleanly to RecompRun at \addr via rc_asm_exit_at
+// instead of falling back to slow guest loops (which thrash rc_asm_try_loop when IRQ_GXFIFO
+// is pending with CPSR.I == 0!). Clobbers r11, r12.
+    .macro asm_hle_check_stop_exit addr
+    ldr     r12, [r9, #OFF_STOP]
+    cmp     r12, #0
+    beq     99f
+    bics    r11, r12, #0xFF00
+    bne     98f
+    ldr     r11, [r9, #OFF_CPSR]
+    tst     r11, #0x80
+    bne     99f
+98:
+    movw    r12, #(\addr & 0xFFFF)
+    movt    r12, #((\addr >> 16) & 0xFFFF)
+    b       rc_asm_exit_at
+99:
+    .endm
+
 // ============================================================================
 // C-callable chunk entry trampoline:
 //   r0 = ARMv5* cpu, r1 = guest addr, r2 = chunk entry table header:
@@ -405,9 +424,7 @@ rc_asm_hle_OS_DisableInterrupts:
 rc_asm_hle_OS_EnableInterrupts:
     cmp     r8, #10
     bxle    lr
-    ldr     r12, [r9, #OFF_STOP]
-    cmp     r12, #0
-    bxne    lr
+    asm_hle_check_stop_exit 0x020D3A24
     ldr     r11, [r9, #OFF_CPSR]
     and     r12, r11, #0x1F
     cmp     r12, #0x10
@@ -416,7 +433,10 @@ rc_asm_hle_OS_EnableInterrupts:
     str     r1, [r9, #OFF_CPSR]
     and     r0, r11, #0x80
     sub     r8, r8, #5
+    ldr     r11, [r9, #OFF_STOP]
     ldr     r12, [r9, #OFF_R14]
+    cmp     r11, #0
+    bne     rc_asm_exit_at
     b       rc_asm_indirect_nof
 
     .global rc_asm_hle_OS_RestoreInterrupts
@@ -424,17 +444,8 @@ rc_asm_hle_OS_EnableInterrupts:
 rc_asm_hle_OS_RestoreInterrupts:
     cmp     r8, #12
     bxle    lr
-    ldr     r12, [r9, #OFF_STOP]
-    cmp     r12, #0
-    beq     1f
-    bics    r11, r12, #0xFF00
-    bxne    lr
-    tst     r0, #0x80
-    bxeq    lr
-    ldr     r11, [r9, #OFF_CPSR]
-    tst     r11, #0x80
-    bxeq    lr
-1:  bics    r12, r0, #0x80
+    asm_hle_check_stop_exit 0x020D3A4C
+    bics    r12, r0, #0x80
     bxne    lr
     ldr     r11, [r9, #OFF_CPSR]
     and     r12, r11, #0x1F
@@ -446,7 +457,12 @@ rc_asm_hle_OS_RestoreInterrupts:
     str     r2, [r9, #OFF_CPSR]
     and     r0, r11, #0x80
     sub     r8, r8, #6
+    ldr     r11, [r9, #OFF_STOP]
     ldr     r12, [r9, #OFF_R14]
+    cmp     r11, #0
+    beq     rc_asm_indirect_nof
+    tst     r2, #0x80
+    beq     rc_asm_exit_at
     b       rc_asm_indirect_nof
 
     .global rc_asm_hle_OS_DisableInterrupts_IrqAndFiq
@@ -470,17 +486,8 @@ rc_asm_hle_OS_DisableInterrupts_IrqAndFiq:
 rc_asm_hle_OS_RestoreInterrupts_IrqAndFiq:
     cmp     r8, #12
     bxle    lr
-    ldr     r12, [r9, #OFF_STOP]
-    cmp     r12, #0
-    beq     1f
-    bics    r11, r12, #0xFF00
-    bxne    lr
-    tst     r0, #0x80
-    bxeq    lr
-    ldr     r11, [r9, #OFF_CPSR]
-    tst     r11, #0x80
-    bxeq    lr
-1:  bics    r12, r0, #0xC0
+    asm_hle_check_stop_exit 0x020D3A78
+    bics    r12, r0, #0xC0
     bxne    lr
     ldr     r11, [r9, #OFF_CPSR]
     and     r12, r11, #0x1F
@@ -492,7 +499,12 @@ rc_asm_hle_OS_RestoreInterrupts_IrqAndFiq:
     str     r2, [r9, #OFF_CPSR]
     and     r0, r11, #0xC0
     sub     r8, r8, #6
+    ldr     r11, [r9, #OFF_STOP]
     ldr     r12, [r9, #OFF_R14]
+    cmp     r11, #0
+    beq     rc_asm_indirect_nof
+    tst     r2, #0x80
+    beq     rc_asm_exit_at
     b       rc_asm_indirect_nof
 
     .global rc_asm_hle_OS_GetCpsrIrq
@@ -551,7 +563,7 @@ rc_asm_hle_s32_div:
     bxle    lr
     cmp     r1, #0
     bxeq    lr
-    asm_hle_check_stop
+    asm_hle_check_stop_exit 0x020F2998
     cmn     r1, #1
     bne     1f
     cmp     r0, #0x80000000
@@ -573,13 +585,13 @@ rc_asm_hle_s32_div:
 
 // Pure-ASM NEON MI_Copy{32,36,48,64}B (MainRAM non-overlapping inactive-page fast path):
 // Zero spill, zero C++ call, zero MRS/MSR; falls back cleanly via bx lr on any guard fail.
-    .macro asm_hle_mi_copy name, bytes, cost
+    .macro asm_hle_mi_copy name, bytes, cost, addr
     .global \name
     .align 2
 \name:
     cmp     r8, #(\cost + 8)
     bxle    lr
-    asm_hle_check_stop
+    asm_hle_check_stop_exit \addr
     orr     r12, r0, r1
     tst     r12, #3
     bxne    lr
@@ -651,10 +663,10 @@ rc_asm_hle_s32_div:
     b       rc_asm_indirect_nof
     .endm
 
-    asm_hle_mi_copy rc_asm_hle_MI_Copy32B, 32, 24
-    asm_hle_mi_copy rc_asm_hle_MI_Copy36B, 36, 26
-    asm_hle_mi_copy rc_asm_hle_MI_Copy48B, 48, 32
-    asm_hle_mi_copy rc_asm_hle_MI_Copy64B, 64, 40
+    asm_hle_mi_copy rc_asm_hle_MI_Copy32B, 32, 24, 0x020D490C
+    asm_hle_mi_copy rc_asm_hle_MI_Copy36B, 36, 26, 0x020D4928
+    asm_hle_mi_copy rc_asm_hle_MI_Copy48B, 48, 32, 0x020D4944
+    asm_hle_mi_copy rc_asm_hle_MI_Copy64B, 64, 40, 0x020D4968
 
 // ============================================================================
 // Pure-ASM NEON/GPU HLEs with exact partial-slice progress for MI_CpuFill16,
@@ -750,7 +762,7 @@ rc_asm_hle_s32_div:
     .global rc_asm_hle_MI_CpuFill16
     .align 2
 rc_asm_hle_MI_CpuFill16:
-    asm_hle_check_stop
+    asm_hle_check_stop_exit 0x020D4790
     cmp     r2, #0
     bxlt    lr
     beq     .L_f16_zero
@@ -773,7 +785,7 @@ rc_asm_hle_MI_CpuFill16:
     .global rc_asm_hle_MI_CpuFill16_Loop
     .align 2
 rc_asm_hle_MI_CpuFill16_Loop:
-    asm_hle_check_stop
+    asm_hle_check_stop_exit 0x020D4794
     cmp     r3, #0
     bxlt    lr
     cmp     r3, r2
@@ -894,7 +906,7 @@ rc_asm_hle_MI_CpuFill16_Loop:
     .global rc_asm_hle_MI_CpuCopy16
     .align 2
 rc_asm_hle_MI_CpuCopy16:
-    asm_hle_check_stop
+    asm_hle_check_stop_exit 0x020D47B8
     cmp     r2, #0
     bxlt    lr
     beq     .L_c16_zero
@@ -924,7 +936,7 @@ rc_asm_hle_MI_CpuCopy16:
     .global rc_asm_hle_MI_CpuCopy16_Loop
     .align 2
 rc_asm_hle_MI_CpuCopy16_Loop:
-    asm_hle_check_stop
+    asm_hle_check_stop_exit 0x020D47BC
     ldr     r12, [r9, #OFF_R12]     @ cur_off = guest ip
     cmp     r12, #0
     bxlt    lr
@@ -1068,7 +1080,7 @@ rc_asm_hle_MI_CpuCopy16_Loop:
     .global rc_asm_hle_MI_CpuFill32
     .align 2
 rc_asm_hle_MI_CpuFill32:
-    asm_hle_check_stop
+    asm_hle_check_stop_exit 0x020D47EC
     cmp     r2, #0
     bxlt    lr
     beq     .L_f32_zero
@@ -1091,7 +1103,7 @@ rc_asm_hle_MI_CpuFill32:
     .global rc_asm_hle_MI_CpuFill32_Loop
     .align 2
 rc_asm_hle_MI_CpuFill32_Loop:
-    asm_hle_check_stop
+    asm_hle_check_stop_exit 0x020D47F0
     ldr     r12, [r9, #OFF_R12]     @ end_dst
     cmp     r1, r12
     bge     .L_f32_lp_done
@@ -1207,7 +1219,7 @@ rc_asm_hle_MI_CpuFill32_Loop:
     .global rc_asm_hle_MI_CpuCopy32
     .align 2
 rc_asm_hle_MI_CpuCopy32:
-    asm_hle_check_stop
+    asm_hle_check_stop_exit 0x020D4808
     cmp     r2, #0
     bxlt    lr
     beq     .L_c32_zero
@@ -1237,7 +1249,7 @@ rc_asm_hle_MI_CpuCopy32:
     .global rc_asm_hle_MI_CpuCopy32_Loop
     .align 2
 rc_asm_hle_MI_CpuCopy32_Loop:
-    asm_hle_check_stop
+    asm_hle_check_stop_exit 0x020D480C
     ldr     r12, [r9, #OFF_R12]     @ end_dst
     cmp     r1, r12
     bge     .L_c32_lp_done
@@ -1375,7 +1387,7 @@ rc_asm_hle_MI_CpuCopy32_Loop:
     .global rc_asm_hle_MI_Send32
     .align 2
 rc_asm_hle_MI_Send32:
-    asm_hle_check_stop
+    asm_hle_check_stop_exit 0x020D4830
     movw    r12, #0x0400
     movt    r12, #0x0400
     cmp     r1, r12
@@ -1413,8 +1425,18 @@ rc_asm_hle_MI_Send32:
     pop     {r4-r7, r12, lr}
     str     r0, [r9, #OFF_R12]      @ exit R12 = src + size
     sub     r8, r8, r12
-    cmp     r0, r0                  @ APSR = EQ
+    ldr     r11, [r9, #OFF_STOP]
     ldr     r12, [r9, #OFF_R14]
+    cmp     r11, #0
+    beq     1f
+    bics    r11, r11, #0xFF00
+    bne     2f
+    ldr     r11, [r9, #OFF_CPSR]
+    tst     r11, #0x80
+    bne     1f
+2:  cmp     r0, r0                  @ APSR = EQ
+    b       rc_asm_exit_at
+1:  cmp     r0, r0                  @ APSR = EQ
     b       rc_asm_indirect_nof
 .L_s32_partial:
     @ Yield cleanly at entry if RcLeft <= 0 (eliminates 0x020D4834 loop trap!)
@@ -1467,7 +1489,7 @@ rc_asm_hle_MI_Send32:
     .global rc_asm_hle_MI_CpuFill8
     .align 2
 rc_asm_hle_MI_CpuFill8:
-    asm_hle_check_stop
+    asm_hle_check_stop_exit 0x020D4994
     cmp     r2, #0
     bxeq    lr
     cmp     r2, #0x40000
@@ -1578,7 +1600,7 @@ rc_asm_hle_MI_CpuFill8:
     .global rc_asm_hle_MI_CpuCopy8
     .align 2
 rc_asm_hle_MI_CpuCopy8:
-    asm_hle_check_stop
+    asm_hle_check_stop_exit 0x020D4A50
     cmp     r2, #0
     bxeq    lr
     cmp     r2, #0x40000
@@ -1697,7 +1719,7 @@ rc_asm_hle_MI_CpuCopy8:
     .global rc_asm_hle_NNS_G3dGeBufferData_N
     .align 2
 rc_asm_hle_NNS_G3dGeBufferData_N:
-    asm_hle_check_stop
+    asm_hle_check_stop_exit 0x020C2528
     movw    r11, #0xD404
     movt    r11, #0x001D
     add     r11, r10, r11           @ MainRAM + 0x1DD404 (NNS_G3dGeBuffer globals)
@@ -1852,7 +1874,15 @@ rc_asm_hle_NNS_G3dGeBufferData_N:
     beq     .L_g3d_fail
     pop     {r4-r7, r12, lr}
     sub     r8, r8, r12
+    ldr     r11, [r9, #OFF_STOP]
     ldr     r12, [r9, #OFF_R14]
+    cmp     r11, #0
+    beq     rc_asm_indirect_nof
+    bics    r11, r11, #0xFF00
+    bne     rc_asm_exit_at
+    ldr     r11, [r9, #OFF_CPSR]
+    tst     r11, #0x80
+    beq     rc_asm_exit_at
     b       rc_asm_indirect_nof
 .L_g3d_fail:
     pop     {r4-r7, r12, pc}
@@ -2004,7 +2034,7 @@ rc_asm_hle_OS_IrqHandler_ThreadSwitch:
     .global rc_asm_hle_OS_WakeupThread
     .align 2
 rc_asm_hle_OS_WakeupThread:
-    asm_hle_check_stop
+    asm_hle_check_stop_exit 0x020D1ECC
     cmp     r8, #36
     bxle    lr
     tst     r0, #3
@@ -2047,7 +2077,7 @@ rc_asm_hle_OS_WakeupThread:
     .global rc_asm_hle_MI_CpuFillFast
     .align 2
 rc_asm_hle_MI_CpuFillFast:
-    asm_hle_check_stop
+    asm_hle_check_stop_exit 0x020D4858
     cmp     r2, #0
     bxeq    lr
     cmp     r2, #0x40000
@@ -2151,7 +2181,7 @@ rc_asm_hle_MI_CpuFillFast:
     .global rc_asm_hle_MI_CpuCopyFast
     .align 2
 rc_asm_hle_MI_CpuCopyFast:
-    asm_hle_check_stop
+    asm_hle_check_stop_exit 0x020D48B4
     cmp     r2, #0
     bxeq    lr
     cmp     r2, #0x40000
@@ -2339,7 +2369,7 @@ rc_asm_hle_MI_CpuCopyFast:
     .global rc_asm_hle_CalcMonChecksum
     .align 2
 rc_asm_hle_CalcMonChecksum:
-    asm_hle_check_stop
+    asm_hle_check_stop_exit 0x0201FF29
     cmp     r1, #0
     beq     .L_cmc_zero
     cmp     r1, #0x4000
@@ -2408,7 +2438,7 @@ rc_asm_hle_CalcMonChecksum:
     .global rc_asm_hle_CryptMonData
     .align 2
 rc_asm_hle_CryptMonData:
-    asm_hle_check_stop
+    asm_hle_check_stop_exit 0x0201FF45
     tst     r0, #1
     bxne    lr
     lsrs    r11, r1, #1             @ count = len >> 1
@@ -2496,7 +2526,7 @@ rc_asm_hle_CryptMonData:
     .global rc_asm_hle_LCRNG_Next
     .align 2
 rc_asm_hle_LCRNG_Next:
-    asm_hle_check_stop
+    asm_hle_check_stop_exit 0x0201FF79
     cmp     r8, #28
     bxle    lr
     tst     r0, #3
@@ -2534,7 +2564,7 @@ rc_asm_hle_LCRNG_Next:
     .global rc_asm_hle_NNS_G2dMtxConcat32
     .align 2
 rc_asm_hle_NNS_G2dMtxConcat32:
-    asm_hle_check_stop
+    asm_hle_check_stop_exit 0x020BAB58
     cmp     r8, #118
     bxle    lr
     orr     r12, r0, r1
@@ -2580,7 +2610,7 @@ rc_asm_hle_NNS_G2dMtxConcat32:
     .global rc_asm_hle_OS_SetIrqFunction
     .align 2
 rc_asm_hle_OS_SetIrqFunction:
-    asm_hle_check_stop
+    asm_hle_check_stop_exit 0x020D1004
     cmp     r8, #130
     bxle    lr
     movw    r12, #:lower16:rc_ram_page_active
@@ -2633,7 +2663,7 @@ rc_asm_hle_OS_SetIrqFunction:
     .global rc_asm_hle_OS_GetIrqFunction
     .align 2
 rc_asm_hle_OS_GetIrqFunction:
-    asm_hle_check_stop
+    asm_hle_check_stop_exit 0x020D108C
     cmp     r8, #80
     bxle    lr
     movw    r11, #0xFFFF
@@ -3066,6 +3096,22 @@ rc_asm_field_empty_hblank:
     .align 2
 rc_asm_try_loop:
     mrs     r12, cpsr
+    ldr     r11, [r9, #OFF_STOP]
+    cmp     r11, #0
+    beq     .L_loop_nostop
+    bics    r11, r11, #0xFF00
+    bne     .L_loop_stop_exit
+    ldr     r11, [r9, #OFF_CPSR]
+    tst     r11, #0x80
+    bne     .L_loop_nostop
+.L_loop_stop_exit:
+    ldr     r11, [r9, #OFF_CPSR]
+    ubfx    r11, r11, #5, #1
+    msr     cpsr_f, r12
+    ldr     r12, [lr, #0]
+    orr     r12, r12, r11
+    b       rc_asm_exit_at
+.L_loop_nostop:
     ldr     r11, [lr, #8]
     cmp     r11, #3                 @ PollRAM: skip a completed poll on flat MainRAM.
     bne     .L_loop_check_spin
@@ -3674,6 +3720,14 @@ rc_asm_skipcard:
     sub     r8, r8, #8
     cmp     r8, #0
     ble     2f
+    ldr     r1, [r9, #OFF_STOP]
+    cmp     r1, #0
+    beq     7b
+    bics    r2, r1, #0xFF00
+    bne     2f
+    ldr     r2, [r9, #OFF_CPSR]
+    tst     r2, #0x80
+    beq     2f
     b       7b
 15: @ Pure-ASM GXSTAT IRQ-mode write (0x04000600, bit 15 clear) when async G3D active
     cmp     r0, #0x600

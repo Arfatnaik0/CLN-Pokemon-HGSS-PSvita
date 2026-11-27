@@ -249,11 +249,9 @@ u32 DMA::TryRunImmediateGXFIFO(u32 val, s32& rcLeft) noexcept
 
     rcLeft -= (s32)totalCycles;
     if (val & 0x40000000u)
-    {
         NDS.SetIRQ(0, IRQ_DMA0 + Num);
-        if (NDS.ARM9.IRQ && !(NDS.ARM9.CPSR & 0x80u))
-            return 2u;
-    }
+    if ((NDS.ARM9.StopExecution & ~0xFF00u) != 0 || (NDS.ARM9.IRQ && !(NDS.ARM9.CPSR & 0x80u)))
+        return 2u;
     return 1u;
 }
 

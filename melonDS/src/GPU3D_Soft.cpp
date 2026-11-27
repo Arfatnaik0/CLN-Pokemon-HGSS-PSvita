@@ -3442,14 +3442,17 @@ void SoftRenderer::RenderFrame(GPU& gpu)
                 {
                     if (!s_colorBufZero)
                     {
-                        memset(&ColorBuffer[0], 0, 256 * 192 * sizeof(u32));
+                        memset(&ColorBuffer[0], 0, BufferSize * sizeof(u32));
                         s_colorBufZero = true;
                         s_colorBufSentinel = false;
                     }
                 }
-                else if (!s_colorBufSentinel || (ColorBuffer[0] >> 24) == 0 || (ColorBuffer[96 * 256 + 128] >> 24) == 0)
+                else if (!s_colorBufSentinel ||
+                         (ColorBuffer[FirstPixelOffset] >> 24) == 0 ||
+                         (ColorBuffer[96 * ScanlineWidth + FirstPixelOffset + 128] >> 24) == 0 ||
+                         (ColorBuffer[191 * ScanlineWidth + FirstPixelOffset + 255] >> 24) == 0)
                 {
-                    std::fill_n(&ColorBuffer[0], 256 * 192, 0x1F010101u);
+                    std::fill_n(&ColorBuffer[0], BufferSize, 0x1F010101u);
                     s_colorBufSentinel = true;
                     s_colorBufZero = false;
                 }

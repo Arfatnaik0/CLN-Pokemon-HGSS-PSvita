@@ -605,57 +605,122 @@ struct VitaEarlySplash
     SDL_Texture* bgTex = nullptr;
     SDL_Texture* statusTex = nullptr;
     Canvas cv;
+    uint32_t romIcon[32 * 32] = {};
+    bool hasRomIcon = false;
     std::string lastLabel;
     int lastPct = -1;
+    int animTick = 0;
 
-    static void DrawPokeballMark(Canvas& c, float cx, float cy, float r, uint32_t bg, uint32_t topCol, uint32_t botCol, uint32_t innerDot)
+    static void DrawPixelTextShadow(Canvas& c, int x, int y, const std::string& text, int scale, uint32_t fg, uint32_t shadow, int off = 2)
     {
-        const int x0 = std::max(0, (int)std::floor(cx - r - 2.0f));
-        const int y0 = std::max(0, (int)std::floor(cy - r - 2.0f));
-        const int x1 = std::min(c.w, (int)std::ceil(cx + r + 2.0f));
-        const int y1 = std::min(c.h, (int)std::ceil(cy + r + 2.0f));
-        const float bandHalf = 2.8f;
-        const float ringOutR = 9.4f;
-        const float ringInR  = 6.0f;
-        const float dotR     = 2.6f;
+        c.TextRaw(x + off, y + off, text, scale, shadow);
+        c.TextRaw(x, y, text, scale, fg);
+    }
 
-        for (int py = y0; py < y1; py++)
+    static void DrawGen4Box(Canvas& c, int x, int y, int w, int h,
+                            uint32_t outline, uint32_t frameMid, uint32_t frameHi, uint32_t frameLo,
+                            uint32_t innerLine, uint32_t fill, uint32_t rivet)
+    {
+        // Chamfered Gen 4 DS window frame (4px stepped corners, chunky pixel bevel)
+        c.Fill(x + 4, y, w - 8, h, outline);
+        c.Fill(x, y + 4, w, h - 8, outline);
+        c.Fill(x + 4, y + 4, w - 8, h - 8, frameMid);
+        // Bevel highlights (top & left) and shade (bottom & right)
+        c.Fill(x + 6, y + 4, w - 12, 3, frameHi);
+        c.Fill(x + 4, y + 6, 3, h - 12, frameHi);
+        c.Fill(x + 6, y + h - 7, w - 12, 3, frameLo);
+        c.Fill(x + w - 7, y + 6, 3, h - 12, frameLo);
+        // Inner dark border & parchment fill
+        c.Fill(x + 12, y + 12, w - 24, h - 24, innerLine);
+        c.Fill(x + 14, y + 14, w - 28, h - 28, fill);
+        // Classic Gen 4 pixel corner rivets on the colored bezel
+        const int rx[2] = { x + 6, x + w - 10 };
+        const int ry[2] = { y + 6, y + h - 10 };
+        for (int iy = 0; iy < 2; iy++)
+            for (int ix = 0; ix < 2; ix++)
+                c.Fill(rx[ix], ry[iy], 4, 4, rivet);
+    }
+
+    static void DrawPixelPokeball(Canvas& c, int ox, int oy, int scale)
+    {
+        // Classic 16x16 DS-style pixel Pokeball (shown at 8% before ROM banner icon loads)
+        static const char* kBall[16] = {
+            ".....OOOOOO.....",
+            "...OORRRRRROO...",
+            "..ORRRHHHHRRRO..",
+            ".ORRRHHHRRRRRRO.",
+            ".ORRHHRRRRRRRRO.",
+            "ORRRRRRRRRRRRRRO",
+            "ORRRRRROOORRRRRO",
+            "OOOOOOOWWWOOOOOO",
+            "OOOOOOWWWWOOOOOO",
+            "OWWWWWWOOWWWWWWO",
+            "OWWWWWWWWWWWWWWO",
+            ".OWWWWWWWWWWWWO.",
+            ".OWWWSSSSSSWWWO.",
+            "..OWSSSSSSSSWO..",
+            "...OOWWWWWWO....",
+            ".....OOOOOO....."
+        };
+        for (int py = 0; py < 16; py++)
         {
-            const float dy = (py + 0.5f) - cy;
-            for (int px = x0; px < x1; px++)
+            for (int px = 0; px < 16; px++)
             {
-                const float dx = (px + 0.5f) - cx;
-                const float dist = std::sqrt(dx * dx + dy * dy);
-                const float outerCov = std::clamp(r - dist + 0.5f, 0.0f, 1.0f);
-                if (outerCov <= 0.0f) continue;
-
-                uint32_t col = bg;
-                if (dy < -bandHalf)
-                {
-                    const float bandCov = std::clamp((-bandHalf - dy) + 0.5f, 0.0f, 1.0f);
-                    col = Glass::Over(bg, topCol, (int)(bandCov * 255.0f));
-                }
-                else if (dy > bandHalf)
-                {
-                    const float bandCov = std::clamp((dy - bandHalf) + 0.5f, 0.0f, 1.0f);
-                    col = Glass::Over(bg, botCol, (int)(bandCov * 255.0f));
-                }
-
-                // Crisp center ring cut-out & button (flat solid colors, 1px AA only)
-                const float ringOutCov = std::clamp(ringOutR - dist + 0.5f, 0.0f, 1.0f);
-                if (ringOutCov > 0.0f)
-                    col = Glass::Over(col, bg, (int)(ringOutCov * 255.0f));
-                const float ringInCov = std::clamp(ringInR - dist + 0.5f, 0.0f, 1.0f);
-                if (ringInCov > 0.0f)
-                    col = Glass::Over(col, botCol, (int)(ringInCov * 255.0f));
-                const float dotCov = std::clamp(dotR - dist + 0.5f, 0.0f, 1.0f);
-                if (dotCov > 0.0f)
-                    col = Glass::Over(col, innerDot, (int)(dotCov * 255.0f));
-
-                uint32_t& dst = c.px[(size_t)py * c.w + px];
-                dst = Glass::Over(dst, col, (int)(outerCov * 255.0f));
+                const char ch = kBall[py][px];
+                if (ch == '.') continue;
+                uint32_t col = 0;
+                if (ch == 'O') col = 0xFF283038u;
+                else if (ch == 'R') col = 0xFFE03030u;
+                else if (ch == 'H') col = 0xFFF88878u;
+                else if (ch == 'W') col = 0xFFF8F8F8u;
+                else if (ch == 'S') col = 0xFFD0D8E0u;
+                c.Fill(ox + px * scale, oy + py * scale, scale, scale, col);
             }
         }
+    }
+
+    void LoadRomIcon(const uint8_t* romPrefix, size_t romSize)
+    {
+        if (!romPrefix || romSize < 0x200) return;
+        const u32 bannerOff = (u32)romPrefix[0x68] | ((u32)romPrefix[0x69] << 8) |
+                              ((u32)romPrefix[0x6A] << 16) | ((u32)romPrefix[0x6B] << 24);
+        if (bannerOff < 0x200 || (size_t)bannerOff + 0x240 > romSize) return;
+        uint8_t raw[0x220];
+        const size_t prefixLen = std::min(romSize, VitaPlatform::kRomPrefixBytes);
+        if ((size_t)bannerOff + 0x240 <= prefixLen)
+            memcpy(raw, romPrefix + bannerOff + 0x20, sizeof(raw));
+        else
+            VitaPlatform::ReadRomBytes(bannerOff + 0x20, sizeof(raw), raw);
+
+        uint32_t pal[16];
+        pal[0] = 0;
+        for (int i = 1; i < 16; i++)
+        {
+            const u16 c15 = (u16)raw[0x200 + i * 2] | ((u16)raw[0x200 + i * 2 + 1] << 8);
+            const u32 r = (c15 & 0x1Fu) << 3;
+            const u32 g = ((c15 >> 5) & 0x1Fu) << 3;
+            const u32 b = ((c15 >> 10) & 0x1Fu) << 3;
+            pal[i] = 0xFF000000u | ((r | (r >> 5)) << 16) | ((g | (g >> 5)) << 8) | (b | (b >> 5));
+        }
+        // Decode 32x32 4bpp tiled NDS banner icon (4x4 grid of 8x8 tiles)
+        const uint8_t* p = raw;
+        for (int ty = 0; ty < 4; ty++)
+        {
+            for (int tx = 0; tx < 4; tx++)
+            {
+                for (int y = 0; y < 8; y++)
+                {
+                    for (int x = 0; x < 8; x += 2)
+                    {
+                        const uint8_t b = *p++;
+                        romIcon[(ty * 8 + y) * 32 + (tx * 8 + x)]     = pal[b & 0x0Fu];
+                        romIcon[(ty * 8 + y) * 32 + (tx * 8 + x + 1)] = pal[b >> 4];
+                    }
+                }
+            }
+        }
+        hasRomIcon = true;
+        BuildBackdrop();
     }
 
     void BuildBackdrop()
@@ -666,68 +731,105 @@ struct VitaEarlySplash
         Canvas bg;
         bg.Resize(W, H);
 #ifdef VITA_GAME_SS
-        const uint32_t kBg       = 0xFF0D1016u;
-        const uint32_t kFrame    = 0xFF222936u;
-        const uint32_t kCorner   = 0xFF475874u;
-        const uint32_t kAccent   = 0xFFC2D2E8u;
-        const uint32_t kBallTop  = 0xFF8FA6C7u;
-        const uint32_t kBallBot  = 0xFFE2E7F0u;
-        const uint32_t kDivider  = 0xFF222936u;
-        const std::string verWord = "SoulSilver";
+        const uint32_t kBg       = 0xFF0C1526u;
+        const uint32_t kGridDot  = 0xFF14223Cu;
+        const uint32_t kBand     = 0xFF1A345Eu;
+        const uint32_t kBandLine = 0xFF081020u;
+        const uint32_t kTrim     = 0xFFC4D8F0u;
+        const uint32_t kTrimLo   = 0xFF5674A0u;
+        const uint32_t kFrameMid = 0xFF6082B4u;
+        const uint32_t kFrameHi  = 0xFFB4D0F4u;
+        const uint32_t kFrameLo  = 0xFF344C74u;
+        const uint32_t kRivet    = 0xFFE4F0FFu;
+        const uint32_t kVerCol   = 0xFFD0E4FFu;
+        const uint32_t kVerShad  = 0xFF162848u;
+        const uint32_t kSubCol   = 0xFF9AB4D6u;
+        const std::string verWord = " SOULSILVER";
 #else
-        const uint32_t kBg       = 0xFF0D0F14u;
-        const uint32_t kFrame    = 0xFF242934u;
-        const uint32_t kCorner   = 0xFF6B5628u;
-        const uint32_t kAccent   = 0xFFE0AE3Cu;
-        const uint32_t kBallTop  = 0xFFCF9A2Eu;
-        const uint32_t kBallBot  = 0xFFE2E5ECu;
-        const uint32_t kDivider  = 0xFF242934u;
-        const std::string verWord = "HeartGold";
+        const uint32_t kBg       = 0xFF1C0E10u;
+        const uint32_t kGridDot  = 0xFF2A1618u;
+        const uint32_t kBand     = 0xFF6E1A1Cu;
+        const uint32_t kBandLine = 0xFF140808u;
+        const uint32_t kTrim     = 0xFFF0B834u;
+        const uint32_t kTrimLo   = 0xFF986212u;
+        const uint32_t kFrameMid = 0xFFD49422u;
+        const uint32_t kFrameHi  = 0xFFF8DC70u;
+        const uint32_t kFrameLo  = 0xFF8C5610u;
+        const uint32_t kRivet    = 0xFFFFF0B0u;
+        const uint32_t kVerCol   = 0xFFF8C83Cu;
+        const uint32_t kVerShad  = 0xFF4A180Cu;
+        const uint32_t kSubCol   = 0xFFD8BA82u;
+        const std::string verWord = " HEARTGOLD";
 #endif
         std::fill(bg.px.begin(), bg.px.end(), kBg);
 
-        // Minimal 1px hardware bezel frame with crisp corner ticks (matte flat styling)
-        const int fx = 40, fy = 36, fw = W - 80, fh = H - 72;
-        bg.Fill(fx, fy, fw, 1, kFrame);
-        bg.Fill(fx, fy + fh - 1, fw, 1, kFrame);
-        bg.Fill(fx, fy, 1, fh, kFrame);
-        bg.Fill(fx + fw - 1, fy, 1, fh, kFrame);
-        const int cl = 10;
-        bg.Fill(fx, fy, cl, 1, kCorner); bg.Fill(fx, fy, 1, cl, kCorner);
-        bg.Fill(fx + fw - cl, fy, cl, 1, kCorner); bg.Fill(fx + fw - 1, fy, 1, cl, kCorner);
-        bg.Fill(fx, fy + fh - 1, cl, 1, kCorner); bg.Fill(fx, fy + fh - cl, 1, cl, kCorner);
-        bg.Fill(fx + fw - cl, fy + fh - 1, cl, 1, kCorner); bg.Fill(fx + fw - 1, fy + fh - cl, 1, cl, kCorner);
+        // Subtle authentic DS Pokegear 16x16 pixel dot pattern
+        for (int py = 36; py < H - 36; py += 16)
+        {
+            const int xOff = ((py / 16) & 1) ? 8 : 0;
+            for (int px = xOff; px < W; px += 16)
+                bg.Fill(px, py, 2, 2, kGridDot);
+        }
 
-        // Flat geometric Pokeball emblem
-        DrawPokeballMark(bg, (float)(W / 2), 166.0f, 28.0f, kBg, kBallTop, kBallBot, kFrame);
+        // Top & bottom Johto lacquer pixel borders (zero gradients)
+        bg.Fill(0, 0, W, 24, kBand);
+        bg.Fill(0, 24, W, 2, kBandLine);
+        bg.Fill(0, 26, W, 4, kTrim);
+        bg.Fill(0, 30, W, 2, kTrimLo);
 
-        // Two-tone Noto Sans SemiBold title lockup
-        const std::string prefix = "Pok\xC3\xA9mon ";
-        const int titlePx = 42;
-        const int wPre = CleanFont::Width(prefix, titlePx, true);
-        const int wVer = CleanFont::Width(verWord, titlePx, true);
+        bg.Fill(0, H - 32, W, 2, kTrimLo);
+        bg.Fill(0, H - 30, W, 4, kTrim);
+        bg.Fill(0, H - 26, W, 2, kBandLine);
+        bg.Fill(0, H - 24, W, 24, kBand);
+
+        // Center DS cartridge icon plaque (128x128) holding player's own 32x32 ROM icon at 3x!
+        const int px0 = (W - 128) / 2, py0 = 60;
+        DrawGen4Box(bg, px0, py0, 128, 128, 0xFF283038u, kFrameMid, kFrameHi, kFrameLo, 0xFF404850u, 0xFFF8F8F0u, kRivet);
+        if (hasRomIcon)
+        {
+            const int ix = px0 + 16, iy = py0 + 16;
+            for (int y = 0; y < 32; y++)
+            {
+                for (int x = 0; x < 32; x++)
+                {
+                    const uint32_t col = romIcon[y * 32 + x];
+                    if (col) bg.Fill(ix + x * 3, iy + y * 3, 3, 3, col);
+                }
+            }
+        }
+        else
+        {
+            DrawPixelPokeball(bg, px0 + 16, py0 + 16, 6);
+        }
+
+        // Crisp Gen 4 pixel title with authentic pixel drop-shadow
+        const std::string pre = "POKEMON";
+        const int tScale = 5;
+        const int wPre = Canvas::TextWidthRaw(pre, tScale);
+        const int wVer = Canvas::TextWidthRaw(verWord, tScale);
         const int tx = (W - (wPre + wVer)) / 2;
-        CleanFont::Draw(bg, tx, 248, prefix, titlePx, 0xFFF2F4F8u, true);
-        CleanFont::Draw(bg, tx + wPre, 248, verWord, titlePx, kAccent, true);
+        DrawPixelTextShadow(bg, tx, 214, pre, tScale, 0xFFF8F8F0u, kVerShad, 3);
+        DrawPixelTextShadow(bg, tx + wPre, 214, verWord, tScale, kVerCol, kVerShad, 3);
 
-        // Muted edition subtitle
-        const std::string sub = "SINGLE-SCREEN EDITION  /  PS VITA";
-        const int subW = CleanFont::Width(sub, 14, false);
-        CleanFont::Draw(bg, (W - subW) / 2, 278, sub, 14, 0xFF7B8496u, false);
+        const std::string sub = "JOHTO REGION  -  PS VITA 16:9";
+        const int subW = Canvas::TextWidthRaw(sub, 2);
+        DrawPixelTextShadow(bg, (W - subW) / 2, 266, sub, 2, kSubCol, kBandLine, 2);
 
-        // Crisp 1px rule above progress bar
-        bg.Fill(250, 306, 460, 1, kDivider);
+        // Authentic Gen 4 HGSS bottom dialogue box shell (interior updated via statusTex)
+        DrawGen4Box(bg, 128, 326, 704, 152, 0xFF283038u, kFrameMid, kFrameHi, kFrameLo, 0xFF404850u, 0xFFF8F8F0u, kRivet);
 
-        // Quiet bottom-inside metadata
-        CleanFont::Draw(bg, fx + 18, fy + fh - 16, VitaPlatform::kTitleId, 13, 0xFF4B5364u, false);
-        const std::string rightTag = "WIDESCREEN 16:9";
-        const int rw = CleanFont::Width(rightTag, 13, false);
-        CleanFont::Draw(bg, fx + fw - 18 - rw, fy + fh - 16, rightTag, 13, 0xFF4B5364u, false);
+        // Footer tags inside the bottom Johto border band
+        bg.TextRaw(20, H - 19, VitaPlatform::kTitleId, 2, kTrim);
+        const std::string rightTag = "WIDESCREEN 60FPS";
+        const int rw = Canvas::TextWidthRaw(rightTag, 2);
+        bg.TextRaw(W - 20 - rw, H - 19, rightTag, 2, kTrim);
 
-        bgTex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STATIC, W, H);
+        if (!bgTex)
+            bgTex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STATIC, W, H);
         if (bgTex)
         {
             SDL_SetTextureBlendMode(bgTex, SDL_BLENDMODE_NONE);
+            SDL_SetTextureScaleMode(bgTex, SDL_ScaleModeNearest);
             SDL_UpdateTexture(bgTex, nullptr, bg.px.data(), W * 4);
         }
     }
@@ -803,9 +905,13 @@ struct VitaEarlySplash
                     ri.name ? ri.name : "unknown", hasShacc ? 1 : 0);
         }
         BuildBackdrop();
-        cv.Resize(460, 32);
+        cv.Resize(664, 112);
         statusTex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, cv.w, cv.h);
-        if (statusTex) SDL_SetTextureBlendMode(statusTex, SDL_BLENDMODE_NONE);
+        if (statusTex)
+        {
+            SDL_SetTextureBlendMode(statusTex, SDL_BLENDMODE_NONE);
+            SDL_SetTextureScaleMode(statusTex, SDL_ScaleModeNearest);
+        }
     }
 
     void Draw(const char* label, int pct)
@@ -816,29 +922,58 @@ struct VitaEarlySplash
         if (pct < lastPct) pct = lastPct;
         if (lastPct == pct && lastLabel == label) return;
 
-#ifdef VITA_GAME_SS
-        const uint32_t kBg = 0xFF0D1016u;
-        const Uint8 bgR = 13, bgG = 16, bgB = 22;
-        const Uint8 bdR = 44, bdG = 53, bdB = 70;
-        const Uint8 trR = 23, trG = 28, trB = 38;
-        const Uint8 acR = 194, acG = 210, acB = 232;
-#else
-        const uint32_t kBg = 0xFF0D0F14u;
-        const Uint8 bgR = 13, bgG = 15, bgB = 20;
-        const Uint8 bdR = 45, bdG = 51, bdB = 66;
-        const Uint8 trR = 24, trG = 28, trB = 38;
-        const Uint8 acR = 224, acG = 174, acB = 60;
-#endif
         lastLabel = label;
         lastPct = pct;
+        animTick++;
+
         if (statusTex)
         {
-            std::fill(cv.px.begin(), cv.px.end(), kBg);
-            CleanFont::Draw(cv, 0, 20, label, 15, 0xFFB6BFCEu, false);
+            constexpr uint32_t kPaper   = 0xFFF8F8F0u;
+            constexpr uint32_t kInk     = 0xFF303840u;
+            constexpr uint32_t kInkShad = 0xFFD0D0C4u;
+            constexpr uint32_t kBarShell = 0xFF303840u;
+            constexpr uint32_t kBarTrack = 0xFF505860u;
+            constexpr uint32_t kHpHi    = 0xFF78E878u;
+            constexpr uint32_t kHpMid   = 0xFF48C858u;
+            constexpr uint32_t kHpLo    = 0xFF289038u;
+#ifdef VITA_GAME_SS
+            constexpr uint32_t kTriCol  = 0xFF4878C8u;
+            constexpr uint32_t kTagCol  = 0xFF98C8FFu;
+#else
+            constexpr uint32_t kTriCol  = 0xFFD83830u;
+            constexpr uint32_t kTagCol  = 0xFFF8C038u;
+#endif
+            std::fill(cv.px.begin(), cv.px.end(), kPaper);
+
+            // Gen 4 dialogue text with classic pixel drop shadow
+            DrawPixelTextShadow(cv, 14, 16, label, 3, kInk, kInkShad, 2);
+
+            // Right-aligned percentage + classic bouncing Gen 4 advance triangle
             char pctBuf[16];
             snprintf(pctBuf, sizeof(pctBuf), "%d%%", pct);
-            const int pw = CleanFont::Width(pctBuf, 15, true);
-            CleanFont::Draw(cv, cv.w - pw, 20, pctBuf, 15, 0xFFE2E7F0u, true);
+            const int pw = Canvas::TextWidthRaw(pctBuf, 3);
+            DrawPixelTextShadow(cv, cv.w - 38 - pw, 16, pctBuf, 3, kInk, kInkShad, 2);
+            const int ty = 22 + ((animTick & 2) ? 3 : 0);
+            cv.Fill(cv.w - 26, ty,     14, 3, kTriCol);
+            cv.Fill(cv.w - 23, ty + 3,  8, 3, kTriCol);
+            cv.Fill(cv.w - 20, ty + 6,  2, 3, kTriCol);
+
+            // Authentic Pokemon Gen 4 HP-bar style pixel gauge
+            const int gx = 14, gy = 62, gw = cv.w - 28, gh = 30;
+            cv.Fill(gx + 3, gy, gw - 6, gh, kBarShell);
+            cv.Fill(gx, gy + 3, gw, gh - 6, kBarShell);
+            cv.TextRaw(gx + 10, gy + 8, "LOAD", 2, kTagCol);
+            const int tx = gx + 68, tyBar = gy + 5, tw = gw - 76, th = gh - 10;
+            cv.Fill(tx, tyBar, tw, th, 0xFFF8F8F0u);
+            cv.Fill(tx + 2, tyBar + 2, tw - 4, th - 4, kBarTrack);
+            const int innerW = tw - 4;
+            const int fw = (innerW * pct) / 100;
+            if (fw > 0)
+            {
+                cv.Fill(tx + 2, tyBar + 2, fw, 3, kHpHi);
+                cv.Fill(tx + 2, tyBar + 5, fw, th - 10, kHpMid);
+                cv.Fill(tx + 2, tyBar + th - 5, fw, 3, kHpLo);
+            }
             SDL_UpdateTexture(statusTex, nullptr, cv.px.data(), cv.w * 4);
         }
 
@@ -848,27 +983,12 @@ struct VitaEarlySplash
         }
         else
         {
-            SDL_SetRenderDrawColor(ren, bgR, bgG, bgB, 255);
+            SDL_SetRenderDrawColor(ren, 20, 14, 18, 255);
             SDL_RenderClear(ren);
-        }
-
-        // Crisp 1px-bordered matte progress bar
-        const SDL_Rect border = { 250, 334, 460, 8 };
-        SDL_SetRenderDrawColor(ren, bdR, bdG, bdB, 255);
-        SDL_RenderFillRect(ren, &border);
-        const SDL_Rect track = { 251, 335, 458, 6 };
-        SDL_SetRenderDrawColor(ren, trR, trG, trB, 255);
-        SDL_RenderFillRect(ren, &track);
-        const int fw = (456 * pct) / 100;
-        if (fw > 0)
-        {
-            const SDL_Rect fill = { 252, 336, fw, 4 };
-            SDL_SetRenderDrawColor(ren, acR, acG, acB, 255);
-            SDL_RenderFillRect(ren, &fill);
         }
         if (statusTex)
         {
-            const SDL_Rect sd = { 250, 354, cv.w, cv.h };
+            const SDL_Rect sd = { 148, 346, cv.w, cv.h };
             SDL_RenderCopy(ren, statusTex, nullptr, &sd);
         }
         SDL_RenderPresent(ren);
@@ -2603,11 +2723,15 @@ int main(int argc, char** argv)
     if (!opt.headless)
     {
         vitaSplash.Init();
-        vitaSplash.Draw("Loading ROM", 8);
+        vitaSplash.Draw("READING GAME CARD...", 8);
     }
     size_t romSize = 0;
     auto ownedRom = ReadFileOwned(opt.rom, romSize, opt.headless ? nullptr : &vitaSplash);
-    if (!opt.headless) vitaSplash.Draw("Initializing system", 28);
+    if (!opt.headless)
+    {
+        vitaSplash.LoadRomIcon(ownedRom.get(), romSize);
+        vitaSplash.Draw("LOADING JOHTO DATA...", 28);
+    }
     FuncWatch::RomPath = opt.rom;
     const uint8_t* romPtr = ownedRom.get();
     const bool soulSilverRom = romPtr && romSize > 0x10 && (IsGame(std::string((const char*)&romPtr[0x0C], 4), "IPGE") || IsGame(std::string((const char*)&romPtr[0x0C], 4), "IPKE"));
@@ -2680,7 +2804,7 @@ int main(int argc, char** argv)
     auto nds = MakeConsoleOwned(std::move(ownedRom), romSize, largeMainRAM, sav, opt.headless);
     if (!nds) return 1;
     rc_vita_verify_offsets(&nds->ARM9);
-    if (!opt.headless) vitaSplash.Draw("Loading metadata", 44);
+    if (!opt.headless) vitaSplash.Draw("PREPARING WORLD...", 44);
     fprintf(stderr, "[vita] MakeConsole done\n"); fflush(stderr);
     const u8* cartRom = nds->GetNDSCart() ? nds->GetNDSCart()->GetROM() : nullptr;
     const u32 cartLen = nds->GetNDSCart() ? nds->GetNDSCart()->GetROMLength() : 0;
@@ -2699,7 +2823,7 @@ int main(int argc, char** argv)
     if (cartRom && cartLen > 0)
         companionMetadata.Load(Companion::RomView(cartRom, cartLen), gameCode, companionProfile);
     fprintf(stderr, "[vita] companion metadata loaded\n"); fflush(stderr);
-    if (!opt.headless) vitaSplash.Draw("Starting game", 52);
+    if (!opt.headless) vitaSplash.Draw("STARTING ADVENTURE...", 52);
     // (Keep vitaSplash alive until the first non-blank DS frame replaces the boot white screen.)
 #else
     std::vector<uint8_t> rom = ReadFile(opt.rom);
@@ -3423,7 +3547,7 @@ int main(int argc, char** argv)
         SDL_RenderClear(renderer);
         SDL_RenderPresent(renderer);
 #elif defined(__vita__)
-        vitaSplash.Draw("Starting game", 58);
+        vitaSplash.Draw("STARTING ADVENTURE...", 58);
 #endif
         if (opt.dekoProbe)
         {
@@ -8941,7 +9065,7 @@ int main(int argc, char** argv)
         if (rc_frame < 500 && isBlankPx(j.top) && isBlankPx(j.bot))
         {
             const int bootDenom = nds->HLE7Enabled ? 95 : 345;
-            vitaSplash.Draw("Starting game", std::min(99, 58 + (int)(rc_frame * 41 / bootDenom)));
+            vitaSplash.Draw("STARTING ADVENTURE...", std::min(99, 58 + (int)(rc_frame * 41 / bootDenom)));
             return true;
         }
         vitaWaitingFirstVisual.store(false, std::memory_order_release);
@@ -11860,7 +11984,7 @@ int main(int argc, char** argv)
                 else
                 {
                     const int bootDenom = nds->HLE7Enabled ? 95 : 345;
-                    vitaSplash.Draw("Starting game", std::min(99, 58 + (int)(rc_frame * 41 / bootDenom)));
+                    vitaSplash.Draw("STARTING ADVENTURE...", std::min(99, 58 + (int)(rc_frame * 41 / bootDenom)));
                 }
                 perfMark(2);
                 vitaBootSplashActive = true;

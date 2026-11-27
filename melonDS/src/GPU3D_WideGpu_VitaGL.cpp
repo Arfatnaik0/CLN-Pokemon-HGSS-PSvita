@@ -868,31 +868,22 @@ bool BuildSceneRegs(const RenderRegs& g, Polygon* const* list, u32 count, int W,
         VitaGLVert v[10];
         const u32 nv = std::min<u32>(poly->NumVertices, 10u);
         // Use exact unquantized clip-space Position[0,1,3] whenever the polygon uses the full
-        // viewport and was not edge-stretched via HiresPosition only. When Replay verified full
-        // viewport & zero ExtendToEdges mutations, skip the per-vertex float divide loop completely!
+        // viewport and agrees with HiresPosition (guards against large-W > 0xFFFFFF & ExtendToEdges!).
         bool useExactClip = (nv >= 3);
-        if (g_hintAllFullViewport && !g_hintAnyExtended)
+        for (u32 i = 0; i < nv && useExactClip; i++)
         {
-            for (u32 i = 0; i < nv; i++)
-                if (poly->Vertices[i]->Position[3] <= 0) { useExactClip = false; break; }
-        }
-        else
-        {
-            for (u32 i = 0; i < nv && useExactClip; i++)
-            {
-                const Vertex* vtx = poly->Vertices[i];
-                if (vtx->Position[3] <= 0) { useExactClip = false; break; }
-                const s32 hx = vtx->HiresPosition[0];
-                const s32 hy = vtx->HiresPosition[1];
-                if (hx < 0 || hx > 4096 || hy < 0 || hy > 3072) continue;
-                const float invRW = 1.0f / (float)vtx->Position[3];
-                const float rawNdcX = (float)vtx->Position[0] * invRW;
-                const float rawNdcY = (float)vtx->Position[1] * invRW;
-                const float hiNdcX = (float)hx * invX - 1.0f;
-                const float hiNdcY = 1.0f - (float)hy * invY;
-                if (std::fabs(rawNdcX - hiNdcX) > 0.008f || std::fabs(rawNdcY - hiNdcY) > 0.008f)
-                    useExactClip = false;
-            }
+            const Vertex* vtx = poly->Vertices[i];
+            if (vtx->Position[3] <= 0) { useExactClip = false; break; }
+            const s32 hx = vtx->HiresPosition[0];
+            const s32 hy = vtx->HiresPosition[1];
+            if (hx < 0 || hx > 4096 || hy < 0 || hy > 3072) continue;
+            const float invRW = 1.0f / (float)vtx->Position[3];
+            const float rawNdcX = (float)vtx->Position[0] * invRW;
+            const float rawNdcY = (float)vtx->Position[1] * invRW;
+            const float hiNdcX = (float)hx * invX - 1.0f;
+            const float hiNdcY = 1.0f - (float)hy * invY;
+            if (std::fabs(rawNdcX - hiNdcX) > 0.008f || std::fabs(rawNdcY - hiNdcY) > 0.008f)
+                useExactClip = false;
         }
         float maxPolyW = 0.0f;
         for (u32 i = 0; i < nv; i++)

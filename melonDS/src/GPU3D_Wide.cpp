@@ -36,7 +36,6 @@ namespace melonDS
 WideState Wide;
 
 bool YSort(Polygon* a, Polygon* b);
-void SetVitaGLFastReplay(bool on) noexcept;
 
 namespace
 {
@@ -573,21 +572,21 @@ struct WideAccess
         // camera cut, not motion to smooth out.
         auto movement = [](const RawPolygon& a, const RawPolygon& b, int nverts, s64& mx, s64& my) -> bool {
 #ifdef __vita__
-            // Avoid slow software 64-bit __aeabi_ldivmod inside O(N*96) & O(N*512) pairing loops!
-            // |diff * 512 / w| > 128  <=>  |diff| * 4 > w (integer shift reject) + 1 VFP fdiv per vertex.
+            // Avoid slow software 64-bit __aeabi_ldivmod inside O(N*96) & O(N*512) pairing loops
+            // while preserving 64-bit subtraction overflow safety for large clip coordinates.
             s32 sumX = 0, sumY = 0;
             for (int i = 0; i < nverts; i++)
             {
-                s32 wa = a.Vertices[i].Position[3], wb = b.Vertices[i].Position[3];
+                s64 wa = a.Vertices[i].Position[3], wb = b.Vertices[i].Position[3];
                 if (wa < 0) wa = -wa;
                 if (wb < 0) wb = -wb;
-                s32 w = (wa > wb ? wa : wb);
+                s64 w = (wa > wb ? wa : wb);
                 if (w < 4096) w = 4096;
-                const s32 dxRaw = b.Vertices[i].Position[0] - a.Vertices[i].Position[0];
-                const s32 dyRaw = b.Vertices[i].Position[1] - a.Vertices[i].Position[1];
-                const u32 adx = (u32)(dxRaw < 0 ? -dxRaw : dxRaw);
-                const u32 ady = (u32)(dyRaw < 0 ? -dyRaw : dyRaw);
-                if (adx > ((u32)w >> 2) || ady > ((u32)w >> 2)) return false;
+                const s64 dxRaw = (s64)b.Vertices[i].Position[0] - (s64)a.Vertices[i].Position[0];
+                const s64 dyRaw = (s64)b.Vertices[i].Position[1] - (s64)a.Vertices[i].Position[1];
+                const u64 adx = (u64)(dxRaw < 0 ? -dxRaw : dxRaw);
+                const u64 ady = (u64)(dyRaw < 0 ? -dyRaw : dyRaw);
+                if (adx > ((u64)w >> 2) || ady > ((u64)w >> 2)) return false;
                 const float scale = 512.0f / (float)w;
                 const s32 dx = (s32)((float)dxRaw * scale);
                 const s32 dy = (s32)((float)dyRaw * scale);
@@ -626,18 +625,17 @@ struct WideAccess
         // half the distance between them: running, and most at the bottom of the screen.)
         auto unlike = [](const RawPolygon& a, const RawPolygon& b, int nverts, s64 rx, s64 ry) -> s64 {
 #ifdef __vita__
-            s32 total = 0;
-            const s32 irx = (s32)rx, iry = (s32)ry;
+            s64 total = 0;
             for (int i = 0; i < nverts; i++)
             {
-                s32 wa = a.Vertices[i].Position[3], wb = b.Vertices[i].Position[3];
+                s64 wa = a.Vertices[i].Position[3], wb = b.Vertices[i].Position[3];
                 if (wa < 0) wa = -wa;
                 if (wb < 0) wb = -wb;
-                s32 w = (wa > wb ? wa : wb);
+                s64 w = (wa > wb ? wa : wb);
                 if (w < 4096) w = 4096;
                 const float scale = 512.0f / (float)w;
-                const s32 dx = (s32)((float)(b.Vertices[i].Position[0] - a.Vertices[i].Position[0]) * scale) - irx;
-                const s32 dy = (s32)((float)(b.Vertices[i].Position[1] - a.Vertices[i].Position[1]) * scale) - iry;
+                const s64 dx = (s64)((float)((s64)b.Vertices[i].Position[0] - (s64)a.Vertices[i].Position[0]) * scale) - rx;
+                const s64 dy = (s64)((float)((s64)b.Vertices[i].Position[1] - (s64)a.Vertices[i].Position[1]) * scale) - ry;
                 total += (dx < 0 ? -dx : dx) + (dy < 0 ? -dy : dy);
             }
             return total;
@@ -815,7 +813,6 @@ struct WideAccess
         g.NumVertices = g.NumPolygons = g.NumOpaquePolygons = 0;
         g.LastStripPolygon = nullptr;
         g.InReplay = true;
-        if (vitaGLFast) SetVitaGLFastReplay(true);
         bool allFullVp = true;
 
         // The pairs: worked out here, or already (see Pair).
@@ -971,7 +968,6 @@ struct WideAccess
             if (cur.StripStart || !keepStrip) g.LastStripPolygon = nullptr;
             g.SubmitPolygon();
         }
-        if (vitaGLFast) SetVitaGLFastReplay(false);
         if (outAllFullVp) *outAllFullVp = allFullVp;
 
         numPolys = g.NumPolygons;
@@ -1253,35 +1249,17 @@ struct WideAccess
 #endif
                 Thread = std::thread(Loop);
             }
-#ifdef __vita__
-            // Zero-copy swap on Vita: eliminates ~720 KB RawCurrent/RawPrevious memcpy on Core 0 at VCount 192!
-            if (VitaGLWide::IsEnabled())
+            if (!interpolate && !g.InterpolationEnabled)
             {
-                if (interpolate && CurVBlankId == g.LastFlushVBlank && !Cur.empty())
-                    Prev.swap(Cur);
-                else if (interpolate)
-                    Prev = g.RawPrevious;
-                else
-                    Prev.clear();
                 Cur.swap(g.RawCurrent);
                 g.RawCurrent.clear();
-                CurVBlankId = g.VBlankCount;
+                g.RawPrevious.clear();
             }
             else
-#endif
-            {
-                if (!interpolate && !g.InterpolationEnabled)
-                {
-                    Cur.swap(g.RawCurrent);
-                    g.RawCurrent.clear();
-                    g.RawPrevious.clear();
-                }
-                else
-                    Cur = g.RawCurrent;
-                if (interpolate) Prev = g.RawPrevious;
-                else Prev.clear();
-                CurVBlankId = g.VBlankCount;
-            }
+                Cur = g.RawCurrent;
+            if (interpolate) Prev = g.RawPrevious;
+            else Prev.clear();
+            CurVBlankId = g.VBlankCount;
             XNum = xnum;
             XDen = xden;
             View = view;

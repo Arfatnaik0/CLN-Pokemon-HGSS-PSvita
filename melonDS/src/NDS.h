@@ -700,6 +700,19 @@ public: // TODO: Encapsulate the rest of these members
     void SetGdbArgs(std::optional<GDBArgs> args) noexcept {}
 #endif
 
+    bool HasNonLcdSpuEventBy(u64 delay) const noexcept
+    {
+        const u64 targetTs = SysTimestamp + delay;
+        u32 mask = SchedListMask & ~((1u << Event_LCD) | (1u << Event_SPU));
+        while (mask)
+        {
+            const int i = __builtin_ctz(mask);
+            mask &= mask - 1u;
+            if (SchedList[i].Timestamp <= targetTs) return true;
+        }
+        return false;
+    }
+
 protected:
     void InitTimings();
     void TryFastCardBurst() noexcept;

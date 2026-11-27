@@ -595,7 +595,12 @@ bool TrySkipEmptyFieldHBlankIRQ(ARMv5& arm9, bool fromStartHBlank) noexcept
     // Both HeartGold EU and SoulSilver EU enable IRQ_HBlank on all 263 scanlines in the
     // overworld with a 2-slot field callback table where both entries are `bx lr` (0x021FB5B1).
     // Skipping the 7-chunk IRQ round-trip when every invariant holds saves ~263 IRQ dispatches/frame.
-    if (!arm9.RecompEnable || arm9.TraceHook || arm9.Halted || !arm9.RcDirectFn)
+    if (!arm9.RecompEnable || arm9.TraceHook || !arm9.RcDirectFn)
+        return false;
+    // Allow skipping while Halted ONLY when safely inside BIOS9 IntrWait waiting on non-HBlank IRQ
+    // (e.g., OS_WaitVBlankIntr waits on bit 0 VBlank, R1 == 1, R15 >= 0xFFFF0000).
+    const bool biosNonHBlankHalt = (arm9.Halted == 1) && (arm9.R[15] >= 0xFFFF0000u) && ((arm9.R[1] & (1u << 1)) == 0u);
+    if (arm9.Halted && !biosNonHBlankHalt)
         return false;
     if ((arm9.CPSR & 0x80u) || (arm9.CPSR & 0x1Fu) == 0x12u)
         return false;
@@ -633,35 +638,54 @@ bool TrySkipEmptyFieldHBlankIRQ(ARMv5& arm9, bool fromStartHBlank) noexcept
     if (resched != 0u)
         return false;
 
-    u32 wrapOp = 0, cbFn = 0, cbArg = 0, fldOp0 = 0, fldOp1 = 0;
+    // ov1 (field) @0x021FB594: push {r4-r6,lr} (B570); adds r5,r0,#0 (1C05) ...
+    // @0x021FB5AE: pop {r4-r6,pc} (BD70); @0x021FB5B0: bx lr (4770).
+    u32 wrapOp = 0, cbFn = 0, cbArg = 0;
     memcpy(&wrapOp, ram + 0x01A158u, 4);
     memcpy(&cbFn, ram + 0x1D110Cu + 8u, 4);
-    memcpy(&cbArg, ram + 0x1D110Cu + 12u, 4);
-    memcpy(&fldOp0, ram + 0x1FB594u, 4);
-    memcpy(&fldOp1, ram + 0x1FB5ACu, 4);
-    if (wrapOp != 0x4803B508u || cbFn != 0x021FB595u || fldOp0 != 0x1C05B570u || fldOp1 != 0x4770BD70u)
+    if (wrapOp != 0x4803B508u)
         return false;
 
-    const u32 argOff = cbArg - 0x02000000u;
-    if ((argOff & 3u) != 0u || argOff > 0x003DFFE0u)
-        return false;
+    u32 skipCycles = 152u;
+    if (cbFn == 0u)
+    {
+        skipCycles = 96u;
+    }
+    else if (cbFn == 0x021FB595u)
+    {
+        u32 fldOp0 = 0, fldOp1 = 0;
+        memcpy(&cbArg, ram + 0x1D110Cu + 12u, 4);
+        memcpy(&fldOp0, ram + 0x1FB594u, 4);
+        memcpy(&fldOp1, ram + 0x1FB5AEu, 4);
+        if (fldOp0 != 0x1C05B570u || fldOp1 != 0x4770BD70u)
+            return false;
 
-    u32 slot0 = 0, slot1 = 0;
-    memcpy(&slot0, ram + argOff + 12u, 4);
-    memcpy(&slot1, ram + argOff + 24u, 4);
-    if (slot0 != 0x021FB5B1u || slot1 != 0x021FB5B1u)
-        return false;
+        const u32 argOff = cbArg - 0x02000000u;
+        if ((argOff & 3u) != 0u || argOff > 0x003DFFE0u)
+            return false;
 
-    constexpr u32 kEmptyFieldHBlankCycles = 152u;
+        u32 slot0 = 0, slot1 = 0;
+        memcpy(&slot0, ram + argOff + 12u, 4);
+        memcpy(&slot1, ram + argOff + 24u, 4);
+        if (slot0 != 0x021FB5B1u || slot1 != 0x021FB5B1u)
+            return false;
+    }
+    else
+    {
+        return false;
+    }
+
     if (fromStartHBlank)
     {
-        arm9.NDS.ARM9Timestamp += kEmptyFieldHBlankCycles;
+        if (!arm9.Halted)
+            arm9.NDS.ARM9Timestamp += skipCycles;
     }
     else
     {
         arm9.NDS.IF[0] &= ~(1u << 1);
         arm9.NDS.UpdateIRQ(0);
-        arm9.Cycles += (s32)kEmptyFieldHBlankCycles;
+        if (!arm9.Halted)
+            arm9.Cycles += (s32)skipCycles;
     }
     return true;
 }

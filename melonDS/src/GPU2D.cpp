@@ -1,5 +1,6 @@
 /*
     Copyright 2016-2025 melonDS team
+    Modified 2026 for PS Vita port (register-change sequence counter for async PPU).
 
     This file is part of melonDS.
 
@@ -87,12 +88,15 @@ using Platform::LogLevel;
 
 namespace GPU2D
 {
+u32 rc_gpu2d_reg_seq[2] = {1, 1};
+
 Unit::Unit(u32 num, melonDS::GPU& gpu) : Num(num), GPU(gpu)
 {
 }
 
 void Unit::Reset()
 {
+    rc_gpu2d_reg_seq[Num]++;
     Enabled = false;
     DispCnt = 0;
     memset(BGCnt, 0, 4*2);
@@ -143,6 +147,7 @@ void Unit::Reset()
 
 void Unit::DoSavestate(Savestate* file)
 {
+    rc_gpu2d_reg_seq[Num]++;
     file->Section((char*)(Num ? "GP2B" : "GP2A"));
 
     file->Var32(&DispCnt);
@@ -268,6 +273,7 @@ u32 Unit::Read32(u32 addr)
 
 void Unit::Write8(u32 addr, u8 val)
 {
+    rc_gpu2d_reg_seq[Num]++;
     switch (addr & 0x00000FFF)
     {
     case 0x000:
@@ -372,6 +378,7 @@ void Unit::Write8(u32 addr, u8 val)
 
 void Unit::Write16(u32 addr, u16 val)
 {
+    rc_gpu2d_reg_seq[Num]++;
     switch (addr & 0x00000FFF)
     {
     case 0x000:
@@ -524,6 +531,7 @@ void Unit::Write16(u32 addr, u16 val)
 
 void Unit::Write32(u32 addr, u32 val)
 {
+    rc_gpu2d_reg_seq[Num]++;
     switch (addr & 0x00000FFF)
     {
     case 0x000:
@@ -598,6 +606,7 @@ void Unit::VBlank()
     {
         CaptureCnt &= ~(1<<31);
         CaptureLatch = false;
+        rc_gpu2d_reg_seq[Num]++;
     }
 
     DispFIFOReadPtr = 0;
@@ -606,6 +615,7 @@ void Unit::VBlank()
 
 void Unit::VBlankEnd()
 {
+    rc_gpu2d_reg_seq[Num]++;
     // TODO: find out the exact time this happens
     BGXRefInternal[0] = BGXRef[0];
     BGXRefInternal[1] = BGXRef[1];
@@ -651,10 +661,13 @@ u16* Unit::GetOBJExtPal()
 void Unit::CheckWindows(u32 line)
 {
     line &= 0xFF;
+    const u32 old0 = Win0Active, old1 = Win1Active;
     if (line == Win0Coords[3])      Win0Active &= ~0x1;
     else if (line == Win0Coords[2]) Win0Active |=  0x1;
     if (line == Win1Coords[3])      Win1Active &= ~0x1;
     else if (line == Win1Coords[2]) Win1Active |=  0x1;
+    if (Win0Active != old0 || Win1Active != old1)
+        rc_gpu2d_reg_seq[Num]++;
 }
 
 void Unit::CalculateWindowMask(u32 line, u8* windowMask, const u8* objWindow)

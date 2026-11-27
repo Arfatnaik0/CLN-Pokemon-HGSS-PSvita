@@ -1,5 +1,6 @@
 /*
     Copyright 2016-2025 melonDS team
+    Modified 2026 for PS Vita port (register-change sequence counter for async PPU).
 
     This file is part of melonDS.
 
@@ -28,6 +29,7 @@ class GPU;
 
 namespace GPU2D
 {
+extern u32 rc_gpu2d_reg_seq[2];
 
 class Unit
 {
@@ -43,7 +45,7 @@ public:
 
     void DoSavestate(Savestate* file);
 
-    void SetEnabled(bool enable) { Enabled = enable; }
+    void SetEnabled(bool enable) { if (Enabled != enable) { Enabled = enable; rc_gpu2d_reg_seq[Num]++; } }
 
     u8 Read8(u32 addr);
     u16 Read16(u32 addr);

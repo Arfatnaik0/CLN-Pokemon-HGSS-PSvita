@@ -386,6 +386,7 @@ struct LineRegSnap
     u32* Dst = nullptr;
     u16 RenderXPos = 0;
     bool Enabled = false;
+    bool RegsCopied = true;
     u8 HasNewRefMask = 0;
     s32 NewRef[4]{};
     u32 PalSlot = 0;
@@ -394,7 +395,7 @@ struct LineRegSnap
 
 struct PpuAsyncState
 {
-    static constexpr u32 kSnapRingSize = 16u;
+    static constexpr u32 kSnapRingSize = 64u;
     static constexpr u32 kSnapRingMask = kSnapRingSize - 1u;
 
     SoftRenderer* Owner = nullptr;
@@ -417,6 +418,7 @@ struct PpuAsyncState
     u32 SnapObjVramSeq[2]{0, 0};
     u32 SnapPalSeq[2]{0, 0};
     u32 SnapOamSeq[2]{0, 0};
+    u32 SnapRegSeq[2]{0, 0};
     u32 LastBgVramSeq[2]{0, 0};
     u32 LastObjVramSeq[2]{0, 0};
     u32 LastPalSeq[2]{0, 0};
@@ -3515,29 +3517,39 @@ void PpuWorkerMain(PpuAsyncState* st, u32 num) noexcept
             tEngineScratch.ActivePal = palBytes;
             tEngineScratch.ActiveOAM = oamBytes;
 
-            const size_t regsLen = UnitRegsLen(wu);
-            if (regsLen <= kMaxUnitRegsBytes)
+            if (snap.RegsCopied)
             {
-                const u32 oldWin0 = wu->Win0Active;
-                const u32 oldWin1 = wu->Win1Active;
-                const s32 oldRx0 = wu->BGXRefInternal[0], oldRx1 = wu->BGXRefInternal[1];
-                const s32 oldRy0 = wu->BGYRefInternal[0], oldRy1 = wu->BGYRefInternal[1];
-                const u8 oldBgMY = wu->BGMosaicY, oldBgMYM = wu->BGMosaicYMax;
-                const u8 oldObjMYC = wu->OBJMosaicYCount, oldObjMY = wu->OBJMosaicY, oldObjMYM = wu->OBJMosaicYMax;
+                const size_t regsLen = UnitRegsLen(wu);
+                if (regsLen <= kMaxUnitRegsBytes)
+                {
+                    const u32 oldWin0 = wu->Win0Active;
+                    const u32 oldWin1 = wu->Win1Active;
+                    const s32 oldRx0 = wu->BGXRefInternal[0], oldRx1 = wu->BGXRefInternal[1];
+                    const s32 oldRy0 = wu->BGYRefInternal[0], oldRy1 = wu->BGYRefInternal[1];
+                    const u8 oldBgMY = wu->BGMosaicY, oldBgMYM = wu->BGMosaicYMax;
+                    const u8 oldObjMYC = wu->OBJMosaicYCount, oldObjMY = wu->OBJMosaicY, oldObjMYM = wu->OBJMosaicYMax;
 
-                memcpy(&wu->DispCnt, snap.Regs, regsLen);
+                    memcpy(&wu->DispCnt, snap.Regs, regsLen);
 
-                wu->Win0Active = (oldWin0 & 0x2u) | (wu->Win0Active & ~0x2u);
-                wu->Win1Active = (oldWin1 & 0x2u) | (wu->Win1Active & ~0x2u);
-                wu->BGXRefInternal[0] = (snap.HasNewRefMask & 1) ? snap.NewRef[0] : oldRx0;
-                wu->BGXRefInternal[1] = (snap.HasNewRefMask & 2) ? snap.NewRef[1] : oldRx1;
-                wu->BGYRefInternal[0] = (snap.HasNewRefMask & 4) ? snap.NewRef[2] : oldRy0;
-                wu->BGYRefInternal[1] = (snap.HasNewRefMask & 8) ? snap.NewRef[3] : oldRy1;
-                wu->BGMosaicY = oldBgMY;
-                wu->BGMosaicYMax = oldBgMYM;
-                wu->OBJMosaicYCount = oldObjMYC;
-                wu->OBJMosaicY = oldObjMY;
-                wu->OBJMosaicYMax = oldObjMYM;
+                    wu->Win0Active = (oldWin0 & 0x2u) | (wu->Win0Active & ~0x2u);
+                    wu->Win1Active = (oldWin1 & 0x2u) | (wu->Win1Active & ~0x2u);
+                    wu->BGXRefInternal[0] = (snap.HasNewRefMask & 1) ? snap.NewRef[0] : oldRx0;
+                    wu->BGXRefInternal[1] = (snap.HasNewRefMask & 2) ? snap.NewRef[1] : oldRx1;
+                    wu->BGYRefInternal[0] = (snap.HasNewRefMask & 4) ? snap.NewRef[2] : oldRy0;
+                    wu->BGYRefInternal[1] = (snap.HasNewRefMask & 8) ? snap.NewRef[3] : oldRy1;
+                    wu->BGMosaicY = oldBgMY;
+                    wu->BGMosaicYMax = oldBgMYM;
+                    wu->OBJMosaicYCount = oldObjMYC;
+                    wu->OBJMosaicY = oldObjMY;
+                    wu->OBJMosaicYMax = oldObjMYM;
+                }
+            }
+            else if (snap.HasNewRefMask)
+            {
+                if (snap.HasNewRefMask & 1) wu->BGXRefInternal[0] = snap.NewRef[0];
+                if (snap.HasNewRefMask & 2) wu->BGXRefInternal[1] = snap.NewRef[1];
+                if (snap.HasNewRefMask & 4) wu->BGYRefInternal[0] = snap.NewRef[2];
+                if (snap.HasNewRefMask & 8) wu->BGYRefInternal[1] = snap.NewRef[3];
             }
             wu->Enabled = snap.Enabled;
 
@@ -3583,9 +3595,19 @@ inline void FillLineSnap(PpuAsyncState* st, GPU& gpu, u32 num, u32 line, u32* ds
 {
     const Unit& u = (num == 0) ? gpu.GPU2D_A : gpu.GPU2D_B;
     LineRegSnap& snap = st->LineSnaps[num][line];
-    const size_t regsLen = UnitRegsLen(&u);
-    if (regsLen <= kMaxUnitRegsBytes)
-        memcpy(snap.Regs, &u.DispCnt, regsLen);
+    const u32 curRegSeq = rc_gpu2d_reg_seq[num];
+    if (line == 0 || st->SnapRegSeq[num] != curRegSeq)
+    {
+        const size_t regsLen = UnitRegsLen(&u);
+        if (regsLen <= kMaxUnitRegsBytes)
+            memcpy(snap.Regs, &u.DispCnt, regsLen);
+        st->SnapRegSeq[num] = curRegSeq;
+        snap.RegsCopied = true;
+    }
+    else
+    {
+        snap.RegsCopied = false;
+    }
     snap.Dst = dstLine;
     snap.RenderXPos = (num == 0) ? gpu.GPU3D.GetRenderXPos() : 0;
     snap.Enabled = u.Enabled;

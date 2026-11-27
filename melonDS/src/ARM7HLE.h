@@ -54,6 +54,18 @@ public:
     void OnScanline(u16 vcount);
     void OnFrame();
 
+    u32 NextTouchScanline(u32 afterVCount, u32 limit) const noexcept
+    {
+        u32 best = limit;
+        if (!TsNumSamples) return best;
+        for (u16 i = 0; i < TsNumSamples && i < 4; i++)
+        {
+            const u32 p = TsSamplePos[i];
+            if (p > afterVCount && p < best) best = p;
+        }
+        return best;
+    }
+
     void OnSoundCmdEvent(u32 param);
     void OnSoundAlarmEvent(u32 param);
     void OnWifiScanEvent(u32 param);

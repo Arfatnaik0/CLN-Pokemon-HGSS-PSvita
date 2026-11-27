@@ -1106,15 +1106,52 @@ void GPU::StartHBlank(u32 line) noexcept
         GPU2D::PpuStartLine0Sprites(*this, GPU2D_Renderer.get());
     }
 
+    bool hblankSkippedEmpty = false;
     if (DispStat[0] & (1<<4))
     {
-        if (!TrySkipEmptyFieldHBlankIRQ(NDS.ARM9, true))
+        hblankSkippedEmpty = TrySkipEmptyFieldHBlankIRQ(NDS.ARM9, true);
+        if (!hblankSkippedEmpty)
             NDS.SetIRQ(0, IRQ_HBlank);
     }
     if (DispStat[1] & (1<<4)) NDS.SetIRQ(1, IRQ_HBlank);
 
     if (VCount < 262)
+    {
+        // Pass 28: Coalesce inactive VBlank scanlines (195..214 and 216..261) when ARM9 is
+        // halted with no pending non-LCD/SPU events before the target line. Guaranteed 100%
+        // cycle-exact because ARM9 cannot wake or observe VCount/DispStat during the jump.
+        if (VCount >= 194 && VCount < 261 && VCount == line && NextVCount == 0xFFFFFFFF &&
+            NDS.HLE7Enabled && NDS.HLE7 && !(DispStat[1] & (1<<4)) &&
+            (!(DispStat[0] & (1<<4)) || hblankSkippedEmpty) &&
+            NDS.ARM9.Halted == 1 && (!(NDS.IME[0] & 1u) || (NDS.IF[0] & NDS.IE[0]) == 0))
+        {
+            u32 target = (VCount < 215) ? 215u : 262u;
+            if (VMatch[0] > VCount && VMatch[0] < target) target = VMatch[0];
+            if (VMatch[1] > VCount && VMatch[1] < target) target = VMatch[1];
+            target = NDS.HLE7->NextTouchScanline(VCount, target);
+            const u8 winYs[8] = {
+                GPU2D_A.Win0Coords[2], GPU2D_A.Win0Coords[3],
+                GPU2D_A.Win1Coords[2], GPU2D_A.Win1Coords[3],
+                GPU2D_B.Win0Coords[2], GPU2D_B.Win0Coords[3],
+                GPU2D_B.Win1Coords[2], GPU2D_B.Win1Coords[3],
+            };
+            for (u8 wy : winYs)
+                if (wy > VCount && wy < target) target = wy;
+
+            if (target > VCount + 1u)
+            {
+                const u32 skipLines = target - VCount - 1u;
+                const u64 delay = (u64)skipLines * LINE_CYCLES + (LINE_CYCLES - HBLANK_CYCLES);
+                if (!NDS.HasNonLcdSpuEventBy(delay))
+                {
+                    VCount = (u16)(target - 1u);
+                    NDS.ScheduleEvent(Event_LCD, true, (s32)delay, LCD_StartScanline, target);
+                    return;
+                }
+            }
+        }
         NDS.ScheduleEvent(Event_LCD, true, (LINE_CYCLES - HBLANK_CYCLES), LCD_StartScanline, line+1);
+    }
     else
         NDS.ScheduleEvent(Event_LCD, true, (LINE_CYCLES - HBLANK_CYCLES), LCD_FinishFrame, line+1);
 }

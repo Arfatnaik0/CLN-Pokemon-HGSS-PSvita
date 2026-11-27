@@ -624,6 +624,48 @@ private:
     }
 
     // Write-only sequential texture transfer helper (avoids double-copy and VITA_GXM row-loop when LockTexture works).
+    static bool RowEqual32(const uint32_t* a, const uint32_t* b, int w) noexcept
+    {
+        int x = 0;
+#if defined(__vita__) && defined(__ARM_NEON)
+        uint32x4_t diff = vdupq_n_u32(0);
+        for (; x + 16 <= w; x += 16)
+        {
+            const uint32x4_t d0 = veorq_u32(vld1q_u32(a + x),      vld1q_u32(b + x));
+            const uint32x4_t d1 = veorq_u32(vld1q_u32(a + x + 4),  vld1q_u32(b + x + 4));
+            const uint32x4_t d2 = veorq_u32(vld1q_u32(a + x + 8),  vld1q_u32(b + x + 8));
+            const uint32x4_t d3 = veorq_u32(vld1q_u32(a + x + 12), vld1q_u32(b + x + 12));
+            diff = vorrq_u32(diff, vorrq_u32(vorrq_u32(d0, d1), vorrq_u32(d2, d3)));
+            const uint64x2_t d64 = vreinterpretq_u64_u32(diff);
+            if (vgetq_lane_u64(d64, 0) | vgetq_lane_u64(d64, 1)) return false;
+        }
+        for (; x + 4 <= w; x += 4)
+        {
+            const uint32x4_t d0 = veorq_u32(vld1q_u32(a + x), vld1q_u32(b + x));
+            const uint64x2_t d64 = vreinterpretq_u64_u32(d0);
+            if (vgetq_lane_u64(d64, 0) | vgetq_lane_u64(d64, 1)) return false;
+        }
+#endif
+        for (; x < w; x++)
+            if (a[x] != b[x]) return false;
+        return true;
+    }
+
+    static void CopyRow32(uint32_t* dst, const uint32_t* src, int w) noexcept
+    {
+        int x = 0;
+#if defined(__vita__) && defined(__ARM_NEON)
+        for (; x + 8 <= w; x += 8)
+        {
+            vst1q_u32(dst + x,     vld1q_u32(src + x));
+            vst1q_u32(dst + x + 4, vld1q_u32(src + x + 4));
+        }
+        for (; x + 4 <= w; x += 4)
+            vst1q_u32(dst + x, vld1q_u32(src + x));
+#endif
+        for (; x < w; x++) dst[x] = src[x];
+    }
+
     static void WriteTex2D(SDL_Texture* tex, const uint32_t* src, int w, int h, int srcStridePx)
     {
         void* locked = nullptr;
@@ -976,34 +1018,140 @@ private:
             ? WideTex.slots[WideTex.cur] : nullptr;
         if (!tex)
         {
-            tex = Make(WideTex, wide.w, wide.h, true);
-            if (!tex) return;
-            SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_NONE);
-            SDL_SetTextureScaleMode(tex, smooth ? SDL_ScaleModeLinear : SDL_ScaleModeNearest);
             const auto t0 = std::chrono::steady_clock::now();
-            if (wide.placed)
+            if (wide.placed && wide.pixels && wide.h > 0 && wide.h <= 192)
             {
-                WriteTex2D(tex, wide.pixels, wide.w, wide.h, wide.w);
-            }
-            else
-            {
-                void* locked = nullptr;
-                int pitchBytes = 0;
-                if (SDL_LockTexture(tex, nullptr, &locked, &pitchBytes) == 0 && (pitchBytes & 3) == 0)
+                // Pass 29: Row-dirty BattleWide upload across the 6-slot CDRAM ring.
+                // Compares against cached WidePlacedShadow so static battle frames upload 0 bytes,
+                // and text/HP/idle animations upload ONLY changed row bands instead of all 348 KB.
+                const bool needInit = (WidePlacedW != wide.w || WidePlacedH != wide.h ||
+                    WideTex.w != wide.w || WideTex.h != wide.h || !WideTex.slots[WideTex.cur]);
+                if (needInit)
                 {
-                    MergedFillWideHolesTo(wide, sx0, sx1, (uint32_t*)locked, pitchBytes >> 2);
-                    SDL_UnlockTexture(tex);
+                    WidePlacedShadow.resize((size_t)wide.w * wide.h);
+                    memcpy(WidePlacedShadow.data(), wide.pixels, (size_t)wide.w * wide.h * sizeof(uint32_t));
+                    WidePlacedW = wide.w;
+                    WidePlacedH = wide.h;
+                    memset(WideSlotDirty, 0xFF, sizeof(WideSlotDirty));
+                    tex = Make(WideTex, wide.w, wide.h, true);
+                    if (!tex) return;
+                    SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_NONE);
+                    SDL_SetTextureScaleMode(tex, smooth ? SDL_ScaleModeLinear : SDL_ScaleModeNearest);
+                    WriteTex2D(tex, wide.pixels, wide.w, wide.h, wide.w);
+                    WideSlotDirty[WideTex.cur][0] = WideSlotDirty[WideTex.cur][1] = WideSlotDirty[WideTex.cur][2] = 0;
+                    WideUploads++;
                 }
                 else
                 {
-                    const uint32_t* px = MergedFillWideHoles(wide, sx0, sx1, WideFilled);
-                    SDL_UpdateTexture(tex, nullptr, px, wide.w * 4);
+                    uint64_t diffMask[3] = {};
+                    for (int y = 0; y < wide.h; y++)
+                    {
+                        const uint32_t* sr = wide.pixels + (size_t)y * wide.w;
+                        uint32_t* sh = WidePlacedShadow.data() + (size_t)y * wide.w;
+                        if (!RowEqual32(sr, sh, wide.w))
+                        {
+                            CopyRow32(sh, sr, wide.w);
+                            diffMask[y >> 6] |= 1ULL << (y & 63);
+                        }
+                    }
+                    if ((diffMask[0] | diffMask[1] | diffMask[2]) == 0)
+                    {
+                        tex = WideTex.slots[WideTex.cur];
+                        SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_NONE);
+                        SDL_SetTextureScaleMode(tex, smooth ? SDL_ScaleModeLinear : SDL_ScaleModeNearest);
+                    }
+                    else
+                    {
+                        for (int s = 0; s < Tex::kRing; s++)
+                        {
+                            WideSlotDirty[s][0] |= diffMask[0];
+                            WideSlotDirty[s][1] |= diffMask[1];
+                            WideSlotDirty[s][2] |= diffMask[2];
+                        }
+                        tex = Make(WideTex, wide.w, wide.h, true);
+                        if (!tex) return;
+                        SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_NONE);
+                        SDL_SetTextureScaleMode(tex, smooth ? SDL_ScaleModeLinear : SDL_ScaleModeNearest);
+                        uint64_t* sd = WideSlotDirty[WideTex.cur];
+                        int dirtyCount = 0;
+                        struct Band { int y0, y1; } bands[6];
+                        int numBands = 0, cur0 = -1, cur1 = -1;
+                        for (int y = 0; y < wide.h; y++)
+                        {
+                            if (!(sd[y >> 6] & (1ULL << (y & 63)))) continue;
+                            dirtyCount++;
+                            if (cur0 < 0) cur0 = cur1 = y;
+                            else if (y - cur1 <= 5) cur1 = y;
+                            else if (numBands < 5) { bands[numBands++] = { cur0, cur1 }; cur0 = cur1 = y; }
+                            else cur1 = y;
+                        }
+                        if (cur0 >= 0) bands[numBands++] = { cur0, cur1 };
+                        if (dirtyCount >= (wide.h * 3) / 4)
+                        {
+                            WriteTex2D(tex, wide.pixels, wide.w, wide.h, wide.w);
+                        }
+                        else
+                        {
+                            for (int b = 0; b < numBands; b++)
+                            {
+                                const int by0 = bands[b].y0;
+                                const int bh = bands[b].y1 - by0 + 1;
+                                SDL_Rect upd = { 0, by0, wide.w, bh };
+                                void* locked = nullptr;
+                                int pitchBytes = 0;
+                                if (SDL_LockTexture(tex, &upd, &locked, &pitchBytes) == 0 && (pitchBytes & 3) == 0)
+                                {
+                                    const int dstStride = pitchBytes >> 2;
+                                    uint32_t* dst = (uint32_t*)locked;
+                                    for (int y = 0; y < bh; y++)
+                                        CopyRow32(dst + (size_t)y * dstStride, wide.pixels + (size_t)(by0 + y) * wide.w, wide.w);
+                                    SDL_UnlockTexture(tex);
+                                }
+                                else
+                                {
+                                    SDL_UpdateTexture(tex, &upd, wide.pixels + (size_t)by0 * wide.w, wide.w * 4);
+                                }
+                            }
+                        }
+                        sd[0] = sd[1] = sd[2] = 0;
+                        WideUploads++;
+                    }
                 }
+                WideTex.sig = wsig;
+                WideTex.hasSig = true;
+                WideUploadMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
             }
-            WideTex.sig = wsig;
-            WideTex.hasSig = true;
-            WideUploadMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-            WideUploads++;
+            else
+            {
+                WidePlacedW = WidePlacedH = 0;
+                tex = Make(WideTex, wide.w, wide.h, true);
+                if (!tex) return;
+                SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_NONE);
+                SDL_SetTextureScaleMode(tex, smooth ? SDL_ScaleModeLinear : SDL_ScaleModeNearest);
+                if (wide.placed)
+                {
+                    WriteTex2D(tex, wide.pixels, wide.w, wide.h, wide.w);
+                }
+                else
+                {
+                    void* locked = nullptr;
+                    int pitchBytes = 0;
+                    if (SDL_LockTexture(tex, nullptr, &locked, &pitchBytes) == 0 && (pitchBytes & 3) == 0)
+                    {
+                        MergedFillWideHolesTo(wide, sx0, sx1, (uint32_t*)locked, pitchBytes >> 2);
+                        SDL_UnlockTexture(tex);
+                    }
+                    else
+                    {
+                        const uint32_t* px = MergedFillWideHoles(wide, sx0, sx1, WideFilled);
+                        SDL_UpdateTexture(tex, nullptr, px, wide.w * 4);
+                    }
+                }
+                WideTex.sig = wsig;
+                WideTex.hasSig = true;
+                WideUploadMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                WideUploads++;
+            }
         }
         else
         {
@@ -1763,6 +1911,9 @@ private:
     std::vector<Tex> Slots;
     std::vector<bool> CachedPremul; // (each slot's last blend mode, for a texture not uploaded again)
     Tex WideTex, EdgeTex[2], EdgeInTex[2], FillTex[2], CoverTex[2], NarrowTex[2], WeatherTex;
+    std::vector<uint32_t> WidePlacedShadow;
+    int WidePlacedW = 0, WidePlacedH = 0;
+    uint64_t WideSlotDirty[Tex::kRing][3] = {};
     uint32_t Fill[16 * 192];
     uint32_t Cover[2 * 192];
     Tex BoxTex;

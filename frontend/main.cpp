@@ -8430,12 +8430,96 @@ int main(int argc, char** argv)
             if (!keepLater) return;
             keepLater = false;
             bool needScreen[2] = { true, true };
+            int copyRowY0[2] = { 0, 0 };
+            int copyRowY1[2] = { 192 + scene.extraRows[0], 192 + scene.extraRows[1] };
 #ifdef __vita__
-            if (merged && allowSkipSub)
+            if (merged && allowSkipSub && !wantShot && !liveUsed)
             {
                 needScreen[1] = false;
                 for (const Element& el : scene.items)
                     if (el.screen == 1) { needScreen[1] = true; break; }
+                // Pass 29: In VitaGL wide overworld (no dialog/banner/backdrop), if every pixel of
+                // screens[0].flags is LAYER_3D ((f & 0xC0) == 0x40), GpuCompositor never reads
+                // screens[0].pixels -> skip the 196 KB memcpy entirely!
+                if (scene.wide && !scene.narrow && wide.vitaGL && !wide.placed && !battleRender && wide.vitaGLScreen < 0 &&
+                    scene.bgScreen != 0 && scene.items.size() == 1 && scene.items[0].screen == 0 &&
+                    screens[0].flags && scene.extraRows[0] == 0)
+                {
+                    const uint8_t* fl = screens[0].flags;
+                    bool all3D = true;
+#if defined(__ARM_NEON)
+                    const uint8x16_t maskC0 = vdupq_n_u8(0xC0);
+                    const uint8x16_t val40 = vdupq_n_u8(0x40);
+                    uint8x16_t bad = vdupq_n_u8(0);
+                    for (int k = 0; k < 256 * 192; k += 16)
+                    {
+                        const uint8x16_t v = vandq_u8(vld1q_u8(fl + k), maskC0);
+                        bad = vorrq_u8(bad, veorq_u8(v, val40));
+                    }
+                    const uint64x2_t b64 = vreinterpretq_u64_u8(bad);
+                    all3D = (vgetq_lane_u64(b64, 0) | vgetq_lane_u64(b64, 1)) == 0;
+#else
+                    for (int k = 0; k < 256 * 192; k++)
+                        if ((fl[k] & 0xC0) != 0x40) { all3D = false; break; }
+#endif
+                    if (all3D)
+                    {
+                        needScreen[0] = false;
+                        if (screenPixels[0].size() < 256 * 192) screenPixels[0].resize(256 * 192, 0);
+                        const u32* old0 = screens[0].pixels;
+                        screens[0].pixels = screenPixels[0].data();
+                        if (top == old0) top = screens[0].pixels;
+                        if (bot == old0) bot = screens[0].pixels;
+                    }
+                }
+                // Pass 29: In Battles (wide.placed), item[0] is skipped by Draw() and DrawWide
+                // reads center pixels from wide.pixels -> copy ONLY rows actually referenced by
+                // remaining scene.items (e.g. rows 144..191 message box = 48 KB vs 196 KB)!
+                else if (scene.wide && !scene.narrow && (wide.placed || battleRender) && scene.bgScreen != 0 &&
+                         scene.extraRows[0] == 0)
+                {
+                    int mn0 = 192, mx0 = 0;
+                    for (size_t idx = 1; idx < scene.items.size(); idx++)
+                    {
+                        const Element& el = scene.items[idx];
+                        if (el.screen == 0)
+                        {
+                            if (el.sy < mn0) mn0 = el.sy;
+                            if (el.sy + el.sh > mx0) mx0 = el.sy + el.sh;
+                        }
+                    }
+                    if (mn0 >= mx0)
+                    {
+                        needScreen[0] = false;
+                        if (screenPixels[0].size() < 256 * 192) screenPixels[0].resize(256 * 192, 0);
+                        const u32* old0 = screens[0].pixels;
+                        screens[0].pixels = screenPixels[0].data();
+                        if (top == old0) top = screens[0].pixels;
+                        if (bot == old0) bot = screens[0].pixels;
+                    }
+                    else
+                    {
+                        copyRowY0[0] = std::max(0, mn0);
+                        copyRowY1[0] = std::min(192, mx0);
+                    }
+                }
+                if (needScreen[1] && scene.bgScreen != 1 && scene.extraRows[1] == 0)
+                {
+                    int mn1 = 192, mx1 = 0;
+                    for (const Element& el : scene.items)
+                    {
+                        if (el.screen == 1)
+                        {
+                            if (el.sy < mn1) mn1 = el.sy;
+                            if (el.sy + el.sh > mx1) mx1 = el.sy + el.sh;
+                        }
+                    }
+                    if (mn1 < mx1)
+                    {
+                        copyRowY0[1] = std::max(0, mn1);
+                        copyRowY1[1] = std::min(192, mx1);
+                    }
+                }
             }
 #endif
             for (int i = 0; i < 2; i++)
@@ -8444,7 +8528,11 @@ int main(int argc, char** argv)
                 ScreenImage& sc = screens[i];
                 if (!sc.pixels) continue;
                 const u32* old = sc.pixels;
-                screenPixels[i].assign(old, old + 256 * (192 + scene.extraRows[i]));
+                const size_t totalPx = (size_t)256 * (192 + scene.extraRows[i]);
+                if (screenPixels[i].size() != totalPx) screenPixels[i].resize(totalPx);
+                const int ry0 = copyRowY0[i], ry1 = copyRowY1[i];
+                if (ry1 > ry0)
+                    memcpy(screenPixels[i].data() + (size_t)ry0 * 256, old + (size_t)ry0 * 256, (size_t)(ry1 - ry0) * 256 * sizeof(uint32_t));
                 sc.pixels = screenPixels[i].data();
                 if (top == old) top = sc.pixels;
                 if (bot == old) bot = sc.pixels;
@@ -11250,7 +11338,15 @@ int main(int argc, char** argv)
                 const int extend = (int)std::ceil((vw - 256) / 2);
                 if (vw >= 300 && pipelined && BattleSplit(battleWide, 0))
                 {
-                    if (BattleGrab(battleWide, *nds, topImage, extend, &world, vw, tu, !ahead && speed == 1, 0))
+#ifdef __vita__
+                    // Pass 29: On Vita 1x speed, Core 0 only writes !FrontBuffer during Frame K
+                    // and nj.battleRender is joined BEFORE Frame K finishes -> topImage.pixels
+                    // stays 100% immutable throughout BattleWide::Render even with ahead==true!
+                    const bool battleSharePx = (speed == 1) && !vitaWaitingFirstVisual.load(std::memory_order_acquire);
+#else
+                    const bool battleSharePx = !ahead && speed == 1;
+#endif
+                    if (BattleGrab(battleWide, *nds, topImage, extend, &world, vw, tu, battleSharePx, 0))
                     {
                         scene.wide = true;
                         battleRenderLater = true;
@@ -11823,6 +11919,19 @@ int main(int argc, char** argv)
                             oldest.KeepWide();
                         }
                         if (!aheadRendered) renderFrame(oldest);
+                        // Pass 29: Join newest frame's async BattleWide + KeepWide BEFORE VSync sleep
+                        // so Core 1 finishes and KeepWide runs inside the idle wait window (never after
+                        // presentFrame where it would delay emuThread.Wait and the next Kick!).
+                        if (!multiFrameKick && aheadCount >= 2)
+                        {
+                            DrawJob& nj = aheadJobs[(aheadHead + aheadCount - 1) % 3];
+                            if (nj.battleRender)
+                            {
+                                BattleRender(battleWide, nj.wide, 0);
+                                nj.battleRender = false;
+                                nj.KeepWide();
+                            }
+                        }
                         presentFrame(oldest, true);
                     }
                     aheadRendered = false;

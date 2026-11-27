@@ -88,6 +88,9 @@ ARM7_EXTRA_HLE = {
     (0x020F2BAC, 0xE1500001): ('rc_asm_hle_u32_div', (0x31A01000, 0x33A00000, 0x312FFF1E, 0xE3A0201C)),
     (0x020D1004, 0xE92D43F8): ('rc_asm_hle_OS_SetIrqFunction', (0xE3A08000, 0xE3A0200C, 0xE59F406C, 0xE59F606C)),
     (0x020D108C, 0xE59F207C): ('rc_asm_hle_OS_GetIrqFunction', (0xE3A01000, 0xE3100001, 0x0A000015, 0xE3510008)),
+    (0x020F2900, 0xE92D58F0): ('rc_asm_hle_uldiv', (0xE3A04000, 0xEA000001, 0xE92D58F0, 0xE3A04001, 0xE1935002, 0x1A000001)),
+    (0x020F290C, 0xE92D58F0): ('rc_asm_hle_ulmod', (0xE3A04001, 0xE1935002, 0x1A000001, 0xE8BD58F0, 0xE12FFF1E, 0xE1915003)),
+    (0xFFFF06DC, 0xE92D500F): ('rc_asm_hle_BIOS_IrqHandler', (0xEE190F11, 0xE3C000FF, 0xE2800901, 0xE1A0E00F, 0xE510F004)),
 }
 THUMB_ASM_HLE = {
     (0x0201FF28, 0xB418): ('rc_asm_hle_CalcMonChecksum', (0x2300, 0x1C1C, 0x2900, 0xD905, 0x7802, 0x1C64, 0x1C40, 0x189B, 0x428C, 0xD3F9, 0x1C18, 0xBC18, 0x4770)),
@@ -255,7 +258,7 @@ def compute_global_flag_liveness(sections, arm_tbl, thumb_tbl):
                     elif h == 'T_BL_LONG_1':
                         nodes[(True, a)] = (FL_NONE, FL_NONE, ((True, (a + 2) & 0xFFFFFFFF),), None, None, 'SEQ')
                     elif h == 'T_BL_LONG_2':
-                        nodes[(True, a)] = (FL_NONE, FL_NONE, (), None, (True, (a + 2) & 0xFFFFFFFF), 'ICALL')
+                        nodes[(True, a)] = (FL_NONE, FL_NONE, (), None, (True, (a + 2) & 0xFFFFFFFF), 'IND')
                     elif h in ('T_SVC', 'T_UNK', 'T_BKPT'):
                         nodes[(True, a)] = (FL_NZCV, FL_NONE, (), None, None, 'SLOW')
                     else:
@@ -379,7 +382,14 @@ def compute_global_flag_liveness(sections, arm_tbl, thumb_tbl):
                     lo = rl_map[k]
                     for s in succs:
                         lo |= li_map[s] if s in li_map else entry_live.get(s, FL_NZCV)
-                elif kind in ('IND', 'SLOW', 'ICALL'):
+                elif kind == 'ICALL':
+                    if sections[si].base < 0x02000000 or sections[si].base >= 0xFFFF0000:
+                        lo = FL_NZCV
+                    else:
+                        lo = li_map[ret_k] if ret_k in li_map else entry_live.get(ret_k, FL_NZCV)
+                        for s in succs:
+                            lo |= li_map[s] if s in li_map else entry_live.get(s, FL_NZCV)
+                elif kind in ('IND', 'SLOW'):
                     lo = FL_NZCV
                 elif kind == 'CALL':
                     lo = entry_live.get(ctgt, FL_NZCV)
@@ -438,7 +448,7 @@ def compute_global_flag_liveness(sections, arm_tbl, thumb_tbl):
     return entry_live, ret_live
 
 
-def compute_flag_liveness(insns, local, thumb, cend, entry_live, ret_live_sec):
+def compute_flag_liveness(insns, local, thumb, cend, entry_live, ret_live_sec, is_sys_sec=False):
     """Exact per-chunk 4-bit NZCV liveness using precomputed inter-procedural summaries.
     Returns (live_out, taken_live) where:
       - live_out[i]   = NZCV bits live after instruction i (on fallthrough or taken path).
@@ -474,6 +484,9 @@ def compute_flag_liveness(insns, local, thumb, cend, entry_live, ret_live_sec):
         elif (handler == 'T_POP' and (opc & 0x100)) or (handler == 'T_BX' and ((opc >> 3) & 0xF) == 14) or \
              (handler == 'A_BX' and (opc & 0xF) == 14) or (handler == 'A_LDM' and (opc & (1 << 15)) and not (opc & (1 << 22))):
             t_live = ret_live_sec.get((thumb, a), FL_NZCV)
+        elif handler in ('A_BLX_REG', 'T_BLX_REG') and not is_sys_sec:
+            ret_addr = (a + (2 if thumb else 4)) & 0xFFFFFFFF
+            t_live = entry_live.get((thumb, ret_addr), FL_NZCV)
         taken_live[i] = t_live
 
         # Successors within this chunk
@@ -509,10 +522,15 @@ def compute_flag_liveness(insns, local, thumb, cend, entry_live, ret_live_sec):
                 succs[i] = [i + 1]
 
         # Per-instruction reads & kills
-        if ins['loop_sc'] or ins['skipcard'] or (ins['hle_fn'] and ins['hle_fn'] not in ASM_INLINE_HLES and ins['hle_fn'] not in NOF_CPP_HLES):
+        is_nof_hle = bool(ins['hle_fn']) and (
+            ins['hle_fn'] in ASM_INLINE_HLES or
+            ins['hle_fn'] in NOF_CPP_HLES or
+            ins['hle_fn'].startswith('rc_asm_hle_')
+        )
+        if ins['loop_sc'] or ins['skipcard'] or (ins['hle_fn'] and not is_nof_hle):
             reads[i] = FL_NZCV
             kills[i] = FL_NONE
-        elif ins['hle_fn'] in ASM_INLINE_HLES or ins['hle_fn'] in NOF_CPP_HLES:
+        elif is_nof_hle:
             reads[i] = FL_NONE
             kills[i] = FL_NONE
         elif kind == 'B_LOCAL':
@@ -681,7 +699,7 @@ class Arm7Emitter:
                 opc = struct.unpack_from('<I', img, off)[0]
                 is_game = self.sec.base < 0xFFFF0000
                 loop_sc = recomp.loop_match(img, off, opc, a, self.cend) if is_game else None
-                hle_fn = (recomp.hle_match(img, off, opc, a) or arm7_extra_hle_match(img, off, opc, a)) if is_game else None
+                hle_fn = (recomp.hle_match(img, off, opc, a) if is_game else None) or arm7_extra_hle_match(img, off, opc, a)
                 skipcard = False
                 if is_game and (opc & 0xFFF00FFF) == 0xE5900000 and off + 8 <= len(img):
                     opc1 = struct.unpack_from('<I', img, off + 4)[0]
@@ -782,22 +800,19 @@ class Arm7Emitter:
                 out.append('    ror     r11, r11, #2')
                 out.append('    cmp     r11, #0x00001000')
                 out.append(f'    bhs     {slow_lbl}')
-                out.append('    add     lr, r9, #0x8100')
-                out.append('    ldr     lr, [lr, #0x24]')
+                out.append('    ldr     lr, [sp, #4]')
                 out.append(f'    ldr     {rd_host}, [lr, r11, lsl #2]')
             elif size_bits == 16:
                 out.append('    ror     r11, r11, #1')
                 out.append('    cmp     r11, #0x00002000')
                 out.append(f'    bhs     {slow_lbl}')
-                out.append('    add     lr, r9, #0x8100')
-                out.append('    ldr     lr, [lr, #0x24]')
+                out.append('    ldr     lr, [sp, #4]')
                 out.append('    add     lr, lr, r11, lsl #1')
                 out.append(f'    {"ldrsh" if is_signed else "ldrh"}   {rd_host}, [lr]')
             else:
                 out.append('    cmp     r11, #0x00004000')
                 out.append(f'    bhs     {slow_lbl}')
-                out.append('    add     lr, r9, #0x8100')
-                out.append('    ldr     lr, [lr, #0x24]')
+                out.append('    ldr     lr, [sp, #4]')
                 out.append(f'    {"ldrsb" if is_signed else "ldrb"}   {rd_host}, [lr, r11]')
         else:
             # MainRAM fast path (0x02000000..0x023DFFFF, 3,968 KB — stops before ARM7 PU guard at 0x023E0000)
@@ -842,7 +857,7 @@ class Arm7Emitter:
         stub.append(f'    b       {done_lbl}')
         self.stubs.extend(stub)
 
-    def emit_fast_store(self, out, next_pc_thumb, val_reg, size_bits, rn_is_sp, flags_live):
+    def emit_fast_store(self, out, ins_a, next_pc_thumb, val_reg, size_bits, rn_is_sp, flags_live):
         """Store val_reg (r0..r7, or 'r11_mem' already stored at [r9, off]) to guest addr in r12.
         val_reg MUST be r0..r7 (or if guest R8..R14, caller passes reg_num via val_guest_reg)."""
         slow_lbl = self.new_stub('str')
@@ -864,8 +879,7 @@ class Arm7Emitter:
                 out.append('    ror     r11, r11, #2')
                 out.append('    cmp     r11, #0x00001000')
                 out.append(f'    bhs     {slow_lbl}')
-                out.append('    add     lr, r9, #0x8100')
-                out.append('    ldr     lr, [lr, #0x24]')
+                out.append('    ldr     lr, [sp, #4]')
                 if isinstance(val_reg, int):
                     out.append(f'    add     r11, lr, r11, lsl #2')
                     out.append(load_val('lr'))
@@ -876,8 +890,7 @@ class Arm7Emitter:
                 out.append('    ror     r11, r11, #1')
                 out.append('    cmp     r11, #0x00002000')
                 out.append(f'    bhs     {slow_lbl}')
-                out.append('    add     lr, r9, #0x8100')
-                out.append('    ldr     lr, [lr, #0x24]')
+                out.append('    ldr     lr, [sp, #4]')
                 out.append('    add     r11, lr, r11, lsl #1')
                 if isinstance(val_reg, int):
                     out.append(load_val('lr'))
@@ -887,8 +900,7 @@ class Arm7Emitter:
             else:
                 out.append('    cmp     r11, #0x00004000')
                 out.append(f'    bhs     {slow_lbl}')
-                out.append('    add     lr, r9, #0x8100')
-                out.append('    ldr     lr, [lr, #0x24]')
+                out.append('    ldr     lr, [sp, #4]')
                 if isinstance(val_reg, int):
                     out.append('    add     r11, lr, r11')
                     out.append(load_val('lr'))
@@ -911,7 +923,16 @@ class Arm7Emitter:
                 out.append('    cmp     r11, #0x003E0000')
                 out.append(f'    bhs     {slow_lbl}')
                 page_shift = 12
-            self._emit_ram_code_check(out, page_shift, slow_lbl)
+            need_smc = (
+                size_bits == 8 or
+                self.sec.base < 0x02000000 or
+                self.sec.base >= 0xFFFF0000 or
+                self.sec.name == 'ds_protect' or
+                (0x0225E000 <= ins_a < 0x02262000) or
+                (self.sec.index == 0 and (ins_a < 0x02004000 or ins_a >= 0x020D0000))
+            )
+            if need_smc:
+                self._emit_ram_code_check(out, page_shift, slow_lbl)
             if size_bits == 32:
                 if isinstance(val_reg, int):
                     out.append('    add     r11, r10, r11, lsl #2')
@@ -1716,7 +1737,7 @@ class Arm7Emitter:
             return True, False, 2
         else:
             val_arg = f'r{rd}' if rd < 8 else rd
-            self.emit_fast_store(out, next_pc, val_arg, size_bits, rn_is_sp, flags_live)
+            self.emit_fast_store(out, a, next_pc, val_arg, size_bits, rn_is_sp, flags_live)
             return True, False, 2
 
     def _emit_add_imm(self, out, dst, src, imm, up):
@@ -1746,8 +1767,7 @@ class Arm7Emitter:
         out.append(f'    movw    lr, #0x{0x1000 - cnt:X}')
         out.append('    cmp     r11, lr')
         out.append(f'    bhi     {slow_lbl}')
-        out.append('    add     lr, r9, #0x8100')
-        out.append('    ldr     lr, [lr, #0x24]')
+        out.append('    ldr     lr, [sp, #4]')
         out.append('    add     r11, lr, r11, lsl #2')
         if lo_regs:
             if len(lo_regs) == 1:
@@ -1790,8 +1810,7 @@ class Arm7Emitter:
         out.append(f'    movw    lr, #0x{0x1000 - cnt:X}')
         out.append('    cmp     r11, lr')
         out.append(f'    bhi     {slow_lbl}')
-        out.append('    add     lr, r9, #0x8100')
-        out.append('    ldr     lr, [lr, #0x24]')
+        out.append('    ldr     lr, [sp, #4]')
         out.append('    add     r11, lr, r11, lsl #2')
         if lo_regs:
             if len(lo_regs) == 1:
@@ -2231,7 +2250,7 @@ class Arm7Emitter:
             if is_ld:
                 self.emit_fast_load(out, a, f'r{trd}', sz, sgn, sz == 32, False, flags_live)
             else:
-                self.emit_fast_store(out, next_pc_t, f'r{trd}', sz, False, flags_live)
+                self.emit_fast_store(out, a, next_pc_t, f'r{trd}', sz, False, flags_live)
             return pending_cyc + ins['cyc'] + 2, False
 
         # Thumb imm-offset loads/stores
@@ -2251,7 +2270,7 @@ class Arm7Emitter:
             if is_ld:
                 self.emit_fast_load(out, a, f'r{trd}', sz, False, sz == 32, False, flags_live)
             else:
-                self.emit_fast_store(out, next_pc_t, f'r{trd}', sz, False, flags_live)
+                self.emit_fast_store(out, a, next_pc_t, f'r{trd}', sz, False, flags_live)
             return pending_cyc + ins['cyc'] + 2, False
 
         # Thumb SP-relative load/store (DTCM fastpath!)
@@ -2264,7 +2283,7 @@ class Arm7Emitter:
             if handler == 'T_LDR_SPREL':
                 self.emit_fast_load(out, a, f'r{trd}', 32, False, True, True, flags_live)
             else:
-                self.emit_fast_store(out, next_pc_t, f'r{trd}', 32, True, flags_live)
+                self.emit_fast_store(out, a, next_pc_t, f'r{trd}', 32, True, flags_live)
             return pending_cyc + ins['cyc'] + 2, False
 
         if handler == 'T_ADD_PCREL':
@@ -2346,8 +2365,9 @@ class Arm7Emitter:
     def emit_chunk(self):
         insns, local = self.decode_all()
         n = len(insns)
+        is_sys_sec = (self.sec.base < 0x02000000 or self.sec.base >= 0xFFFF0000)
         live_out, taken_live, falloff_live = compute_flag_liveness(
-            insns, local, self.thumb, self.cend, self.entry_live, self.ret_live_sec
+            insns, local, self.thumb, self.cend, self.entry_live, self.ret_live_sec, is_sys_sec
         )
         local_tgts = {local[ins['tgt']] for ins in insns if ins['kind'] in ('B_LOCAL', 'BCOND_LOCAL')}
         ext_tgts = {i for i in range(n) if (self.addr + i * self.step) in self.sec_targets}

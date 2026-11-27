@@ -1489,6 +1489,7 @@ private:
     }
 
 #ifdef __vita__
+    __attribute__((noinline))
     void DrawLayeredFgOverlay(const uint32_t* pxSrc, int pxStride, const uint8_t* flags,
                               const uint8_t* objPrio, const uint8_t* battleHpMask,
                               uint8_t bg0Prio, uint8_t fgBgMask, const SDL_Rect& dst,
@@ -1512,8 +1513,10 @@ private:
         };
 
         int visY0 = sh, visY1 = -1;
+        uint8_t rowHasFg[256] = {};
 #if defined(__ARM_NEON)
         const uint8x16_t vBit7 = vdupq_n_u8(0x80), vBit6 = vdupq_n_u8(0x40), vBit4 = vdupq_n_u8(0x10);
+        const uint8x16_t vMaskC0 = vdupq_n_u8(0xC0), vAllFF = vdupq_n_u8(0xFF);
         const uint8x16_t vFgBg = vdupq_n_u8(fgBgMask), vPrio = vdupq_n_u8(bg0Prio);
         const uint8x16_t vTwo = vdupq_n_u8(2), vOne = vdupq_n_u8(1), vZero = vdupq_n_u8(0);
 #endif
@@ -1530,8 +1533,8 @@ private:
             {
                 const uint8x16_t f = vld1q_u8(frow + x);
                 const uint8x16_t isObj = vorrq_u8(vtstq_u8(f, vBit7), vbicq_u8(vtstq_u8(f, vBit4), vtstq_u8(f, vBit6)));
-                const uint8x16_t is3D = vceqq_u8(vandq_u8(f, vdupq_n_u8(0xC0)), vBit6);
-                const uint8x16_t isBg = vbicq_u8(vbicq_u8(vdupq_n_u8(0xFF), isObj), is3D);
+                const uint8x16_t is3D = vceqq_u8(vandq_u8(f, vMaskC0), vBit6);
+                const uint8x16_t isBg = vbicq_u8(vbicq_u8(vAllFF, isObj), is3D);
                 uint8x16_t fg = fgBgMask ? vandq_u8(isBg, vtstq_u8(f, vFgBg)) : vZero;
                 if (checkObj)
                     fg = vorrq_u8(fg, vandq_u8(isObj, vcleq_u8(vld1q_u8(prow + x), vPrio)));
@@ -1553,6 +1556,7 @@ private:
                 if (isFgPixel(rowBase + x)) rowAny = true;
             if (rowAny)
             {
+                if (y < 256) rowHasFg[y] = 1;
                 if (y < visY0) visY0 = y;
                 visY1 = y;
             }
@@ -1568,8 +1572,10 @@ private:
         mix(((uint64_t)(uint32_t)sw << 32) | (uint32_t)sh);
         mix(((uint64_t)(uint32_t)visY0 << 32) | (uint32_t)visY1);
         mix(((uint64_t)bg0Prio << 8) | fgBgMask | (nearest ? 0x10000ull : 0ull) | (checkHp ? 0x20000ull : 0ull));
+        // Only hash rows that actually contain foreground pixels (skips empty middle rows in battles).
         for (int y = visY0; y <= visY1; y++)
         {
+            if (y < 256 && !rowHasFg[y]) { mix((uint64_t)(uint32_t)y ^ 0xA5A5u); continue; }
             const int rowBase = (sy + y) * 256 + sx;
             sig = HashWords32(pxSrc + (size_t)(sy + y) * pxStride + sx, sw, sig);
             if (((uintptr_t)(flags + rowBase) & 3u) == 0 && (sw & 3) == 0)
@@ -1596,30 +1602,75 @@ private:
             LayeredFgTex.hasSig = true;
             LayeredFgTex.sig = sig;
 
-            auto fillRows = [&](uint32_t* outBase, int outStride) {
-                for (int y = bandY0; y <= bandY1; y++)
-                {
-                    const int rowBase = (sy + y) * 256 + sx;
-                    const uint32_t* pr = pxSrc + (size_t)(sy + y) * pxStride + sx;
-                    uint32_t* dstRow = outBase + (size_t)(y - bandY0) * outStride;
-                    for (int x = 0; x < sw; x++)
-                        dstRow[x] = isFgPixel(rowBase + x) ? (pr[x] | 0xFF000000u) : 0u;
-                }
-            };
             SDL_Rect upd = { 0, bandY0, sw, bandH };
             void* locked = nullptr;
             int pitchBytes = 0;
-            if (SDL_LockTexture(tex, &upd, &locked, &pitchBytes) == 0 && (pitchBytes & 3) == 0)
+            const bool didLock = (SDL_LockTexture(tex, &upd, &locked, &pitchBytes) == 0 && (pitchBytes & 3) == 0);
+            uint32_t* outBase = nullptr;
+            int outStride = sw;
+            if (didLock)
             {
-                fillRows((uint32_t*)locked, pitchBytes >> 2);
-                SDL_UnlockTexture(tex);
+                outBase = (uint32_t*)locked;
+                outStride = pitchBytes >> 2;
             }
             else
             {
                 LayeredFgBuf.resize((size_t)sw * bandH);
-                fillRows(LayeredFgBuf.data(), sw);
-                SDL_UpdateTexture(tex, &upd, LayeredFgBuf.data(), sw * 4);
+                outBase = LayeredFgBuf.data();
             }
+#if defined(__ARM_NEON)
+            const uint32x4_t vOpaque = vdupq_n_u32(0xFF000000u);
+#endif
+            for (int y = bandY0; y <= bandY1; y++)
+            {
+                uint32_t* dstRow = outBase + (size_t)(y - bandY0) * outStride;
+                if (y < 256 && !rowHasFg[y])
+                {
+                    memset(dstRow, 0, (size_t)sw * 4u);
+                    continue;
+                }
+                const int rowBase = (sy + y) * 256 + sx;
+                const uint32_t* pr = pxSrc + (size_t)(sy + y) * pxStride + sx;
+                int x = 0;
+#if defined(__ARM_NEON)
+                const uint8_t* frow = flags + rowBase;
+                const uint8_t* prow = checkObj ? (objPrio + rowBase) : nullptr;
+                const uint8_t* hrow = checkHp ? (battleHpMask + rowBase) : nullptr;
+                for (; x + 16 <= sw; x += 16)
+                {
+                    const uint8x16_t f = vld1q_u8(frow + x);
+                    const uint8x16_t isObj = vorrq_u8(vtstq_u8(f, vBit7), vbicq_u8(vtstq_u8(f, vBit4), vtstq_u8(f, vBit6)));
+                    const uint8x16_t is3D = vceqq_u8(vandq_u8(f, vMaskC0), vBit6);
+                    const uint8x16_t isBg = vbicq_u8(vbicq_u8(vAllFF, isObj), is3D);
+                    uint8x16_t fg = fgBgMask ? vandq_u8(isBg, vtstq_u8(f, vFgBg)) : vZero;
+                    if (checkObj)
+                        fg = vorrq_u8(fg, vandq_u8(isObj, vcleq_u8(vld1q_u8(prow + x), vPrio)));
+                    if (checkHp)
+                    {
+                        const uint8x16_t hm = vld1q_u8(hrow + x);
+                        fg = vbicq_u8(fg, vtstq_u8(hm, vOne));
+                        fg = vorrq_u8(fg, vtstq_u8(hm, vTwo));
+                    }
+                    const int8x16_t sfg = vreinterpretq_s8_u8(fg);
+                    const int16x8_t lo16 = vmovl_s8(vget_low_s8(sfg));
+                    const int16x8_t hi16 = vmovl_s8(vget_high_s8(sfg));
+                    const uint32x4_t m0 = vreinterpretq_u32_s32(vmovl_s16(vget_low_s16(lo16)));
+                    const uint32x4_t m1 = vreinterpretq_u32_s32(vmovl_s16(vget_high_s16(lo16)));
+                    const uint32x4_t m2 = vreinterpretq_u32_s32(vmovl_s16(vget_low_s16(hi16)));
+                    const uint32x4_t m3 = vreinterpretq_u32_s32(vmovl_s16(vget_high_s16(hi16)));
+                    vst1q_u32(dstRow + x,      vandq_u32(vorrq_u32(vld1q_u32(pr + x),      vOpaque), m0));
+                    vst1q_u32(dstRow + x + 4,  vandq_u32(vorrq_u32(vld1q_u32(pr + x + 4),  vOpaque), m1));
+                    vst1q_u32(dstRow + x + 8,  vandq_u32(vorrq_u32(vld1q_u32(pr + x + 8),  vOpaque), m2));
+                    vst1q_u32(dstRow + x + 12, vandq_u32(vorrq_u32(vld1q_u32(pr + x + 12), vOpaque), m3));
+                }
+#endif
+                for (; x < sw; x++)
+                    dstRow[x] = isFgPixel(rowBase + x) ? (pr[x] | 0xFF000000u) : 0u;
+            }
+            if (didLock)
+                SDL_UnlockTexture(tex);
+            else
+                SDL_UpdateTexture(tex, &upd, LayeredFgBuf.data(), sw * 4);
         }
         else
         {

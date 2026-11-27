@@ -1106,7 +1106,11 @@ void GPU::StartHBlank(u32 line) noexcept
         GPU2D::PpuStartLine0Sprites(*this, GPU2D_Renderer.get());
     }
 
-    if (DispStat[0] & (1<<4)) NDS.SetIRQ(0, IRQ_HBlank);
+    if (DispStat[0] & (1<<4))
+    {
+        if (!TrySkipEmptyFieldHBlankIRQ(NDS.ARM9, true))
+            NDS.SetIRQ(0, IRQ_HBlank);
+    }
     if (DispStat[1] & (1<<4)) NDS.SetIRQ(1, IRQ_HBlank);
 
     if (VCount < 262)

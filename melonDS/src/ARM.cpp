@@ -589,9 +589,89 @@ void ARM::UpdateMode(u32 oldmode, u32 newmode, bool phony)
     }
 }
 
+bool TrySkipEmptyFieldHBlankIRQ(ARMv5& arm9, bool fromStartHBlank) noexcept
+{
+    // Fingerprinted HG/SS overworld empty HBlank IRQ short-circuit:
+    // Both HeartGold EU and SoulSilver EU enable IRQ_HBlank on all 263 scanlines in the
+    // overworld with a 2-slot field callback table where both entries are `bx lr` (0x021FB5B1).
+    // Skipping the 7-chunk IRQ round-trip when every invariant holds saves ~263 IRQ dispatches/frame.
+    if (!arm9.RecompEnable || arm9.TraceHook || arm9.Halted || !arm9.RcDirectFn)
+        return false;
+    if ((arm9.CPSR & 0x80u) || (arm9.CPSR & 0x1Fu) == 0x12u)
+        return false;
+    if (arm9.NDS.IME[0] != 1u)
+        return false;
+    const u32 ie = arm9.NDS.IE[0];
+    const u32 iff = arm9.NDS.IF[0];
+    if (fromStartHBlank)
+    {
+        if (arm9.NDS.CPUStop || arm9.IRQ || !(ie & (1u << 1)) || (ie & iff) != 0u)
+            return false;
+    }
+    else
+    {
+        if ((ie & iff) != (1u << 1))
+            return false;
+    }
+    if (arm9.ExceptionBase != 0xFFFF0000u || arm9.DTCMBase != 0x027E0000u || arm9.DTCMMask != 0xFFFFC000u)
+        return false;
+    if ((arm9.R_IRQ[0] - 0x027E0020u) >= 0x3FD0u || (arm9.R_IRQ[0] & 3u) != 0u)
+        return false;
+    const u8* const ram = arm9.NDS.MainRAM;
+    if (!ram || arm9.NDS.MainRAMMask != 0x3FFFFFu)
+        return false;
+
+    u32 v0, v1, v2;
+    memcpy(&v0, arm9.DTCM + 0x3FFCu, 4);
+    memcpy(&v1, arm9.DTCM + 0x0004u, 4);
+    memcpy(&v2, arm9.DTCM + 0x0060u, 4);
+    if (v0 != 0x01FF8000u || v1 != 0x0201A159u || v2 != 0u)
+        return false;
+
+    u16 resched = 0;
+    memcpy(&resched, ram + 0x1E16A0u, 2);
+    if (resched != 0u)
+        return false;
+
+    u32 wrapOp = 0, cbFn = 0, cbArg = 0, fldOp0 = 0, fldOp1 = 0;
+    memcpy(&wrapOp, ram + 0x01A158u, 4);
+    memcpy(&cbFn, ram + 0x1D110Cu + 8u, 4);
+    memcpy(&cbArg, ram + 0x1D110Cu + 12u, 4);
+    memcpy(&fldOp0, ram + 0x1FB594u, 4);
+    memcpy(&fldOp1, ram + 0x1FB5ACu, 4);
+    if (wrapOp != 0x4803B508u || cbFn != 0x021FB595u || fldOp0 != 0x1C05B570u || fldOp1 != 0x4770BD70u)
+        return false;
+
+    const u32 argOff = cbArg - 0x02000000u;
+    if ((argOff & 3u) != 0u || argOff > 0x003DFFE0u)
+        return false;
+
+    u32 slot0 = 0, slot1 = 0;
+    memcpy(&slot0, ram + argOff + 12u, 4);
+    memcpy(&slot1, ram + argOff + 24u, 4);
+    if (slot0 != 0x021FB5B1u || slot1 != 0x021FB5B1u)
+        return false;
+
+    constexpr u32 kEmptyFieldHBlankCycles = 152u;
+    if (fromStartHBlank)
+    {
+        arm9.NDS.ARM9Timestamp += kEmptyFieldHBlankCycles;
+    }
+    else
+    {
+        arm9.NDS.IF[0] &= ~(1u << 1);
+        arm9.NDS.UpdateIRQ(0);
+        arm9.Cycles += (s32)kEmptyFieldHBlankCycles;
+    }
+    return true;
+}
+
 void ARM::TriggerIRQ()
 {
     if (CPSR & 0x80)
+        return;
+
+    if (Num == 0 && TrySkipEmptyFieldHBlankIRQ(*static_cast<ARMv5*>(this), false))
         return;
 
     u32 oldcpsr = CPSR;

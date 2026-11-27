@@ -5,7 +5,7 @@
 //   r9     = melonDS::ARMv5* cpu
 //   r10    = uint8_t* MainRAM (cpu->RcMainRAM, 4 MB base 0x02000000)
 //   r11, r12, lr = scratch registers
-//   sp     = host stack ([sp, #0] = 4-byte scratch slot, 8-byte aligned)
+//   sp     = host stack ([sp, #0] = 4-byte scratch slot, [sp, #4] = cached cpu->DTCM, 8-byte aligned)
 //   APSR   = live Guest CPSR[31:28] (N, Z, C, V)
 
     .syntax unified
@@ -40,7 +40,10 @@
     .equ OFF_RC_FAST_WRITE, 236
     .equ OFF_RC_DIRECT_FN,  240
     .equ OFF_RC_MAINRAM,    248
+    .equ OFF_DTCM_SETTING,  268
     .equ OFF_ITCM_SIZE,     276
+    .equ OFF_DTCM_BASE,     280
+    .equ OFF_DTCM_MASK,     284
     .equ OFF_ITCM,          292
     .equ OFF_DTCM_PTR,      0x8124
     .equ OFF_PU_MAP,        0x20a59c
@@ -64,6 +67,8 @@
     .extern rc_asm_c_skipcard
     .extern rc_asm_c_cp_save
     .extern rc_asm_c_cp_restore
+    .extern rc_asm_c_uldiv
+    .extern rc_asm_c_ulmod
     .extern rc_dr32_ror_cdi1
     .extern rc_dr32_cdi1
     .extern rc_dr16_cdi1
@@ -198,7 +203,7 @@ rc_asm_dispatch_entry:
 
     @ Populate rc_asm_fast_cache if allowed by RecompRun (probeKind == 0)
     push    {r4-r11, lr}
-    sub     sp, sp, #4              @ 8-byte stack alignment + 4B scratch slot at [sp]
+    sub     sp, sp, #12             @ 8-byte aligned: [sp,#0]=scratch, [sp,#4]=cached cpu->DTCM
     mov     r9, r0                  @ r9 = cpu
     mov     r4, r1                  @ r4 = addr
     mov     r5, r12                 @ r5 = target_pc
@@ -232,6 +237,9 @@ rc_asm_dispatch_entry:
     blx     rc_asm_c_record_ephemeral
 
 .L_ent_go:
+    add     r11, r9, #0x8100
+    ldr     r11, [r11, #0x24]
+    str     r11, [sp, #4]           @ cache cpu->DTCM pointer for 1-insn DTCM fastmem
     mov     r12, r5
     asm_reload_state
     bx      r12
@@ -258,7 +266,7 @@ rc_asm_exit_at:
     bic     r1, r12, #1
     and     r2, r12, #1
     blx     rc_asm_c_exit_at
-    add     sp, sp, #4
+    add     sp, sp, #12
     pop     {r4-r11, pc}
 
     .global rc_asm_exit_slice
@@ -269,7 +277,7 @@ rc_asm_exit_slice:
     bic     r1, r12, #1
     and     r2, r12, #1
     blx     rc_asm_c_exit_slice
-    add     sp, sp, #4
+    add     sp, sp, #12
     pop     {r4-r11, pc}
 
 // ============================================================================
@@ -304,13 +312,13 @@ rc_asm_indirect:
     bne     .L_ind_miss
     add     lr, lr, #8
 .L_ind_hit:
-    @ Cache hit! Update CPSR.T (bit 5) only when mode changed, restore APSR, branch!
+    @ Cache hit! Update CPSR.T (bit 5) only when mode changed, hoist target load, restore APSR, branch!
     ldr     r11, [r9, #OFF_CPSR]
     eor     r12, r11, r12, lsl #5
     tst     r12, #0x20
+    ldr     r12, [lr, #4]
     eorne   r11, r11, #0x20
     strne   r11, [r9, #OFF_CPSR]
-    ldr     r12, [lr, #4]
     ldr     lr, [sp]
     msr     cpsr_f, lr
     bx      r12
@@ -340,7 +348,7 @@ rc_asm_indirect:
     asm_reload_state
     bx      r12
 .L_ind_exit:
-    add     sp, sp, #4
+    add     sp, sp, #12
     pop     {r4-r11, pc}
 
 // ============================================================================
@@ -375,10 +383,11 @@ rc_asm_indirect_nof:
 .L_ind_nof_hit:
     ldr     r11, [r9, #OFF_CPSR]
     eor     r12, r11, r12, lsl #5
+    ldr     lr, [lr, #4]            @ hoist host_pc load before CPSR.T branch to hide 3-cycle load-use stall
     tst     r12, #0x20
     eorne   r11, r11, #0x20
     strne   r11, [r9, #OFF_CPSR]
-    ldr     pc, [lr, #4]
+    bx      lr
 
 .L_ind_nof_check_stop:
     bics    r11, r11, #0xFF00
@@ -580,6 +589,83 @@ rc_asm_hle_s32_div:
     mov     r1, r3
     mov     r2, #0
     sub     r8, r8, #32
+    ldr     r12, [r9, #OFF_R14]
+    b       rc_asm_indirect_nof
+
+// Pure-ASM + AAPCS 64-bit unsigned div/mod (0x020F2900 _u64_div_f / 0x020F290C _u64_mod_f):
+// 32-bit inputs use exact VFP 53-bit double division (~18 cyc); true 64-bit inputs call
+// AAPCS rc_asm_c_uldiv/rc_asm_c_ulmod directly with zero stack spills (r4..r10 preserved!).
+    .global rc_asm_hle_uldiv
+    .align 2
+rc_asm_hle_uldiv:
+    orrs    r12, r2, r3
+    bxeq    lr
+    asm_hle_check_stop_exit 0x020F2900
+    orrs    r12, r1, r3
+    bne     .L_uldiv_64
+    cmp     r8, #44
+    bxle    lr
+    cmp     r0, r2
+    blo     .L_uldiv_32_lt
+    vmov    s0, r0
+    vmov    s2, r2
+    vcvt.f64.u32 d0, s0
+    vcvt.f64.u32 d1, s2
+    vdiv.f64 d0, d0, d1
+    vcvt.u32.f64 s0, d0
+    vmov    r0, s0
+    mov     r1, #0
+    sub     r8, r8, #36
+    ldr     r12, [r9, #OFF_R14]
+    b       rc_asm_indirect_nof
+.L_uldiv_32_lt:
+    mov     r0, #0
+    mov     r1, #0
+    sub     r8, r8, #24
+    ldr     r12, [r9, #OFF_R14]
+    b       rc_asm_indirect_nof
+.L_uldiv_64:
+    cmp     r8, #140
+    bxle    lr
+    blx     rc_asm_c_uldiv
+    sub     r8, r8, #120
+    ldr     r12, [r9, #OFF_R14]
+    b       rc_asm_indirect_nof
+
+    .global rc_asm_hle_ulmod
+    .align 2
+rc_asm_hle_ulmod:
+    orrs    r12, r2, r3
+    bxeq    lr
+    asm_hle_check_stop_exit 0x020F290C
+    orrs    r12, r1, r3
+    bne     .L_ulmod_64
+    cmp     r8, #44
+    bxle    lr
+    cmp     r0, r2
+    blo     .L_ulmod_32_lt
+    vmov    s0, r0
+    vmov    s2, r2
+    vcvt.f64.u32 d0, s0
+    vcvt.f64.u32 d1, s2
+    vdiv.f64 d0, d0, d1
+    vcvt.u32.f64 s0, d0
+    vmov    r12, s0
+    mls     r0, r12, r2, r0
+    mov     r1, #0
+    sub     r8, r8, #36
+    ldr     r12, [r9, #OFF_R14]
+    b       rc_asm_indirect_nof
+.L_ulmod_32_lt:
+    mov     r1, #0
+    sub     r8, r8, #24
+    ldr     r12, [r9, #OFF_R14]
+    b       rc_asm_indirect_nof
+.L_ulmod_64:
+    cmp     r8, #140
+    bxle    lr
+    blx     rc_asm_c_ulmod
+    sub     r8, r8, #120
     ldr     r12, [r9, #OFF_R14]
     b       rc_asm_indirect_nof
 
@@ -1888,6 +1974,70 @@ rc_asm_hle_NNS_G3dGeBufferData_N:
     pop     {r4-r7, r12, pc}
 
 // ============================================================================
+// Pure-ASM inline HLE for bios9 IRQ entry (0xFFFF06DC..0xFFFF06F0):
+//   STMDB SP!, {R0-R3, R12, LR}; MRC p15,0,R0,c9,c1,0; BIC R0,#0xFF; ADD R0,#0x4000;
+//   MOV LR, PC; LDR PC, [R0, #-4] -> OS_IrqHandler (0x01FF8000).
+//   Eliminates C++ rc_asm_c_mrc_p15 + slow_dr32_ror + 2x MRS/MSR on every IRQ!
+// ============================================================================
+    .global rc_asm_hle_BIOS_IrqHandler
+    .align 2
+rc_asm_hle_BIOS_IrqHandler:
+    cmp     r8, #30
+    bxle    lr
+    str     lr, [sp]
+    ldr     r11, [r9, #OFF_DTCM_BASE]
+    movw    r12, #0x0000
+    movt    r12, #0x027E
+    cmp     r11, r12
+    bne     .L_birq_fb
+    ldr     r11, [r9, #OFF_DTCM_SETTING]
+    bic     r11, r11, #0xFF
+    cmp     r11, r12
+    bne     .L_birq_fb
+    ldr     r11, [r9, #OFF_DTCM_MASK]
+    movw    r12, #0xC000
+    movt    r12, #0xFFFF
+    cmp     r11, r12
+    bne     .L_birq_fb
+    ldr     lr, [r9, #OFF_R13]
+    sub     lr, lr, #0x18
+    sub     r11, lr, #0x02000000
+    sub     r11, r11, #0x007E0000
+    ror     r11, r11, #2
+    movw    r12, #0xFFA
+    cmp     r11, r12
+    bhi     .L_birq_fb
+    ldr     r12, [sp, #4]           @ cached cpu->DTCM
+    movw    lr, #0x3FFC
+    ldr     lr, [r12, lr]           @ *(u32*)(DTCM + 0x3FFC)
+    movw    r12, #0x8000
+    movt    r12, #0x01FF
+    cmp     lr, r12                 @ only fast-path when pointing at OS_IrqHandler (0x01FF8000)
+    bne     .L_birq_fb
+    @ --- COMMIT POINT (all guards passed!) ---
+    ldr     r12, [r9, #OFF_R13]
+    sub     r12, r12, #0x18
+    str     r12, [r9, #OFF_R13]
+    ldr     lr, [sp, #4]            @ cached cpu->DTCM
+    add     r11, lr, r11, lsl #2
+    stmia   r11!, {r0, r1, r2, r3}
+    ldr     lr, [r9, #OFF_R12]
+    str     lr, [r11], #4
+    ldr     lr, [r9, #OFF_R14]
+    str     lr, [r11]
+    movw    r0, #0x4000
+    movt    r0, #0x027E             @ R[0] = (DTCMSetting & ~0xFF) + 0x4000
+    movw    lr, #0x06F4
+    movt    lr, #0xFFFF
+    str     lr, [r9, #OFF_R14]      @ R[14] = 0xFFFF06F4
+    sub     r8, r8, #19
+    movw    r12, #0x8000
+    movt    r12, #0x01FF            @ target = 0x01FF8000 (OS_IrqHandler)
+    b       rc_asm_indirect_nof
+.L_birq_fb:
+    ldr     pc, [sp]
+
+// ============================================================================
 // Pure-ASM inline HLE for OS_IrqHandler (0x01FF8000) and
 // OS_IrqHandler_ThreadSwitch (0x01FF8058). Eliminates ~744 C++ spill/reload
 // calls/frame on HBlank/VBlank IRQs; falls back cleanly via [sp] on any guard fail.
@@ -1928,8 +2078,7 @@ rc_asm_hle_OS_IrqHandler:
     beq     .L_irqh_fb
 .L_irqh_bit_ok:
     @ Load handler = DTCM[bit]; fall back if 0
-    add     r11, r9, #0x8100
-    ldr     r11, [r11, #0x24]       @ DTCM ptr
+    ldr     r11, [sp, #4]           @ cached DTCM ptr
     ldr     r11, [r11, lr, lsl #2]  @ handler
     cmp     r11, #0
     beq     .L_irqh_fb
@@ -1939,8 +2088,7 @@ rc_asm_hle_OS_IrqHandler:
     sub     r1, r1, #4
     str     r1, [r9, #OFF_R13]
     ubfx    r2, r1, #0, #14
-    add     r3, r9, #0x8100
-    ldr     r3, [r3, #0x24]         @ DTCM ptr
+    ldr     r3, [sp, #4]            @ cached DTCM ptr
     ldr     r1, [r9, #OFF_R14]
     str     r1, [r3, r2]            @ push old R[14] onto DTCM stack
     @ Clear IF[0] bit and update ARM9.IRQ (NDS::UpdateIRQ(0))
@@ -1990,8 +2138,7 @@ rc_asm_hle_OS_IrqHandler_ThreadSwitch:
     bxle    lr
     str     lr, [sp]
     @ Check *(u32*)(DTCM + 0x60) == 0 (no pending IRQ thread wakeup)
-    add     r12, r9, #0x8100
-    ldr     r12, [r12, #0x24]       @ DTCM ptr
+    ldr     r12, [sp, #4]           @ cached DTCM ptr
     ldr     r11, [r12, #0x60]
     cmp     r11, #0
     bne     .L_irqts_fb
@@ -2059,8 +2206,7 @@ rc_asm_hle_OS_WakeupThread:
     add     r11, r12, #8
     cmp     r11, #0x4000
     bxhi    lr
-    add     r11, r9, #0x8100
-    ldr     r11, [r11, #0x24]
+    ldr     r11, [sp, #4]           @ cached DTCM ptr
     ldr     r12, [r11, r12]
     ldr     r11, [r9, #OFF_CPSR]
 .L_wut_chk:
@@ -3008,7 +3154,7 @@ rc_asm_slow_op:
     asm_reload_state
     bx      r12
 .L_slow_op_exit:
-    add     sp, sp, #4
+    add     sp, sp, #12
     pop     {r4-r11, pc}
 
 // ============================================================================
@@ -3219,7 +3365,7 @@ rc_asm_try_loop:
     msr     cpsr_f, r12
     add     pc, lr, #12
 .L_loop_done:
-    add     sp, sp, #4
+    add     sp, sp, #12
     pop     {r4-r11, pc}
 
 // ============================================================================
@@ -4145,7 +4291,7 @@ rc_asm_skipcard:
     bic     r1, r12, #1
     and     r2, r12, #1
     blx     rc_asm_c_exit_at
-    add     sp, sp, #4
+    add     sp, sp, #12
     pop     {r4-r11, pc}
 
 // ============================================================================
@@ -4235,7 +4381,7 @@ rc_asm_skipcard:
     asm_swp_helper rc_asm_swpb_nof, 1, 0, _ZN7melonDS14ARMInterpreter6A_SWPBEPNS_3ARME
 
 .L_swp_exit:
-    add     sp, sp, #4
+    add     sp, sp, #12
     pop     {r4-r11, pc}
 
 // ============================================================================
@@ -4283,7 +4429,10 @@ rc_asm_mcr_p15:
     ldr     r2, [r9, #OFF_CPSR]
     tst     r2, #0x80
     beq     2f
-3:  pop     {r0}
+3:  add     r1, r9, #0x8100
+    ldr     r1, [r1, #0x24]
+    str     r1, [sp, #28]           @ refresh cached cpu->DTCM in dispatch frame [sp,#4]
+    pop     {r0}
     msr     cpsr_f, r0
     pop     {r0-r3, lr}
     add     pc, lr, #4
@@ -4330,7 +4479,7 @@ rc_asm_msr:
     mov     r1, r12
     mov     r2, #0                  @ MSR is ARM-only
     blx     rc_asm_c_exit_at
-    add     sp, sp, #4
+    add     sp, sp, #12
     pop     {r4-r11, pc}
 
 // ============================================================================
@@ -4445,5 +4594,5 @@ rc_asm_alu_pc_s:
     asm_reload_state
     bx      r12
 .L_alupcs_exit:
-    add     sp, sp, #4
+    add     sp, sp, #12
     pop     {r4-r11, pc}

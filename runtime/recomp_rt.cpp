@@ -1672,3 +1672,13 @@ extern "C" void rc_asm_c_cp_restore(ARMv5* cpu, const u32* in)
     const u64 now9 = nds.ARM9Timestamp + (spent > 0 ? (u32)spent : 0u);
     nds.RestoreMathContextAt(in, now9);
 }
+
+extern "C" u64 rc_asm_c_uldiv(u64 num, u64 den)
+{
+    return num / den;
+}
+
+extern "C" u64 rc_asm_c_ulmod(u64 num, u64 den)
+{
+    return num % den;
+}

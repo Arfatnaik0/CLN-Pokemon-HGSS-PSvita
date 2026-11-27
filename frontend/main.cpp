@@ -1882,11 +1882,14 @@ struct AutoFocus
     }
 
     static inline uint32_t blankCacheEpoch = 1;
-    static void BeginBlankFrame() { blankCacheEpoch++; }
+    static inline const u32* wideNonBlankFb = nullptr;
+    static void BeginBlankFrame() { blankCacheEpoch++; wideNonBlankFb = nullptr; }
+    static void SetWideNonBlank(const u32* fb) { wideNonBlankFb = fb; }
 
     static bool Blank(const u32* fb)
     {
         if (!fb) return true;
+        if (fb == wideNonBlankFb) return false;
         struct Entry { uint32_t epoch; const u32* ptr; bool val; };
         static Entry cache[4] = {};
         static unsigned nextSlot = 0;
@@ -12011,6 +12014,31 @@ int main(int argc, char** argv)
                 { g_dexPages[0], nullptr },
                 { g_dexPages[1], nullptr },
             };
+#ifdef __vita__
+            {
+                // When vitaGL replaces DS-res 3D (wideSkip), GPU3D_Soft fills ColorBuffer with a uniform
+                // sentinel (0x1F010101) so 2D layer flags stay LAYER_3D. Mark Engine A's framebuffer as
+                // non-blank whenever active 3D is visible and not fully faded by MasterBrightness so:
+                //  1) Title screen does not drop out of side-by-side layout when "TOUCH TO START" blinks off;
+                //  2) Overworld AutoFocus::Blank(top) exits in O(1) instead of scanning 49,152 cold pixels.
+                const u32 dispA = nds->GPU.GPU2D_A.DispCnt;
+                const u16 mbA = nds->GPU.GPU2D_A.MasterBrightness;
+                const bool show3DA = ((dispA >> 16) & 3u) == 1u && (dispA & (1u << 8)) && (dispA & (1u << 3));
+                const bool fullFadeA = ((mbA >> 14) == 1u || (mbA >> 14) == 2u) && (mbA & 0x1Fu) >= 16u;
+                const bool wideSkippedA = nds->GPU.GPU3D.WideSkippedLastFrame ||
+                    (rc_wide_replaces_ds3d && melonDS::Wide.FrontVitaGL && nds->GPU.GPU3D.RenderNumPolygons > 0);
+                if (wideSkippedA && show3DA && !fullFadeA && renderer2d.LayerFlags[0])
+                {
+                    const u8* lfA = renderer2d.LayerFlags[0];
+                    if (LayerClass(lfA[128 * 256 + 128]) == LAYER_3D ||
+                        LayerClass(lfA[64 * 256 + 128]) == LAYER_3D ||
+                        LayerClass(lfA[0]) == LAYER_3D)
+                    {
+                        AutoFocus::SetWideNonBlank(topUnit == 0 ? top : bot);
+                    }
+                }
+            }
+#endif
             bool appBottom = false;
             for (const RcApp* app : focus.bottomApps)
                 if (appActive(app->name)) appBottom = true;

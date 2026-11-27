@@ -482,5 +482,7 @@ inline void rc_mark_itcm_write(ARMv5* arm9, u32 addr)
     if (__builtin_expect(rc_itcm_page_active[page], 0))
         rc_handle_itcm_code_write(arm9, addr);
 }
+
+bool TrySkipEmptyFieldHBlankIRQ(ARMv5& arm9, bool fromStartHBlank) noexcept;
 }
 #endif // ARM_H

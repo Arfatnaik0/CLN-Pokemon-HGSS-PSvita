@@ -691,4 +691,65 @@ u32 rc_hle_u32_div(ARMv5* cpu)
     return cpu->R[14];
 }
 
+// Pass 28: Burst-drain multi-chunk GXi_DmaCopy32Async prefix (0x020D45A0) directly into
+// Core 1 AsyncGeomState ring buffer, leaving the final <= 472-byte chunk for normal guest
+// DMA + completion callback (0x020D464C). Eliminates 20-60 IRQ_GXFIFO round-trips/frame!
+void rc_hle_c_gxi_burst_prefix(ARMv5* cpu)
+{
+    auto& gpu3d = cpu->NDS.GPU.GPU3D;
+    if (!gpu3d.GeometryEnabled || !gpu3d.IsAsyncGeomActive())
+        return;
+    u8* const ram = cpu->NDS.MainRAM;
+    if (!ram || cpu->NDS.MainRAMMask != 0x3FFFFFu)
+        return;
+    u32* const g = reinterpret_cast<u32*>(ram + 0x1E1A20u);
+    const u32 busy = g[0];
+    const u32 dmaCh = g[1];
+    const u32 src = g[2];
+    const u32 rem = g[3];
+    if (busy != 1u || dmaCh > 3u || rem <= 472u || (rem & 3u) != 0u || (src & 3u) != 0u)
+        return;
+    const u32 srcOff = src - 0x02000000u;
+    if (srcOff >= 0x003E0000u || rem > 0x003E0000u - srcOff)
+        return;
+    u32 tail = rem % 472u;
+    if (tail == 0u) tail = 472u;
+    const u32 prefixBytes = rem - tail;
+    if (prefixBytes == 0u)
+        return;
+    gpu3d.WriteToGXFIFO_Burst(reinterpret_cast<const u32*>(ram + srcOff), prefixBytes >> 2);
+    g[2] = src + prefixBytes;
+    g[3] = tail;
+    const s32 cost = (s32)std::min<u32>(prefixBytes >> 4, (u32)std::max<s32>(0, cpu->RcLeft - 32));
+    cpu->RcLeft -= cost;
+}
+
+void rc_hle_c_dma_set_params(ARMv5* cpu, u32 ch, u32 src, u32 dst, u32 cnt)
+{
+    const u32 savedI = cpu->CPSR & 0x80u;
+    cpu->CPSR |= 0x80u;
+    const u32 base = 0x040000B0u + ch * 12u;
+    cpu->NDS.ARM9IOWrite32(base, src);
+    cpu->NDS.ARM9IOWrite32(base + 4u, dst);
+    cpu->NDS.ARM9IOWrite32(base + 8u, cnt);
+    cpu->CPSR = (cpu->CPSR & ~0x80u) | savedI;
+}
+
+void rc_hle_c_dma_set_params_wait(ARMv5* cpu, u32 ch, u32 src, u32 dst, u32 cnt)
+{
+    const u32 savedI = cpu->CPSR & 0x80u;
+    cpu->CPSR |= 0x80u;
+    const u32 base = 0x040000B0u + ch * 12u;
+    cpu->NDS.ARM9IOWrite32(base, src);
+    cpu->NDS.ARM9IOWrite32(base + 4u, dst);
+    cpu->NDS.ARM9IOWrite32(base + 8u, cnt);
+    if (ch == 0u)
+    {
+        cpu->NDS.ARM9IOWrite32(0x040000B0u, 0u);
+        cpu->NDS.ARM9IOWrite32(0x040000B4u, 0u);
+        cpu->NDS.ARM9IOWrite32(0x040000B8u, 0x81400001u);
+    }
+    cpu->CPSR = (cpu->CPSR & ~0x80u) | savedI;
+}
+
 } // extern "C"

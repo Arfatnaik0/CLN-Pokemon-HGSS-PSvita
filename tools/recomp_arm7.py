@@ -78,53 +78,70 @@ ASM_INLINE_HLES_KEEPF = {
     'rc_hle_CP_RestoreContext': 'rc_asm_hle_CP_RestoreContext',
 }
 # Track A Vita-only pure-ASM HLEs (ARM & Thumb, exact opcode-fingerprinted, HG == SS).
-ARM7_EXTRA_HLE = {
-    (0x020D4794, 0xE1530002): ('rc_asm_hle_MI_CpuFill16_Loop', (0xBA000000, 0xEA000000, 0xE18100B3, 0xBA000000, 0xEA000000, 0xE2833002, 0xBAFFFFF7, 0xE12FFF1E)),
-    (0x020D47BC, 0xE15C0002): ('rc_asm_hle_MI_CpuCopy16_Loop', (0xBA000000, 0xEA000000, 0xE19030BC, 0xBA000000, 0xEA000000, 0xE18130BC, 0xBA000000, 0xEA000000, 0xE28CC002, 0xBAFFFFF4, 0xE12FFF1E)),
-    (0x020D47F0, 0xE151000C): ('rc_asm_hle_MI_CpuFill32_Loop', (0xBA000000, 0xEA000000, 0xE8A10001, 0xBAFFFFFA, 0xE12FFF1E)),
-    (0x020D480C, 0xE151000C): ('rc_asm_hle_MI_CpuCopy32_Loop', (0xBA000000, 0xEA000000, 0xE8B00004, 0xBA000000, 0xEA000000, 0xE8A10004, 0xBAFFFFF7, 0xE12FFF1E)),
-    (0x020BAB58, 0xE92D40F8): ('rc_asm_hle_NNS_G2dMtxConcat32', (0xE24DD018, 0xE5904004, 0xE5913008, 0xE1A0C002, 0xE0C56394)),
-    (0x020F2998, 0xE020C001): ('rc_asm_hle_s32_div', (0xE20CC102, 0xE3500000, 0xB2600000, 0xB28CC001, 0xE3510000)),
-    (0x020F2BAC, 0xE1500001): ('rc_asm_hle_u32_div', (0x31A01000, 0x33A00000, 0x312FFF1E, 0xE3A0201C)),
+# Address-independent signatures (matched purely by instruction sequence, None = wildcard word):
+# works automatically across HeartGold, SoulSilver, and future Gen 4 ports (Platinum)!
+ARM7_SIG_HLE = {
+    0xE1530002: [('rc_asm_hle_MI_CpuFill16_Loop', (0xBA000000, 0xEA000000, 0xE18100B3, 0xBA000000, 0xEA000000, 0xE2833002, 0xBAFFFFF7, 0xE12FFF1E))],
+    0xE15C0002: [('rc_asm_hle_MI_CpuCopy16_Loop', (0xBA000000, 0xEA000000, 0xE19030BC, 0xBA000000, 0xEA000000, 0xE18130BC, 0xBA000000, 0xEA000000, 0xE28CC002, 0xBAFFFFF4, 0xE12FFF1E))],
+    0xE151000C: [
+        ('rc_asm_hle_MI_CpuFill32_Loop', (0xBA000000, 0xEA000000, 0xE8A10001, 0xBAFFFFFA, 0xE12FFF1E)),
+        ('rc_asm_hle_MI_CpuCopy32_Loop', (0xBA000000, 0xEA000000, 0xE8B00004, 0xBA000000, 0xEA000000, 0xE8A10004, 0xBAFFFFF7, 0xE12FFF1E)),
+    ],
+    0xE92D40F8: [
+        ('rc_asm_hle_NNS_G2dMtxConcat32', (0xE24DD018, 0xE5904004, 0xE5913008, 0xE1A0C002, 0xE0C56394)),
+        ('rc_asm_hle_MIi_DmaSetParams', (0xE1A07000, 0xE1A06001, 0xE1A05002, 0xE1A04003, None, 0xE3A0100C, 0xE0020197, 0xE28210B0, 0xE2822301, 0xE58260B0, 0xE2811301, 0xE5815004, 0xE5814008, None, 0xE8BD80F8)),
+        ('rc_asm_hle_MIi_DmaSetParams_wait', (0xE1A07000, 0xE1A06001, 0xE1A05002, 0xE1A04003, None, 0xE3A0100C, 0xE0020197, 0xE28210B0, 0xE2822301, 0xE58260B0, 0xE2813301, 0xE5835004, 0xE59F202C, 0xE5834008)),
+    ],
+    0xE020C001: [('rc_asm_hle_s32_div', (0xE20CC102, 0xE3500000, 0xB2600000, 0xB28CC001, 0xE3510000))],
+    0xE1500001: [('rc_asm_hle_u32_div', (0x31A01000, 0x33A00000, 0x312FFF1E, 0xE3A0201C))],
+    0xE92D58F0: [
+        ('rc_asm_hle_uldiv', (0xE3A04000, 0xEA000001, 0xE92D58F0, 0xE3A04001, 0xE1935002, 0x1A000001)),
+        ('rc_asm_hle_ulmod', (0xE3A04001, 0xE1935002, 0x1A000001, 0xE8BD58F0, 0xE12FFF1E, 0xE1915003)),
+    ],
+    0xE92D500F: [('rc_asm_hle_BIOS_IrqHandler', (0xEE190F11, 0xE3C000FF, 0xE2800901, 0xE1A0E00F, 0xE510F004))],
+}
+# Address-pinned pure-ASM HLEs that reference HG/SS-specific static RAM globals:
+ARM7_ADDR_HLE = {
     (0x020D1004, 0xE92D43F8): ('rc_asm_hle_OS_SetIrqFunction', (0xE3A08000, 0xE3A0200C, 0xE59F406C, 0xE59F606C)),
     (0x020D108C, 0xE59F207C): ('rc_asm_hle_OS_GetIrqFunction', (0xE3A01000, 0xE3100001, 0x0A000015, 0xE3510008)),
-    (0x020F2900, 0xE92D58F0): ('rc_asm_hle_uldiv', (0xE3A04000, 0xEA000001, 0xE92D58F0, 0xE3A04001, 0xE1935002, 0x1A000001)),
-    (0x020F290C, 0xE92D58F0): ('rc_asm_hle_ulmod', (0xE3A04001, 0xE1935002, 0x1A000001, 0xE8BD58F0, 0xE12FFF1E, 0xE1915003)),
-    (0xFFFF06DC, 0xE92D500F): ('rc_asm_hle_BIOS_IrqHandler', (0xEE190F11, 0xE3C000FF, 0xE2800901, 0xE1A0E00F, 0xE510F004)),
+    (0x020D45A0, 0xE92D4038): ('rc_asm_hle_GXi_DmaCopy32Async_ISR', (0xE59F0090, 0xE590500C, 0xE3550000, 0x08BD8038, 0xE59F0080, 0xE3550F76, 0xE590100C, 0x23A05F76)),
 }
-THUMB_ASM_HLE = {
-    (0x0201FF28, 0xB418): ('rc_asm_hle_CalcMonChecksum', (0x2300, 0x1C1C, 0x2900, 0xD905, 0x7802, 0x1C64, 0x1C40, 0x189B, 0x428C, 0xD3F9, 0x1C18, 0xBC18, 0x4770)),
-    (0x0201FF44, 0xB40F): ('rc_asm_hle_CryptMonData', (0xB5F8, 0x1C05, 0x2400, 0x084E, 0xD00A, 0xAF08, 0x1C38, 0xF000, 0xF810, 0x8829)),
-    (0x0201FF78, 0x6802): ('rc_asm_hle_LCRNG_Next', (0x4905, 0x1C13, 0x434B, 0x4904, 0x1859, 0x6001, 0x0C08, 0x0400, 0x0C00, 0x4770)),
+THUMB_SIG_HLE = {
+    0xB418: [('rc_asm_hle_CalcMonChecksum', (0x2300, 0x1C1C, 0x2900, 0xD905, 0x7802, 0x1C64, 0x1C40, 0x189B, 0x428C, 0xD3F9, 0x1C18, 0xBC18, 0x4770))],
+    0xB40F: [('rc_asm_hle_CryptMonData', (0xB5F8, 0x1C05, 0x2400, 0x084E, 0xD00A, 0xAF08, 0x1C38, 0xF000, 0xF810, 0x8829))],
+    # Verify exact LCRNG polynomial literals 0x41C64E6D and 0x00006073 as well as code body!
+    0x6802: [('rc_asm_hle_LCRNG_Next', (0x4905, 0x1C13, 0x434B, 0x4904, 0x1859, 0x6001, 0x0C08, 0x0400, 0x0C00, 0x4770, 0x46C0, 0x4E6D, 0x41C6, 0x6073, 0x0000))],
 }
 
 
 def arm7_extra_hle_match(img, off, opc, a):
-    entry = ARM7_EXTRA_HLE.get((a, opc))
-    if not entry:
-        return None
-    name, follow = entry
-    need = (len(follow) + 1) * 4
-    if off + need > len(img):
-        return None
-    for j, exp in enumerate(follow):
-        if struct.unpack_from('<I', img, off + (j + 1) * 4)[0] != exp:
-            return None
-    return name
+    entry = ARM7_ADDR_HLE.get((a, opc))
+    if entry:
+        name, follow = entry
+        need = (len(follow) + 1) * 4
+        if off + need <= len(img):
+            if all(exp is None or struct.unpack_from('<I', img, off + (j + 1) * 4)[0] == exp for j, exp in enumerate(follow)):
+                return name
+    cands = ARM7_SIG_HLE.get(opc)
+    if cands:
+        for name, follow in cands:
+            need = (len(follow) + 1) * 4
+            if off + need <= len(img):
+                if all(exp is None or struct.unpack_from('<I', img, off + (j + 1) * 4)[0] == exp for j, exp in enumerate(follow)):
+                    return name
+    return None
 
 
 def thumb_asm_hle_match(img, off, opc, a):
-    entry = THUMB_ASM_HLE.get((a, opc))
-    if not entry:
+    cands = THUMB_SIG_HLE.get(opc)
+    if not cands:
         return None
-    name, follow = entry
-    need = (len(follow) + 1) * 2
-    if off + need > len(img):
-        return None
-    for j, exp in enumerate(follow):
-        if struct.unpack_from('<H', img, off + (j + 1) * 2)[0] != exp:
-            return None
-    return name
+    for name, follow in cands:
+        need = (len(follow) + 1) * 2
+        if off + need <= len(img):
+            if all(exp is None or struct.unpack_from('<H', img, off + (j + 1) * 2)[0] == exp for j, exp in enumerate(follow)):
+                return name
+    return None
 # C++ HLEs that follow AAPCS (never read NZCV on entry, callers never read NZCV on return).
 # Excludes CP_SaveContext/CP_RestoreContext (assembly context-switch callers) & OS_IrqHandler*.
 NOF_CPP_HLES = set()
@@ -512,6 +529,9 @@ def compute_flag_liveness(insns, local, thumb, cend, entry_live, ret_live_sec, i
         elif is_inline_sys_fallthrough or (kind == 'JUMP' and handler == 'T_BL_LONG_1'):
             if i + 1 < n:
                 succs[i] = [i + 1]
+        elif kind == 'T_BL_FUSED' and ins.get('inline_leaf'):
+            if i + 2 < n:
+                succs[i] = [i + 2]
         elif kind in ('JUMP', 'T_BL_FUSED', 'SLOW'):
             if cond_cc is not None and i + 1 < n:
                 succs[i] = [i + 1]
@@ -541,7 +561,8 @@ def compute_flag_liveness(insns, local, thumb, cend, entry_live, ret_live_sec, i
             kills[i] = FL_NONE
         elif kind == 'T_BL_FUSED':
             reads[i] = FL_NONE
-            kills[i] = FL_NONE
+            leaf = ins.get('inline_leaf')
+            kills[i] = (recomp_inline.FL_N | recomp_inline.FL_Z) if (leaf and leaf[0] in ('LDR_AND', 'SETBITS', 'CLRBITS')) else FL_NONE
         elif kind == 'JUMP':
             reads[i] = COND_READS[cond_cc.upper()] if cond_cc else FL_NONE
             kills[i] = FL_NONE
@@ -578,6 +599,8 @@ def compute_flag_liveness(insns, local, thumb, cend, entry_live, ret_live_sec, i
             h, opc = ins['handler'], ins['opc']
             if kind == 'JUMP' and h == 'T_BL_LONG_1':
                 lo = falloff_live if not succs[i] else live_in[succs[i][0]]
+            elif kind == 'T_BL_FUSED' and ins.get('inline_leaf'):
+                lo = falloff_live if not succs[i] else live_in[succs[i][0]]
             elif kind in ('JUMP', 'T_BL_FUSED'):
                 lo = taken_live[i]
                 for s in succs[i]:
@@ -608,12 +631,50 @@ def compute_flag_liveness(insns, local, thumb, cend, entry_live, ret_live_sec, i
     return live_out, taken_live, falloff_live
 
 
-HOT_DIRECT_CALLERS = {0, 1, 2, 3, 4, 14, 29, 60}
-DIRECT_OVERLAYS = {"field", "OVY_1", "OVY_12", "pokegear"}
+HOT_DIRECT_CALLERS = {0, 1, 2, 3, 4, 12, 14, 27, 29, 60, 97}
+DIRECT_OVERLAYS = {"field", "OVY_1", "OVY_2", "OVY_12", "OVY_27", "pokegear"}
+
+
+def scan_tiny_thumb_leaves(main_sec, probed_main):
+    """Find ultra-hot 2-to-5-insn pure leaf Thumb helpers in permanent main RAM
+    (getters/setters/bitmask ops ending in bx lr) safe to inline at BL call sites."""
+    leaves = {}
+    img = main_sec.image
+    base = main_sec.base
+    for r_start, r_end, th in main_sec.ranges:
+        if not th:
+            continue
+        a = max(r_start, 0x02004000)
+        while a + 4 <= r_end:
+            if a not in probed_main:
+                off = a - base
+                h0 = struct.unpack_from('<H', img, off)[0]
+                h1 = struct.unpack_from('<H', img, off + 2)[0]
+                if (h0 & 0xF83F) == 0x6800 and h1 == 0x4770:
+                    leaves[a] = ('LDR_R0', ((h0 >> 6) & 31) * 4)
+                elif (h0 & 0xF83F) == 0x6001 and h1 == 0x4770:
+                    leaves[a] = ('STR_R1', ((h0 >> 6) & 31) * 4)
+                elif (h0 & 0xF83F) == 0x8800 and h1 == 0x4770:
+                    leaves[a] = ('LDRH_R0', ((h0 >> 6) & 31) * 2)
+                elif (h0 & 0xF83F) == 0x7800 and h1 == 0x4770:
+                    leaves[a] = ('LDRB_R0', ((h0 >> 6) & 31))
+                elif a + 6 <= r_end and (h0 & 0xF83F) == 0x6800 and h1 == 0x4008 and struct.unpack_from('<H', img, off + 4)[0] == 0x4770:
+                    leaves[a] = ('LDR_AND', ((h0 >> 6) & 31) * 4)
+                elif (a + 8 <= r_end and (h0 & 0xF83F) == 0x6802 and h1 == 0x4311 and
+                      struct.unpack_from('<H', img, off + 4)[0] == (0x6001 | (h0 & 0x07C0)) and
+                      struct.unpack_from('<H', img, off + 6)[0] == 0x4770):
+                    leaves[a] = ('SETBITS', ((h0 >> 6) & 31) * 4)
+                elif (a + 10 <= r_end and (h0 & 0xF83F) == 0x6802 and h1 == 0x43C9 and
+                      struct.unpack_from('<H', img, off + 4)[0] == 0x4011 and
+                      struct.unpack_from('<H', img, off + 6)[0] == (0x6001 | (h0 & 0x07C0)) and
+                      struct.unpack_from('<H', img, off + 8)[0] == 0x4770):
+                    leaves[a] = ('CLRBITS', ((h0 >> 6) & 31) * 4)
+            a += 2
+    return leaves
 
 
 class Arm7Emitter:
-    def __init__(self, sec, addr, cend, thumb, arm_tbl, thumb_tbl, chunk_idx, sec_targets, asm_sections, valid_direct, used_direct, probed_main, entry_live, ret_live_sec, code_limit):
+    def __init__(self, sec, addr, cend, thumb, arm_tbl, thumb_tbl, chunk_idx, sec_targets, asm_sections, valid_direct, used_direct, probed_main, entry_live, ret_live_sec, code_limit, tiny_leaves=None):
         self.sec = sec
         self.addr = addr
         self.cend = cend
@@ -629,6 +690,7 @@ class Arm7Emitter:
         self.used_direct = used_direct
         self.probed_main = probed_main
         self.code_limit = code_limit
+        self.tiny_leaves = tiny_leaves or {}
         self.entry_live = entry_live
         self.ret_live_sec = ret_live_sec
         self.is_fixed = True
@@ -645,7 +707,7 @@ class Arm7Emitter:
         """Return the direct entry and its overlay chunk guard, if needed."""
         mode = 't' if tgt_thumb else 'a'
         main_key = (0, tgt_thumb, tgt)
-        if self.sec.index in HOT_DIRECT_CALLERS and main_key in self.valid_direct:
+        if (self.sec.index in HOT_DIRECT_CALLERS or self.sec.name in DIRECT_OVERLAYS) and main_key in self.valid_direct:
             self.used_direct.add(main_key)
             return f'rc_dir_s0_{mode}_{tgt:08X}'
         key = (self.sec.index, tgt_thumb, tgt)
@@ -682,9 +744,13 @@ class Arm7Emitter:
                         tgt_thumb = bool(opc2 & (1 << 12))
                         if not tgt_thumb:
                             tgt &= ~3
+                        inline_leaf = None
+                        if (tgt_thumb and i + 2 < n and
+                                (self.sec.index in HOT_DIRECT_CALLERS or self.sec.name in DIRECT_OVERLAYS)):
+                            inline_leaf = self.tiny_leaves.get(tgt)
                         insns.append(dict(i=i, a=a, opc=opc, opc2=opc2, handler='T_BL_FUSED', kind='T_BL_FUSED',
                                           cond_cc=None, cyc=cyc, tgt=tgt, tgt_thumb=tgt_thumb,
-                                          hle_fn=None, loop_sc=None, skipcard=False))
+                                          inline_leaf=inline_leaf, hle_fn=None, loop_sc=None, skipcard=False))
                         # Placeholder for second halfword so indices stay aligned
                         insns.append(dict(i=i + 1, a=a + 2, opc=opc2, handler='T_BL_SKIP', kind='SKIP',
                                           cond_cc=None, cyc=0, tgt=None, hle_fn=None, loop_sc=None, skipcard=False))
@@ -2026,6 +2092,50 @@ class Arm7Emitter:
             m_taken = recomp.local_jump_cycles(self.sec.base, tgt, tgt_thumb)
             emit_mov_imm(out, 'r11', ret_lr)
             out.append(f'    str     r11, [r9, #{OFF_R14}]')
+            leaf = ins.get('inline_leaf')
+            if leaf:
+                lkind, limm = leaf
+                self.stats['inlined_leaves'] += 1
+                cv_live = bool(live_after & (recomp_inline.FL_C | recomp_inline.FL_V))
+                if limm:
+                    out.append(f'    add     r12, r0, #0x{limm:X}')
+                else:
+                    out.append('    mov     r12, r0')
+                if lkind == 'LDR_R0':
+                    self.emit_fast_load(out, a, 'r0', 32, False, True, False, flags_live)
+                    return pending_cyc + ins['cyc'] + m_taken + 6, False
+                elif lkind == 'LDRH_R0':
+                    self.emit_fast_load(out, a, 'r0', 16, False, False, False, flags_live)
+                    return pending_cyc + ins['cyc'] + m_taken + 6, False
+                elif lkind == 'LDRB_R0':
+                    self.emit_fast_load(out, a, 'r0', 8, False, False, False, flags_live)
+                    return pending_cyc + ins['cyc'] + m_taken + 6, False
+                elif lkind == 'STR_R1':
+                    self.emit_fast_store(out, a, ret_lr, 'r1', 32, False, flags_live)
+                    return pending_cyc + ins['cyc'] + m_taken + 6, False
+                elif lkind == 'LDR_AND':
+                    self.emit_fast_load(out, a, 'r0', 32, False, True, False, cv_live)
+                    out.append('    ands    r0, r0, r1')
+                    return pending_cyc + ins['cyc'] + m_taken + 7, False
+                elif lkind == 'SETBITS':
+                    self.emit_fast_load(out, a, 'r2', 32, False, True, False, cv_live)
+                    out.append('    orrs    r1, r1, r2')
+                    if limm:
+                        out.append(f'    add     r12, r0, #0x{limm:X}')
+                    else:
+                        out.append('    mov     r12, r0')
+                    self.emit_fast_store(out, a, ret_lr, 'r1', 32, False, flags_live)
+                    return pending_cyc + ins['cyc'] + m_taken + 10, False
+                elif lkind == 'CLRBITS':
+                    self.emit_fast_load(out, a, 'r2', 32, False, True, False, cv_live)
+                    out.append('    mvns    r1, r1')
+                    out.append('    ands    r1, r1, r2')
+                    if limm:
+                        out.append(f'    add     r12, r0, #0x{limm:X}')
+                    else:
+                        out.append('    mov     r12, r0')
+                    self.emit_fast_store(out, a, ret_lr, 'r1', 32, False, flags_live)
+                    return pending_cyc + ins['cyc'] + m_taken + 11, False
             dlbl = self.direct_target_label(tgt, tgt_thumb)
             if dlbl:
                 if not tgt_thumb:
@@ -2520,6 +2630,7 @@ def main():
     entry_live, ret_live = compute_global_flag_liveness(sections, arm_tbl, thumb_tbl)
     # Compile all fixed sections (0..120) + bios9 cleanly into direct .arm .S!
     asm_sections = {sec.index for sec in sections if sec.base < 0xFFFF0000}
+    tiny_leaves = scan_tiny_thumb_leaves(sections[0], probed_main) if sections else {}
 
     # Skip boot/autoload, probed addresses, and the second half of fused BLs.
     valid_direct = set()  # (section, thumb, guest_addr)
@@ -2586,6 +2697,7 @@ def main():
     total_insns = 0
     total_chunks = 0
     total_slow = 0
+    total_inlined_leaves = 0
     sec_files = {}  # sec.index -> set of file indices
     direct_deferred = []  # (name, full_text) finalized after all callers populate used_direct
 
@@ -2612,16 +2724,17 @@ def main():
     for sec in sections:
         sec_targets = all_targets[sec.index]
         # Start a fresh file on major hot/cold section boundaries for clean linker placement
-        if sec.index in (1, 2, 4, 14, 15, 29, 30, 60, 61, 121):
+        if sec.index in (1, 2, 4, 12, 13, 14, 15, 27, 28, 29, 30, 60, 61, 121):
             flush_file()
         for r_start, r_end, thumb in sec.ranges:
             step = 2 if thumb else 4
             a = r_start
             while a < r_end:
                 cend = min(r_end, a + recomp.CHUNK_MAX * step)
-                em = Arm7Emitter(sec, a, cend, thumb, arm_tbl, thumb_tbl, chunk_idx, sec_targets, asm_sections, valid_direct, used_direct, probed_main, entry_live, ret_live[sec.index], code_limit)
+                em = Arm7Emitter(sec, a, cend, thumb, arm_tbl, thumb_tbl, chunk_idx, sec_targets, asm_sections, valid_direct, used_direct, probed_main, entry_live, ret_live[sec.index], code_limit, tiny_leaves)
                 hot_txt, stub_txt, cnt = em.emit_chunk()
                 total_slow += em.stats['slow']
+                total_inlined_leaves += em.stats['inlined_leaves']
                 if cur_insns > 0 and cur_insns + cnt > args.max_instrs:
                     flush_file()
                 sec_files.setdefault(sec.index, set()).add(file_idx)
@@ -2650,7 +2763,7 @@ def main():
 
     # Emit sources_arm7.cmake splitting COLD_A + HOT + COLD_B so HOT & rc_arm7_rt.S sit dead-center
     # inside the ±32 MB ARM branch reach of the entire binary (zero linker veneers!).
-    hot_secs = {0, 1, 2, 3, 4, 14, 29, 60, 121}
+    hot_secs = {0, 1, 2, 3, 4, 12, 14, 27, 29, 60, 121}
     hot_file_idxs = set()
     for si in hot_secs:
         hot_file_idxs |= sec_files.get(si, set())
@@ -2685,7 +2798,7 @@ def main():
         changed += 1
     shutil.rmtree(tmp_dir)
     print(f'[recomp_arm7] {len(sections)} sections, {total_chunks} chunks, {total_insns} insns '
-          f'({total_slow} slow fallbacks = {100.0 * total_slow / total_insns:.2f}%), '
+          f'({total_slow} slow fallbacks = {100.0 * total_slow / total_insns:.2f}%, {total_inlined_leaves} inlined leaves from {len(tiny_leaves)} helpers), '
           f'{len(files)} .S files ({len(hot_file_idxs)} hot, {len(files) - len(hot_file_idxs)} cold), {changed} changed')
 
 

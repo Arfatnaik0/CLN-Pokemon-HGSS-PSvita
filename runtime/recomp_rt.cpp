@@ -31,11 +31,11 @@ u32 rc_frame = 1;
 u32 rc_section_last_frame[512];
 RcChunkFn rc_bios_irq_fn = nullptr;
 
-// Direct AOT ARMv7 ASM 2-way set-associative fast-cache (4096 sets x 2 ways = 64 KB, 16B/set).
-// Fits inside Vita's 512 KB shared L2 cache instead of evicting hot ARMv7 instructions.
+// Direct AOT ARMv7 ASM 4-way set-associative fast-cache (4096 sets x 4 ways = 128 KB, 32B/set = 1 L1/L2 cache line).
+// Eliminates Goldenrod 2-way conflict misses (indMiss 31-47/f) with zero extra cache-line touches on hit.
 constexpr u32 kRcAsmFastCacheSets = 4096u;
 constexpr u32 kRcAsmFastCacheSetMask = kRcAsmFastCacheSets - 1u;
-struct RcAsmFastSet { u32 key0; void* pc0; u32 key1; void* pc1; };
+struct RcAsmFastSet { u32 key0; void* pc0; u32 key1; void* pc1; u32 key2; void* pc2; u32 key3; void* pc3; };
 extern "C" {
 u32 rc_asm_flat_ok = 0;
 u32 rc_asm_allow_cache = 0;
@@ -156,6 +156,8 @@ inline void ClearEphemeralFastCache()
         {
             rc_asm_fast_cache[s].key0 = 0;
             rc_asm_fast_cache[s].key1 = 0;
+            rc_asm_fast_cache[s].key2 = 0;
+            rc_asm_fast_cache[s].key3 = 0;
         }
         rc_asm_ephemeral_mark[s] = 0;
     }
@@ -377,6 +379,8 @@ void InvalidateChunkChains(u32 id)
         auto& set = rc_asm_fast_cache[((key >> 1) ^ (key >> 13)) & kRcAsmFastCacheSetMask];
         if (set.key0 == key) set.key0 = 0;
         if (set.key1 == key) set.key1 = 0;
+        if (set.key2 == key) set.key2 = 0;
+        if (set.key3 == key) set.key3 = 0;
     }
 }
 
@@ -1418,6 +1422,18 @@ extern "C" void* rc_asm_resolve_pc(ARMv5* cpu, u32 target_thumb)
         else       cpu->CPSR &= ~0x20u;
         return set.pc1;
     }
+    if (set.key2 == key)
+    {
+        if (thumb) cpu->CPSR |= 0x20u;
+        else       cpu->CPSR &= ~0x20u;
+        return set.pc2;
+    }
+    if (set.key3 == key)
+    {
+        if (thumb) cpu->CPSR |= 0x20u;
+        else       cpu->CPSR &= ~0x20u;
+        return set.pc3;
+    }
 
     u32 id = 0;
     const u32 lowOff = addr - kLowBase;
@@ -1498,8 +1514,12 @@ extern "C" void* rc_asm_resolve_pc(ARMv5* cpu, u32 target_thumb)
 
     if (set.key0 != key && set.key0 != 0)
     {
+        set.key3 = set.key2;
+        set.pc3  = set.pc2;
+        set.key2 = set.key1;
+        set.pc2  = set.pc1;
         set.key1 = set.key0;
-        set.pc1 = set.pc0;
+        set.pc1  = set.pc0;
     }
     set.key0 = key;
     set.pc0 = host_pc;

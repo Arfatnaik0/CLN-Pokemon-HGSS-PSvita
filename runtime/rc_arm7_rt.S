@@ -54,6 +54,8 @@
     .equ NDS_OFF_IME0_LO,   0x264
     .equ NDS_OFF_DMA3_SRC,  0x01ED5D44
     .equ NDS_OFF_MATH_BASE, 0x01ED6448
+    .equ NDS_OFF_VCOUNT,    0x01AFDBE4
+    .equ NDS_OFF_DISPSTAT0, 0x01AFDBE8
 
     .extern rc_asm_flat_ok
     .extern rc_asm_allow_cache
@@ -98,6 +100,9 @@
     .extern rc_async_g3d_active
     .extern rc_async_g3d_irqmode
     .extern rc_async_g3d_fast_gxstat
+    .extern rc_hle_c_gxi_burst_prefix
+    .extern rc_hle_c_dma_set_params
+    .extern rc_hle_c_dma_set_params_wait
     .extern rc_msr_op
     .extern _ZN7melonDS14ARMInterpreter5A_SWPEPNS_3ARME
     .extern _ZN7melonDS14ARMInterpreter6A_SWPBEPNS_3ARME
@@ -219,14 +224,22 @@ rc_asm_dispatch_entry:
     ubfx    r3, r3, #1, #12         @ set = ((key >> 1) ^ (key >> 13)) & 0x0FFF
     movw    r11, #:lower16:rc_asm_fast_cache
     movt    r11, #:upper16:rc_asm_fast_cache
-    add     r11, r11, r3, lsl #4    @ 16 bytes per 2-way set
+    add     r11, r11, r3, lsl #5    @ 32 bytes per 4-way set (1 Cortex-A9 cache line)
     ldr     r12, [r11, #0]
     cmp     r12, #0
     beq     .L_ent_store0
     cmp     r12, r4
     beq     .L_ent_store0
-    ldr     r6, [r11, #4]
-    str     r12, [r11, #8]          @ demote old way 0 -> way 1
+    ldr     r6, [r11, #16]          @ demote way 2 -> way 3
+    str     r6, [r11, #24]
+    ldr     r6, [r11, #20]
+    str     r6, [r11, #28]
+    ldr     r6, [r11, #8]           @ demote way 1 -> way 2
+    str     r6, [r11, #16]
+    ldr     r6, [r11, #12]
+    str     r6, [r11, #20]
+    ldr     r6, [r11, #4]           @ demote way 0 -> way 1
+    str     r12, [r11, #8]
     str     r6, [r11, #12]
 .L_ent_store0:
     str     r4, [r11, #0]
@@ -303,14 +316,22 @@ rc_asm_indirect:
     ubfx    r11, r11, #1, #12
     movw    lr, #:lower16:rc_asm_fast_cache
     movt    lr, #:upper16:rc_asm_fast_cache
-    add     lr, lr, r11, lsl #4
+    add     lr, lr, r11, lsl #5
     ldr     r11, [lr, #0]
     cmp     r11, r12
     beq     .L_ind_hit
     ldr     r11, [lr, #8]
     cmp     r11, r12
+    addeq   lr, lr, #8
+    beq     .L_ind_hit
+    ldr     r11, [lr, #16]
+    cmp     r11, r12
+    addeq   lr, lr, #16
+    beq     .L_ind_hit
+    ldr     r11, [lr, #24]
+    cmp     r11, r12
     bne     .L_ind_miss
-    add     lr, lr, #8
+    add     lr, lr, #24
 .L_ind_hit:
     @ Cache hit! Update CPSR.T (bit 5) only when mode changed, hoist target load, restore APSR, branch!
     ldr     r11, [r9, #OFF_CPSR]
@@ -372,14 +393,22 @@ rc_asm_indirect_nof:
     ubfx    r11, r11, #1, #12
     movw    lr, #:lower16:rc_asm_fast_cache
     movt    lr, #:upper16:rc_asm_fast_cache
-    add     lr, lr, r11, lsl #4
+    add     lr, lr, r11, lsl #5
     ldr     r11, [lr, #0]
     cmp     r11, r12
     beq     .L_ind_nof_hit
     ldr     r11, [lr, #8]
     cmp     r11, r12
+    addeq   lr, lr, #8
+    beq     .L_ind_nof_hit
+    ldr     r11, [lr, #16]
+    cmp     r11, r12
+    addeq   lr, lr, #16
+    beq     .L_ind_nof_hit
+    ldr     r11, [lr, #24]
+    cmp     r11, r12
     bne     .L_ind_nof_miss
-    add     lr, lr, #8
+    add     lr, lr, #24
 .L_ind_nof_hit:
     ldr     r11, [r9, #OFF_CPSR]
     eor     r12, r11, r12, lsl #5
@@ -572,7 +601,7 @@ rc_asm_hle_s32_div:
     bxle    lr
     cmp     r1, #0
     bxeq    lr
-    asm_hle_check_stop_exit 0x020F2998
+    asm_hle_check_stop
     cmn     r1, #1
     bne     1f
     cmp     r0, #0x80000000
@@ -600,7 +629,7 @@ rc_asm_hle_s32_div:
 rc_asm_hle_uldiv:
     orrs    r12, r2, r3
     bxeq    lr
-    asm_hle_check_stop_exit 0x020F2900
+    asm_hle_check_stop
     orrs    r12, r1, r3
     bne     .L_uldiv_64
     cmp     r8, #44
@@ -637,7 +666,7 @@ rc_asm_hle_uldiv:
 rc_asm_hle_ulmod:
     orrs    r12, r2, r3
     bxeq    lr
-    asm_hle_check_stop_exit 0x020F290C
+    asm_hle_check_stop
     orrs    r12, r1, r3
     bne     .L_ulmod_64
     cmp     r8, #44
@@ -871,7 +900,7 @@ rc_asm_hle_MI_CpuFill16:
     .global rc_asm_hle_MI_CpuFill16_Loop
     .align 2
 rc_asm_hle_MI_CpuFill16_Loop:
-    asm_hle_check_stop_exit 0x020D4794
+    asm_hle_check_stop
     cmp     r3, #0
     bxlt    lr
     cmp     r3, r2
@@ -1022,7 +1051,7 @@ rc_asm_hle_MI_CpuCopy16:
     .global rc_asm_hle_MI_CpuCopy16_Loop
     .align 2
 rc_asm_hle_MI_CpuCopy16_Loop:
-    asm_hle_check_stop_exit 0x020D47BC
+    asm_hle_check_stop
     ldr     r12, [r9, #OFF_R12]     @ cur_off = guest ip
     cmp     r12, #0
     bxlt    lr
@@ -1189,7 +1218,7 @@ rc_asm_hle_MI_CpuFill32:
     .global rc_asm_hle_MI_CpuFill32_Loop
     .align 2
 rc_asm_hle_MI_CpuFill32_Loop:
-    asm_hle_check_stop_exit 0x020D47F0
+    asm_hle_check_stop
     ldr     r12, [r9, #OFF_R12]     @ end_dst
     cmp     r1, r12
     bge     .L_f32_lp_done
@@ -1335,7 +1364,7 @@ rc_asm_hle_MI_CpuCopy32:
     .global rc_asm_hle_MI_CpuCopy32_Loop
     .align 2
 rc_asm_hle_MI_CpuCopy32_Loop:
-    asm_hle_check_stop_exit 0x020D480C
+    asm_hle_check_stop
     ldr     r12, [r9, #OFF_R12]     @ end_dst
     cmp     r1, r12
     bge     .L_c32_lp_done
@@ -2515,7 +2544,7 @@ rc_asm_hle_MI_CpuCopyFast:
     .global rc_asm_hle_CalcMonChecksum
     .align 2
 rc_asm_hle_CalcMonChecksum:
-    asm_hle_check_stop_exit 0x0201FF29
+    asm_hle_check_stop
     cmp     r1, #0
     beq     .L_cmc_zero
     cmp     r1, #0x4000
@@ -2584,7 +2613,7 @@ rc_asm_hle_CalcMonChecksum:
     .global rc_asm_hle_CryptMonData
     .align 2
 rc_asm_hle_CryptMonData:
-    asm_hle_check_stop_exit 0x0201FF45
+    asm_hle_check_stop
     tst     r0, #1
     bxne    lr
     lsrs    r11, r1, #1             @ count = len >> 1
@@ -2672,7 +2701,7 @@ rc_asm_hle_CryptMonData:
     .global rc_asm_hle_LCRNG_Next
     .align 2
 rc_asm_hle_LCRNG_Next:
-    asm_hle_check_stop_exit 0x0201FF79
+    asm_hle_check_stop
     cmp     r8, #28
     bxle    lr
     tst     r0, #3
@@ -2710,7 +2739,7 @@ rc_asm_hle_LCRNG_Next:
     .global rc_asm_hle_NNS_G2dMtxConcat32
     .align 2
 rc_asm_hle_NNS_G2dMtxConcat32:
-    asm_hle_check_stop_exit 0x020BAB58
+    asm_hle_check_stop
     cmp     r8, #118
     bxle    lr
     orr     r12, r0, r1
@@ -2844,6 +2873,79 @@ rc_asm_hle_OS_GetIrqFunction:
 .L_gif_none:
     mov     r0, #0
     sub     r8, r8, #70
+    ldr     r12, [r9, #OFF_R14]
+    b       rc_asm_indirect_nof
+
+// ============================================================================
+// Pass 28 Pure-ASM HLEs:
+//   - rc_asm_hle_GXi_DmaCopy32Async_ISR (0x020D45A0): burst-drains multi-chunk
+//     GXFIFO prefix into Core 1 AsyncGeomState ring, then falls through to
+//     guest code for the single final <= 472-byte DMA + completion callback.
+//   - rc_asm_hle_MIi_DmaSetParams (0x01FF8448, ITCM, address-independent)
+//   - rc_asm_hle_MIi_DmaSetParams_wait (0x01FF8488, ITCM, address-independent)
+// ============================================================================
+    .global rc_asm_hle_GXi_DmaCopy32Async_ISR
+    .align 2
+rc_asm_hle_GXi_DmaCopy32Async_ISR:
+    movw    r11, #:lower16:rc_async_g3d_active
+    movt    r11, #:upper16:rc_async_g3d_active
+    ldr     r11, [r11]
+    tst     r11, #1
+    bxeq    lr
+    movw    r11, #0x1A20
+    movt    r11, #0x001E
+    add     r11, r10, r11           @ MainRAM + 0x1E1A20 (GXi_DmaCopy32Async state)
+    ldr     r12, [r11, #12]         @ rem
+    cmp     r12, #472
+    bxls    lr                      @ <= 472 bytes: run final chunk normally
+    push    {r0-r3, r12, lr}        @ 24 bytes (8-byte aligned), preserves all guest regs
+    str     r8, [r9, #OFF_RC_LEFT]
+    mov     r0, r9
+    blx     rc_hle_c_gxi_burst_prefix
+    ldr     r8, [r9, #OFF_RC_LEFT]
+    pop     {r0-r3, r12, pc}        @ fall through into 0x020D45A0 for final <= 472B chunk
+
+    .global rc_asm_hle_MIi_DmaSetParams
+    .align 2
+rc_asm_hle_MIi_DmaSetParams:
+    asm_hle_check_stop
+    cmp     r8, #40
+    bxle    lr
+    cmp     r0, #3
+    bxhi    lr
+    str     r8, [r9, #OFF_RC_LEFT]
+    sub     sp, sp, #8              @ keep sp 8-byte aligned; [sp,#0] = 5th arg (cnt)
+    str     r3, [sp, #0]
+    mov     r3, r2                  @ dst
+    mov     r2, r1                  @ src
+    mov     r1, r0                  @ ch
+    mov     r0, r9                  @ cpu
+    blx     rc_hle_c_dma_set_params
+    add     sp, sp, #8
+    ldr     r8, [r9, #OFF_RC_LEFT]
+    sub     r8, r8, #28
+    ldr     r12, [r9, #OFF_R14]
+    b       rc_asm_indirect_nof
+
+    .global rc_asm_hle_MIi_DmaSetParams_wait
+    .align 2
+rc_asm_hle_MIi_DmaSetParams_wait:
+    asm_hle_check_stop
+    cmp     r8, #44
+    bxle    lr
+    cmp     r0, #3
+    bxhi    lr
+    str     r8, [r9, #OFF_RC_LEFT]
+    sub     sp, sp, #8
+    str     r3, [sp, #0]
+    mov     r3, r2                  @ dst
+    mov     r2, r1                  @ src
+    mov     r1, r0                  @ ch
+    mov     r0, r9                  @ cpu
+    blx     rc_hle_c_dma_set_params_wait
+    add     sp, sp, #8
+    ldr     r8, [r9, #OFF_RC_LEFT]
+    sub     r8, r8, #32
     ldr     r12, [r9, #OFF_R14]
     b       rc_asm_indirect_nof
 
@@ -3557,7 +3659,7 @@ rc_asm_skipcard:
     sub     r8, r8, #8
     b       7b
 11: cmp     r11, #0x600
-    bne     1f
+    bne     12f
     movw    r11, #:lower16:rc_async_g3d_fast_gxstat
     movt    r11, #:upper16:rc_async_g3d_fast_gxstat
     ldr     r11, [r11]
@@ -3566,10 +3668,26 @@ rc_asm_skipcard:
     mov     r12, r11
     sub     r8, r8, #8
     b       7b
+12: cmp     r11, #4                 @ 0x04000004: DispStat[0] | (VCount << 16)
+    bne     1f
+    ldr     r12, [r9, #OFF_NDS]
+    movw    r11, #(NDS_OFF_VCOUNT & 0xFFFF)
+    movt    r11, #(NDS_OFF_VCOUNT >> 16)
+    add     r11, r12, r11
+    ldrh    r12, [r11, #4]          @ GPU.DispStat[0]
+    ldrh    r11, [r11, #0]          @ GPU.VCount
+    orr     r12, r12, r11, lsl #16
+    sub     r8, r8, #8
+    b       7b
     .elseif \size_bits == 16
-    @ Pure-ASM fast 16-bit IO read for IME (0x04000208) — ~416/f in HeartGold!
+    @ Pure-ASM fast 16-bit IO reads for DISPSTAT (0x04000004), VCOUNT (0x04000006),
+    @ and IME (0x04000208) — avoids full C++ register spills on hot polling!
     @ rc_asm_flat_ok guarantees PU_Map[0x04000] RW uncached & MemTimings[0x04000][1] == 8.
     sub     r11, r12, #0x04000000
+    cmp     r11, #4
+    beq     13f
+    cmp     r11, #6
+    beq     14f
     sub     r11, r11, #0x208
     cmp     r11, #1
     bhi     1f
@@ -3577,6 +3695,26 @@ rc_asm_skipcard:
     add     r12, r12, #NDS_OFF_IME0_HI
     add     r12, r12, #NDS_OFF_IME0_LO
     ldr     r12, [r12, #0]          @ IME[0] is 0 or 1 (identical for ldrh & ldrsh)
+    sub     r8, r8, #8
+    b       7b
+13: ldr     r12, [r9, #OFF_NDS]
+    movw    r11, #(NDS_OFF_DISPSTAT0 & 0xFFFF)
+    movt    r11, #(NDS_OFF_DISPSTAT0 >> 16)
+    .if \is_signed
+    ldrsh   r12, [r12, r11]
+    .else
+    ldrh    r12, [r12, r11]
+    .endif
+    sub     r8, r8, #8
+    b       7b
+14: ldr     r12, [r9, #OFF_NDS]
+    movw    r11, #(NDS_OFF_VCOUNT & 0xFFFF)
+    movt    r11, #(NDS_OFF_VCOUNT >> 16)
+    .if \is_signed
+    ldrsh   r12, [r12, r11]
+    .else
+    ldrh    r12, [r12, r11]
+    .endif
     sub     r8, r8, #8
     b       7b
     .endif

@@ -220,6 +220,13 @@ void PinHelperThread(int role)
         configure_thread("3D w2", self, SCE_KERNEL_CPU_MASK_USER_2, 108);
         return;
     }
+    if (role == 9)
+    {
+        // Async BattleWide side-strip renderer on Core 1 (prio 93: below SPU=86, 3D=89, 2D B=90,
+        // 3D geom=91) — overlaps battle widening with Core 2 pickScene & VSync presentation!
+        configure_thread("battle wide", self, SCE_KERNEL_CPU_MASK_USER_1, 93);
+        return;
+    }
     if (role == 5)
     {
         // Async SPU decode/mix/blip worker (~0.8 ms/frame): run at high priority (86) across

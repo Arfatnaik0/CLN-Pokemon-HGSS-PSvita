@@ -13,12 +13,19 @@
 #include <cstdint>
 #include <cstring>
 #include <vector>
+#if defined(__vita__)
+#include <psp2/kernel/threadmgr.h>
+#include <pthread.h>
+#endif
 #if defined(__vita__) && defined(__ARM_NEON)
 #include <arm_neon.h>
 #endif
 #include "NDS.h"
 #include "GPU2D_Soft.h"
 #include "merged.h"
+#if defined(__vita__)
+extern void SsrHelperThreadStart(int role);
+#endif
 
 class BattleWide
 {
@@ -125,6 +132,9 @@ public:
     // must then not be called); the capture stays valid until the next Grab.
     bool Grab(melonDS::NDS& nds, const ScreenImage& top, int extend, const WideImage* world, float viewWidth, int unitNum, bool keep, bool sharePixels = false)
     {
+#ifdef __vita__
+        JoinOnly();
+#endif
         using namespace melonDS;
         Capture& C = Cap;
         GrabFrame.store(nds.NumFrames, std::memory_order_relaxed);
@@ -431,9 +441,9 @@ public:
         const WideImage* world = C.world.pixels ? &C.world : nullptr;
         const int outW = 256 + 2 * extend;
 
-#ifndef __vita__
         // Exact frame memoization: skip full CPU battle widening when battle inputs are unchanged
-        // and no glide/ghost animation is in progress (e.g., idle command/move selection frames).
+        // and no glide/ghost animation is in progress (e.g., idle command/move selection frames
+        // and 30 Hz duplicate battle frames). Uses NEON word hashing on Vita (~0.08 ms).
         {
             const bool stableAnim = (Glide >= 1.0f) && !Ghosts[0].moving && !Ghosts[1].moving && !Ghosts[0].seen && !Ghosts[1].seen && !world;
             if (stableAnim && Pixels.size() == (size_t)outW * 192 && LastOutW == outW)
@@ -442,6 +452,34 @@ public:
                 auto mix64 = [&](uint64_t v) { h ^= v; h *= 0x100000001b3ull; };
                 auto mixBytes = [&](const void* source, size_t size) {
                     const auto* bytes = static_cast<const uint8_t*>(source);
+#if defined(__vita__) && defined(__ARM_NEON)
+                    if (((uintptr_t)bytes & 3u) == 0 && size >= 32)
+                    {
+                        const uint32_t* w = reinterpret_cast<const uint32_t*>(bytes);
+                        const size_t n = size >> 2;
+                        uint32x4_t v0 = vdupq_n_u32((uint32_t)h ^ 0x9E3779B9u);
+                        uint32x4_t v1 = vdupq_n_u32((uint32_t)(h >> 32) ^ 0x85EBCA6Bu);
+                        size_t i = 0;
+                        for (; i + 8 <= n; i += 8)
+                        {
+                            v0 = vaddq_u32(veorq_u32(v0, vld1q_u32(w + i)), v1);
+                            v1 = veorq_u32(v1, vaddq_u32(vld1q_u32(w + i + 4), vshlq_n_u32(v0, 7)));
+                            v0 = veorq_u32(v0, vshrq_n_u32(v1, 13));
+                        }
+                        v0 = veorq_u32(v0, vaddq_u32(v1, vshlq_n_u32(v1, 11)));
+                        mix64(((uint64_t)vgetq_lane_u32(v0, 0) << 32) | vgetq_lane_u32(v0, 1));
+                        mix64(((uint64_t)vgetq_lane_u32(v0, 2) << 32) | vgetq_lane_u32(v0, 3));
+                        for (; i < n; i++) mix64(w[i]);
+                        const size_t remOff = n << 2;
+                        if (remOff < size)
+                        {
+                            uint64_t tail = 0;
+                            memcpy(&tail, bytes + remOff, size - remOff);
+                            mix64(tail);
+                        }
+                        return;
+                    }
+#endif
                     for (size_t i = 0; i < size; i += sizeof(uint64_t))
                     {
                         uint64_t word = 0;
@@ -451,6 +489,10 @@ public:
                 };
                 mix64(((uint64_t)dispcnt << 32) | ((uint64_t)shown << 16) | ((uint64_t)windowLayers << 8) | layerMask);
                 mix64(((uint64_t)C.bgWriteSeq << 32) | (uint32_t)unitNum);
+#ifdef __vita__
+                mix64(((uint64_t)C.bgContentVersion << 32) | C.bgVramSeq);
+                mix64(C.objVramMask);
+#endif
                 mixBytes(C.bgcnt, sizeof(C.bgcnt));
                 mixBytes(top.pixels, 256 * 192 * sizeof(uint32_t));
                 mixBytes(top.flags, 256 * 192);
@@ -480,8 +522,6 @@ public:
             }
             LastOutW = outW;
         }
-
-#endif
         auto vram16 = [&](u32 a) -> u16 { return C.Bg16(a); };
         auto vram8 = [&](u32 a) -> u8 { return C.Bg8(a); };
         const u8* palSnap = C.pal;
@@ -2003,6 +2043,9 @@ public:
     // Between battles: the next one opens with the wild Pokémon in its place on the screen.
     void Reset()
     {
+#ifdef __vita__
+        JoinOnly();
+#endif
         Glide = 0;
         Calls = 0;
         Counted = false;
@@ -2102,9 +2145,91 @@ private:
     uint8_t CachedHpRows[192] = {};
     int16_t CachedHpX0[192][2], CachedHpX1[192][2];
 public:
+    ~BattleWide()
+    {
+        ShutdownAsync();
+    }
+    void KickAsync()
+    {
+        if (AsyncPending) JoinOnly();
+        if (!EnsureAsyncWorker()) return;
+        AsyncPending = true;
+        sceKernelSignalSema(AsyncWorkSema, 1);
+    }
+    bool JoinAsync(WideImage& out)
+    {
+        if (!AsyncPending) return false;
+        JoinOnly();
+        out = AsyncOut;
+        return true;
+    }
+    void JoinOnly()
+    {
+        if (!AsyncPending) return;
+        sceKernelWaitSema(AsyncDoneSema, 1, nullptr);
+        AsyncPending = false;
+    }
     const uint8_t* CenterHpMaskPtr() const { return (CachedEdgeHp && CenterHpMask.size() == 256 * 192) ? CenterHpMask.data() : nullptr; }
     const uint8_t* ObjPrioPtr() const { return Cap.objPrio; }
 private:
+    bool EnsureAsyncWorker()
+    {
+        if (AsyncStarted) return true;
+        AsyncWorkSema = sceKernelCreateSema("bw-work", 0, 0, 1, nullptr);
+        AsyncDoneSema = sceKernelCreateSema("bw-done", 0, 0, 1, nullptr);
+        if (AsyncWorkSema < 0 || AsyncDoneSema < 0)
+        {
+            if (AsyncWorkSema >= 0) { sceKernelDeleteSema(AsyncWorkSema); AsyncWorkSema = -1; }
+            if (AsyncDoneSema >= 0) { sceKernelDeleteSema(AsyncDoneSema); AsyncDoneSema = -1; }
+            return false;
+        }
+        AsyncQuit.store(false, std::memory_order_relaxed);
+        pthread_attr_t attr;
+        pthread_attr_init(&attr);
+        pthread_attr_setstacksize(&attr, 256 * 1024);
+        const int rc = pthread_create(&AsyncThread, &attr, AsyncWorkerEntry, this);
+        pthread_attr_destroy(&attr);
+        if (rc != 0)
+        {
+            sceKernelDeleteSema(AsyncWorkSema);
+            sceKernelDeleteSema(AsyncDoneSema);
+            AsyncWorkSema = AsyncDoneSema = -1;
+            return false;
+        }
+        AsyncStarted = true;
+        return true;
+    }
+    void ShutdownAsync()
+    {
+        if (!AsyncStarted) return;
+        JoinOnly();
+        AsyncQuit.store(true, std::memory_order_release);
+        sceKernelSignalSema(AsyncWorkSema, 1);
+        pthread_join(AsyncThread, nullptr);
+        sceKernelDeleteSema(AsyncWorkSema);
+        sceKernelDeleteSema(AsyncDoneSema);
+        AsyncWorkSema = AsyncDoneSema = -1;
+        AsyncStarted = false;
+    }
+    static void* AsyncWorkerEntry(void* arg)
+    {
+        auto* self = static_cast<BattleWide*>(arg);
+        SsrHelperThreadStart(9);
+        for (;;)
+        {
+            sceKernelWaitSema(self->AsyncWorkSema, 1, nullptr);
+            if (self->AsyncQuit.load(std::memory_order_acquire)) break;
+            self->Render(self->AsyncOut);
+            sceKernelSignalSema(self->AsyncDoneSema, 1);
+        }
+        return nullptr;
+    }
+    bool AsyncStarted = false;
+    bool AsyncPending = false;
+    std::atomic<bool> AsyncQuit{false};
+    SceUID AsyncWorkSema = -1, AsyncDoneSema = -1;
+    pthread_t AsyncThread = {};
+    WideImage AsyncOut;
 #endif
     std::vector<int> Stack;
 };

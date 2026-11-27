@@ -1495,8 +1495,11 @@ template <class B> static auto BattleRender(B& bw, WideImage& out, int) -> declt
     const uint8_t savedBg0Prio = out.vitaGLBg0Prio;
     const uint8_t savedFgBgMask = out.vitaGLFgBgMask;
     const uint8_t* savedObjPrio = out.vitaGLObjPrio;
-#endif
+    if (!bw.JoinAsync(out))
+        bw.Render(out);
+#else
     bw.Render(out);
+#endif
 #ifdef __vita__
     if (savedVitaGL && savedLayered)
     {
@@ -9142,6 +9145,12 @@ int main(int argc, char** argv)
         if (!aheadRendered)
         {
             j.KeepLater(); // (not yet made when no frame has run since, as while paused)
+            if (j.battleRender)
+            {
+                BattleRender(battleWide, j.wide, 0);
+                j.battleRender = false;
+                j.KeepWide();
+            }
             renderFrame(j);
         }
         presentFrame(j, false);
@@ -9155,13 +9164,11 @@ int main(int argc, char** argv)
         if (t > nextTick && t - nextTick > ft / 4) nextTick = t - ft / 4;
         return true;
     };
+#ifndef __vita__
     // Draws the oldest waiting picture ahead of its time, so that only handing it over is left
     // for then (drawing it took 4-8 ms, and frames reached the screen that much unevenly).
     auto renderAhead = [&]() {
         if (!aheadCount || aheadRendered) return;
-#ifdef __vita__
-        if (vitaWaitingFirstVisual.load(std::memory_order_acquire)) return;
-#endif
         DrawJob& j = aheadJobs[aheadHead];
         if (j.keepLater || j.battleRender) return; // (still to be finished once the next frame runs)
         renderFrame(j);
@@ -9171,6 +9178,7 @@ int main(int argc, char** argv)
         const uint64_t t = SDL_GetPerformanceCounter();
         return t < nextTick ? (double)(nextTick - t) / perfFreq : 0.0;
     };
+#endif
 
     while (running && !Host::StopRequested)
     {
@@ -11246,6 +11254,9 @@ int main(int argc, char** argv)
                         scene.wide = true;
                         battleRenderLater = true;
 #ifdef __vita__
+                        // Kick Core 1 async BattleWide worker immediately so widening overlaps
+                        // Core 2 scene finish + VSync presentation (0.00 ms Core 2 battle render!).
+                        battleWide.KickAsync();
                         if (battleGpu3d && tu == 0 && wideFrames >= 1 && melonDS::Wide.FrontVitaGL && sceneGpuAllowed(true))
                             attachLayeredVitaGL(wideImage, -1);
 #endif
@@ -11774,44 +11785,16 @@ int main(int argc, char** argv)
             {
 #ifdef __vita__
                 // Pass 28: Vita VSync-native 2-slot ahead queue.
-                // Kick Core 0 FIRST so it never sleeps idle after a light (~7.5 ms) frame waiting
-                // for Core 2's hardware VSync; present the already-rendered oldest frame on VSync,
-                // then KeepLater + render the next queued frame in parallel while Core 0 runs Frame N.
-                emuThread.Kick();
-                if (aheadCount >= 2)
-                {
-                    DrawJob& oldest = aheadJobs[aheadHead];
-                    if (handleVitaFirstVisual(oldest))
-                    {
-                        aheadRendered = false;
-                        oldest.valid = false;
-                        aheadHead = (aheadHead + 1) % 3;
-                        aheadCount--;
-                    }
-                    else
-                    {
-                        if (!aheadRendered)
-                        {
-                            oldest.KeepLater(!vitaWaitingFirstVisual.load(std::memory_order_acquire));
-                            if (oldest.battleRender)
-                            {
-                                BattleRender(battleWide, oldest.wide, 0);
-                                oldest.battleRender = false;
-                                oldest.KeepWide();
-                            }
-                            renderFrame(oldest);
-                        }
-                        presentFrame(oldest, false);
-                        aheadRendered = false;
-                        oldest.valid = false;
-                        aheadHead = (aheadHead + 1) % 3;
-                        aheadCount--;
-                    }
-                }
-                if (aheadCount)
+                // On 1x speed, Core 0 only writes to !FrontBuffer during Frame K, so nj's
+                // FrontBuffer pixels stay immutable while we KeepLater right after Kick.
+                // Rendering oldest BEFORE hardware VSync overlaps Core 2 rendering with Core 0
+                // emulation and lets Core 0 start the next frame immediately on VSync return
+                // (absorbing 30 Hz Goldenrod heavy/light cycles with zero Core 0 idle stalls).
+                const bool skipSubCopy = !vitaWaitingFirstVisual.load(std::memory_order_acquire);
+                if (speed > 1 && aheadCount)
                 {
                     DrawJob& nj = aheadJobs[(aheadHead + aheadCount - 1) % 3];
-                    nj.KeepLater(!vitaWaitingFirstVisual.load(std::memory_order_acquire));
+                    nj.KeepLater(skipSubCopy);
                     if (nj.battleRender)
                     {
                         BattleRender(battleWide, nj.wide, 0);
@@ -11819,13 +11802,40 @@ int main(int argc, char** argv)
                         nj.KeepWide();
                     }
                 }
-                if (aheadCount >= 1 && !aheadRendered && !vitaWaitingFirstVisual.load(std::memory_order_acquire))
+                emuThread.Kick();
+                if (speed == 1 && aheadCount)
                 {
-                    DrawJob& next = aheadJobs[aheadHead];
-                    if (!next.keepLater && !next.battleRender)
+                    DrawJob& nj = aheadJobs[(aheadHead + aheadCount - 1) % 3];
+                    nj.KeepLater(skipSubCopy);
+                }
+                if (aheadCount >= 2)
+                {
+                    DrawJob& oldest = aheadJobs[aheadHead];
+                    if (!handleVitaFirstVisual(oldest))
                     {
-                        renderFrame(next);
-                        aheadRendered = true;
+                        if (oldest.keepLater) oldest.KeepLater(skipSubCopy);
+                        if (oldest.battleRender)
+                        {
+                            BattleRender(battleWide, oldest.wide, 0);
+                            oldest.battleRender = false;
+                            oldest.KeepWide();
+                        }
+                        if (!aheadRendered) renderFrame(oldest);
+                        presentFrame(oldest, false);
+                    }
+                    aheadRendered = false;
+                    oldest.valid = false;
+                    aheadHead = (aheadHead + 1) % 3;
+                    aheadCount--;
+                }
+                if (aheadCount)
+                {
+                    DrawJob& nj = aheadJobs[(aheadHead + aheadCount - 1) % 3];
+                    if (nj.battleRender)
+                    {
+                        BattleRender(battleWide, nj.wide, 0);
+                        nj.battleRender = false;
+                        nj.KeepWide();
                     }
                 }
                 emuThread.Wait();

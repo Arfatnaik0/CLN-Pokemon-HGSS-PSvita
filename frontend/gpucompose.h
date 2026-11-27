@@ -983,7 +983,7 @@ private:
             const auto t0 = std::chrono::steady_clock::now();
             if (wide.placed)
             {
-                SDL_UpdateTexture(tex, nullptr, wide.pixels, wide.w * 4);
+                WriteTex2D(tex, wide.pixels, wide.w, wide.h, wide.w);
             }
             else
             {
@@ -1563,9 +1563,54 @@ private:
         }
         if (visY1 < visY0) return;
 
-        const int bandY0 = nearest ? visY0 : std::max(0, visY0 - 1);
-        const int bandY1 = nearest ? visY1 : std::min(sh - 1, visY1 + 1);
-        const int bandH = bandY1 - bandY0 + 1;
+        // Pass 28: Split foreground rows into up to 4 disjoint Y-bands (coalescing gaps <= 4 rows)
+        // so Battle HP bars (top) and dialogue box (bottom) do NOT lock/zero/upload/blend ~90 empty
+        // transparent middle rows in CDRAM & SGX543MP4+ every animated frame (-55..65% traffic!).
+        struct YBand { int y0, y1; };
+        YBand bands[4];
+        int numBands = 0;
+        {
+            int cur0 = -1, cur1 = -1;
+            for (int y = visY0; y <= visY1; y++)
+            {
+                if (y < 256 && !rowHasFg[y]) continue;
+                if (cur0 < 0)
+                {
+                    cur0 = cur1 = y;
+                }
+                else if (y - cur1 <= 5)
+                {
+                    cur1 = y;
+                }
+                else if (numBands < 3)
+                {
+                    bands[numBands++] = { cur0, cur1 };
+                    cur0 = cur1 = y;
+                }
+                else
+                {
+                    cur1 = y;
+                }
+            }
+            if (cur0 >= 0) bands[numBands++] = { cur0, cur1 };
+        }
+        if (!nearest)
+        {
+            for (int b = 0; b < numBands; b++)
+            {
+                bands[b].y0 = std::max(0, bands[b].y0 - 1);
+                bands[b].y1 = std::min(sh - 1, bands[b].y1 + 1);
+            }
+            int merged = 0;
+            for (int b = 0; b < numBands; b++)
+            {
+                if (merged > 0 && bands[b].y0 <= bands[merged - 1].y1 + 1)
+                    bands[merged - 1].y1 = std::max(bands[merged - 1].y1, bands[b].y1);
+                else
+                    bands[merged++] = bands[b];
+            }
+            numBands = merged;
+        }
 
         uint64_t sig = 0xcbf29ce484222325ull;
         auto mix = [&](uint64_t x) { sig ^= x; sig *= 0x100000001b3ull; };
@@ -1573,20 +1618,24 @@ private:
         mix(((uint64_t)(uint32_t)visY0 << 32) | (uint32_t)visY1);
         mix(((uint64_t)bg0Prio << 8) | fgBgMask | (nearest ? 0x10000ull : 0ull) | (checkHp ? 0x20000ull : 0ull));
         // Only hash rows that actually contain foreground pixels (skips empty middle rows in battles).
-        for (int y = visY0; y <= visY1; y++)
+        for (int b = 0; b < numBands; b++)
         {
-            if (y < 256 && !rowHasFg[y]) { mix((uint64_t)(uint32_t)y ^ 0xA5A5u); continue; }
-            const int rowBase = (sy + y) * 256 + sx;
-            sig = HashWords32(pxSrc + (size_t)(sy + y) * pxStride + sx, sw, sig);
-            if (((uintptr_t)(flags + rowBase) & 3u) == 0 && (sw & 3) == 0)
+            mix(((uint64_t)(uint32_t)bands[b].y0 << 32) | (uint32_t)bands[b].y1);
+            for (int y = bands[b].y0; y <= bands[b].y1; y++)
             {
-                sig = HashWords32(reinterpret_cast<const uint32_t*>(flags + rowBase), sw >> 2, sig);
-                if (checkObj) sig = HashWords32(reinterpret_cast<const uint32_t*>(objPrio + rowBase), sw >> 2, sig);
-                if (checkHp) sig = HashWords32(reinterpret_cast<const uint32_t*>(battleHpMask + rowBase), sw >> 2, sig);
-            }
-            else
-            {
-                for (int x = 0; x < sw; x++) mix((uint64_t)flags[rowBase + x]);
+                if (y < 256 && !rowHasFg[y]) { mix((uint64_t)(uint32_t)y ^ 0xA5A5u); continue; }
+                const int rowBase = (sy + y) * 256 + sx;
+                sig = HashWords32(pxSrc + (size_t)(sy + y) * pxStride + sx, sw, sig);
+                if (((uintptr_t)(flags + rowBase) & 3u) == 0 && (sw & 3) == 0)
+                {
+                    sig = HashWords32(reinterpret_cast<const uint32_t*>(flags + rowBase), sw >> 2, sig);
+                    if (checkObj) sig = HashWords32(reinterpret_cast<const uint32_t*>(objPrio + rowBase), sw >> 2, sig);
+                    if (checkHp) sig = HashWords32(reinterpret_cast<const uint32_t*>(battleHpMask + rowBase), sw >> 2, sig);
+                }
+                else
+                {
+                    for (int x = 0; x < sw; x++) mix((uint64_t)flags[rowBase + x]);
+                }
             }
         }
 
@@ -1601,76 +1650,81 @@ private:
             SDL_SetTextureScaleMode(tex, nearest ? SDL_ScaleModeNearest : SDL_ScaleModeLinear);
             LayeredFgTex.hasSig = true;
             LayeredFgTex.sig = sig;
-
-            SDL_Rect upd = { 0, bandY0, sw, bandH };
-            void* locked = nullptr;
-            int pitchBytes = 0;
-            const bool didLock = (SDL_LockTexture(tex, &upd, &locked, &pitchBytes) == 0 && (pitchBytes & 3) == 0);
-            uint32_t* outBase = nullptr;
-            int outStride = sw;
-            if (didLock)
-            {
-                outBase = (uint32_t*)locked;
-                outStride = pitchBytes >> 2;
-            }
-            else
-            {
-                LayeredFgBuf.resize((size_t)sw * bandH);
-                outBase = LayeredFgBuf.data();
-            }
 #if defined(__ARM_NEON)
             const uint32x4_t vOpaque = vdupq_n_u32(0xFF000000u);
 #endif
-            for (int y = bandY0; y <= bandY1; y++)
+            for (int b = 0; b < numBands; b++)
             {
-                uint32_t* dstRow = outBase + (size_t)(y - bandY0) * outStride;
-                if (y < 256 && !rowHasFg[y])
+                const int bandY0 = bands[b].y0;
+                const int bandY1 = bands[b].y1;
+                const int bandH = bandY1 - bandY0 + 1;
+                SDL_Rect upd = { 0, bandY0, sw, bandH };
+                void* locked = nullptr;
+                int pitchBytes = 0;
+                const bool didLock = (SDL_LockTexture(tex, &upd, &locked, &pitchBytes) == 0 && (pitchBytes & 3) == 0);
+                uint32_t* outBase = nullptr;
+                int outStride = sw;
+                if (didLock)
                 {
-                    memset(dstRow, 0, (size_t)sw * 4u);
-                    continue;
+                    outBase = (uint32_t*)locked;
+                    outStride = pitchBytes >> 2;
                 }
-                const int rowBase = (sy + y) * 256 + sx;
-                const uint32_t* pr = pxSrc + (size_t)(sy + y) * pxStride + sx;
-                int x = 0;
-#if defined(__ARM_NEON)
-                const uint8_t* frow = flags + rowBase;
-                const uint8_t* prow = checkObj ? (objPrio + rowBase) : nullptr;
-                const uint8_t* hrow = checkHp ? (battleHpMask + rowBase) : nullptr;
-                for (; x + 16 <= sw; x += 16)
+                else
                 {
-                    const uint8x16_t f = vld1q_u8(frow + x);
-                    const uint8x16_t isObj = vorrq_u8(vtstq_u8(f, vBit7), vbicq_u8(vtstq_u8(f, vBit4), vtstq_u8(f, vBit6)));
-                    const uint8x16_t is3D = vceqq_u8(vandq_u8(f, vMaskC0), vBit6);
-                    const uint8x16_t isBg = vbicq_u8(vbicq_u8(vAllFF, isObj), is3D);
-                    uint8x16_t fg = fgBgMask ? vandq_u8(isBg, vtstq_u8(f, vFgBg)) : vZero;
-                    if (checkObj)
-                        fg = vorrq_u8(fg, vandq_u8(isObj, vcleq_u8(vld1q_u8(prow + x), vPrio)));
-                    if (checkHp)
+                    LayeredFgBuf.resize((size_t)sw * bandH);
+                    outBase = LayeredFgBuf.data();
+                }
+                for (int y = bandY0; y <= bandY1; y++)
+                {
+                    uint32_t* dstRow = outBase + (size_t)(y - bandY0) * outStride;
+                    if (y < 256 && !rowHasFg[y])
                     {
-                        const uint8x16_t hm = vld1q_u8(hrow + x);
-                        fg = vbicq_u8(fg, vtstq_u8(hm, vOne));
-                        fg = vorrq_u8(fg, vtstq_u8(hm, vTwo));
+                        memset(dstRow, 0, (size_t)sw * 4u);
+                        continue;
                     }
-                    const int8x16_t sfg = vreinterpretq_s8_u8(fg);
-                    const int16x8_t lo16 = vmovl_s8(vget_low_s8(sfg));
-                    const int16x8_t hi16 = vmovl_s8(vget_high_s8(sfg));
-                    const uint32x4_t m0 = vreinterpretq_u32_s32(vmovl_s16(vget_low_s16(lo16)));
-                    const uint32x4_t m1 = vreinterpretq_u32_s32(vmovl_s16(vget_high_s16(lo16)));
-                    const uint32x4_t m2 = vreinterpretq_u32_s32(vmovl_s16(vget_low_s16(hi16)));
-                    const uint32x4_t m3 = vreinterpretq_u32_s32(vmovl_s16(vget_high_s16(hi16)));
-                    vst1q_u32(dstRow + x,      vandq_u32(vorrq_u32(vld1q_u32(pr + x),      vOpaque), m0));
-                    vst1q_u32(dstRow + x + 4,  vandq_u32(vorrq_u32(vld1q_u32(pr + x + 4),  vOpaque), m1));
-                    vst1q_u32(dstRow + x + 8,  vandq_u32(vorrq_u32(vld1q_u32(pr + x + 8),  vOpaque), m2));
-                    vst1q_u32(dstRow + x + 12, vandq_u32(vorrq_u32(vld1q_u32(pr + x + 12), vOpaque), m3));
-                }
+                    const int rowBase = (sy + y) * 256 + sx;
+                    const uint32_t* pr = pxSrc + (size_t)(sy + y) * pxStride + sx;
+                    int x = 0;
+#if defined(__ARM_NEON)
+                    const uint8_t* frow = flags + rowBase;
+                    const uint8_t* prow = checkObj ? (objPrio + rowBase) : nullptr;
+                    const uint8_t* hrow = checkHp ? (battleHpMask + rowBase) : nullptr;
+                    for (; x + 16 <= sw; x += 16)
+                    {
+                        const uint8x16_t f = vld1q_u8(frow + x);
+                        const uint8x16_t isObj = vorrq_u8(vtstq_u8(f, vBit7), vbicq_u8(vtstq_u8(f, vBit4), vtstq_u8(f, vBit6)));
+                        const uint8x16_t is3D = vceqq_u8(vandq_u8(f, vMaskC0), vBit6);
+                        const uint8x16_t isBg = vbicq_u8(vbicq_u8(vAllFF, isObj), is3D);
+                        uint8x16_t fg = fgBgMask ? vandq_u8(isBg, vtstq_u8(f, vFgBg)) : vZero;
+                        if (checkObj)
+                            fg = vorrq_u8(fg, vandq_u8(isObj, vcleq_u8(vld1q_u8(prow + x), vPrio)));
+                        if (checkHp)
+                        {
+                            const uint8x16_t hm = vld1q_u8(hrow + x);
+                            fg = vbicq_u8(fg, vtstq_u8(hm, vOne));
+                            fg = vorrq_u8(fg, vtstq_u8(hm, vTwo));
+                        }
+                        const int8x16_t sfg = vreinterpretq_s8_u8(fg);
+                        const int16x8_t lo16 = vmovl_s8(vget_low_s8(sfg));
+                        const int16x8_t hi16 = vmovl_s8(vget_high_s8(sfg));
+                        const uint32x4_t m0 = vreinterpretq_u32_s32(vmovl_s16(vget_low_s16(lo16)));
+                        const uint32x4_t m1 = vreinterpretq_u32_s32(vmovl_s16(vget_high_s16(lo16)));
+                        const uint32x4_t m2 = vreinterpretq_u32_s32(vmovl_s16(vget_low_s16(hi16)));
+                        const uint32x4_t m3 = vreinterpretq_u32_s32(vmovl_s16(vget_high_s16(hi16)));
+                        vst1q_u32(dstRow + x,      vandq_u32(vorrq_u32(vld1q_u32(pr + x),      vOpaque), m0));
+                        vst1q_u32(dstRow + x + 4,  vandq_u32(vorrq_u32(vld1q_u32(pr + x + 4),  vOpaque), m1));
+                        vst1q_u32(dstRow + x + 8,  vandq_u32(vorrq_u32(vld1q_u32(pr + x + 8),  vOpaque), m2));
+                        vst1q_u32(dstRow + x + 12, vandq_u32(vorrq_u32(vld1q_u32(pr + x + 12), vOpaque), m3));
+                    }
 #endif
-                for (; x < sw; x++)
-                    dstRow[x] = isFgPixel(rowBase + x) ? (pr[x] | 0xFF000000u) : 0u;
+                    for (; x < sw; x++)
+                        dstRow[x] = isFgPixel(rowBase + x) ? (pr[x] | 0xFF000000u) : 0u;
+                }
+                if (didLock)
+                    SDL_UnlockTexture(tex);
+                else
+                    SDL_UpdateTexture(tex, &upd, LayeredFgBuf.data(), sw * 4);
             }
-            if (didLock)
-                SDL_UnlockTexture(tex);
-            else
-                SDL_UpdateTexture(tex, &upd, LayeredFgBuf.data(), sw * 4);
         }
         else
         {
@@ -1678,12 +1732,18 @@ private:
             SDL_SetTextureScaleMode(tex, nearest ? SDL_ScaleModeNearest : SDL_ScaleModeLinear);
         }
 
-        const SDL_Rect srect = { 0, bandY0, sw, bandH };
         const float scaleY = (float)dst.h / (float)sh;
-        const int dy0 = (int)std::lround(bandY0 * scaleY);
-        const int dy1 = (int)std::lround((bandY1 + 1) * scaleY);
-        const SDL_Rect drect = { dst.x, dst.y + dy0, dst.w, std::max(1, dy1 - dy0) };
-        SDL_RenderCopy(R, tex, &srect, &drect);
+        for (int b = 0; b < numBands; b++)
+        {
+            const int bandY0 = bands[b].y0;
+            const int bandY1 = bands[b].y1;
+            const int bandH = bandY1 - bandY0 + 1;
+            const SDL_Rect srect = { 0, bandY0, sw, bandH };
+            const int dy0 = (int)std::lround(bandY0 * scaleY);
+            const int dy1 = (int)std::lround((bandY1 + 1) * scaleY);
+            const SDL_Rect drect = { dst.x, dst.y + dy0, dst.w, std::max(1, dy1 - dy0) };
+            SDL_RenderCopy(R, tex, &srect, &drect);
+        }
     }
 #endif
 

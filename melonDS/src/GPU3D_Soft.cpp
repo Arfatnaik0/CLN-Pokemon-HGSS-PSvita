@@ -45,6 +45,7 @@ namespace VitaPlatform { bool HasCore3(); }
 extern bool rc_3d_render_skip; // ssrecomp: GPU.cpp
 extern bool rc_wide_replaces_ds3d; // PS Vita: GPU.cpp
 extern bool rc_top_hidden_skip_3d; // PS Vita: GPU.cpp
+std::atomic<uint8_t> rc_3d_const_fill_mode{0}; // 0=variable, 1=all-zero, 2=all-sentinel 0x1F010101
 #if defined(__ANDROID__) && defined(OGLRENDERER_ENABLED)
 namespace melonDS { void SsrKeepThreadOffSmallCores(); } // ssrecomp: GPU3D_WideGpu_GL.cpp
 #endif
@@ -982,6 +983,44 @@ void SoftRenderer::SetupRenderThread(GPU& gpu)
                 RenderThreadFunc(gpu);
             });
         }
+#ifdef __vita__
+        // Pass 29: Pre-spawn Core 3 SoftRenderer strip worker (3D w1) and pre-allocate worker
+        // scratch buffers at boot so the first non-skipped 3D transition frame (Intro->Title #34)
+        // never incurs a 96-128 ms lazy pthread_create + allocation spike.
+        if (VitaPlatform::HasCore3())
+        {
+            SoftRendererExt& ext = GetSoftExt(this);
+            auto preAlloc = [&](int idx) {
+                if (!ext.workerScratch[idx])
+                {
+                    ext.workerScratch[idx] = std::make_unique<SoftWorkerScratch>();
+                    ext.workerScratch[idx]->polyListBytes.resize(2048 * sizeof(RendererPolygon));
+                }
+            };
+            preAlloc(0);
+            preAlloc(1);
+            preAlloc(SoftRendererExt::kCoopWorkerIdx);
+            if (!ext.extraThreads[0])
+            {
+                ext.semaWorkerStart[0] = Platform::Semaphore_Create();
+                ext.semaWorkerDone[0] = Platform::Semaphore_Create();
+                ext.stopExtraWorkers.store(false, std::memory_order_relaxed);
+                ext.extraThreads[0] = Platform::Thread_Create([&ext]() {
+                    SsrHelperThreadStart(4);
+                    for (;;)
+                    {
+                        Platform::Semaphore_Wait(ext.semaWorkerStart[0]);
+                        if (ext.stopExtraWorkers.load(std::memory_order_acquire))
+                            return;
+                        SsrNoteCore(true);
+                        if (ext.runWorkerFn)
+                            ext.runWorkerFn(ext.owner, ext, 1);
+                        Platform::Semaphore_Post(ext.semaWorkerDone[0]);
+                    }
+                });
+            }
+        }
+#endif
 
         // "Be on standby, but don't start rendering until I tell you to!"
         Platform::Semaphore_Reset(Sema_RenderStart);
@@ -1051,6 +1090,7 @@ void SoftRenderer::Reset(GPU& gpu)
     memset(ColorBuffer, 0, BufferSize * 2 * 4);
     memset(DepthBuffer, 0, BufferSize * 2 * 4);
     memset(AttrBuffer, 0, BufferSize * 2 * 4);
+    rc_3d_const_fill_mode.store(0, std::memory_order_release);
     GetSoftExt(this).texCache.Clear();
 
     if (tls_workerPrevShadowMask)
@@ -3302,7 +3342,7 @@ void SoftRenderer::RenderPolygons(const GPU& gpu, bool threaded, Polygon** polyg
             ext.semaWorkerStart[k] = Platform::Semaphore_Create();
             ext.semaWorkerDone[k] = Platform::Semaphore_Create();
             ext.stopExtraWorkers.store(false, std::memory_order_relaxed);
-            ext.extraThreads[k] = Platform::Thread_Create([&ext, k, workerLoopFn]() {
+            ext.extraThreads[k] = Platform::Thread_Create([&ext, k]() {
                 SsrHelperThreadStart(k == 0 ? 4 : 8);
                 for (;;)
                 {
@@ -3310,7 +3350,8 @@ void SoftRenderer::RenderPolygons(const GPU& gpu, bool threaded, Polygon** polyg
                     if (ext.stopExtraWorkers.load(std::memory_order_acquire))
                         return;
                     SsrNoteCore(true);
-                    workerLoopFn(ext.owner, ext, k + 1);
+                    if (ext.runWorkerFn)
+                        ext.runWorkerFn(ext.owner, ext, k + 1);
                     Platform::Semaphore_Post(ext.semaWorkerDone[k]);
                 }
             });
@@ -3446,6 +3487,7 @@ void SoftRenderer::RenderFrame(GPU& gpu)
                         s_colorBufZero = true;
                         s_colorBufSentinel = false;
                     }
+                    rc_3d_const_fill_mode.store(1, std::memory_order_release);
                 }
                 else if (!s_colorBufSentinel ||
                          (ColorBuffer[FirstPixelOffset] >> 24) == 0 ||
@@ -3455,7 +3497,16 @@ void SoftRenderer::RenderFrame(GPU& gpu)
                     std::fill_n(&ColorBuffer[0], BufferSize, 0x1F010101u);
                     s_colorBufSentinel = true;
                     s_colorBufZero = false;
+                    rc_3d_const_fill_mode.store(2, std::memory_order_release);
                 }
+                else
+                {
+                    rc_3d_const_fill_mode.store(2, std::memory_order_release);
+                }
+            }
+            else if (!wideSkip)
+            {
+                rc_3d_const_fill_mode.store(0, std::memory_order_release);
             }
             WaitingForLine.store(-1, std::memory_order_release);
             ScanlineDone.store(192, std::memory_order_release);
@@ -3464,6 +3515,7 @@ void SoftRenderer::RenderFrame(GPU& gpu)
         }
         s_colorBufZero = false;
         s_colorBufSentinel = false;
+        rc_3d_const_fill_mode.store(0, std::memory_order_release);
         ThreadNumPolygons = (int)gpu.GPU3D.RenderNumPolygons;
         memcpy(ThreadPolygons, &gpu.GPU3D.RenderPolygonRAM[0], ThreadNumPolygons * sizeof(Polygon*));
         ScanlineDone.store(0, std::memory_order_release);
@@ -3476,6 +3528,7 @@ void SoftRenderer::RenderFrame(GPU& gpu)
     {
         s_colorBufZero = false;
         s_colorBufSentinel = false;
+        rc_3d_const_fill_mode.store(0, std::memory_order_release);
         ClearBuffers(gpu);
         RenderPolygons(gpu, false, &gpu.GPU3D.RenderPolygonRAM[0], gpu.GPU3D.RenderNumPolygons);
     }

@@ -597,10 +597,12 @@ bool TrySkipEmptyFieldHBlankIRQ(ARMv5& arm9, bool fromStartHBlank) noexcept
     // Skipping the 7-chunk IRQ round-trip when every invariant holds saves ~263 IRQ dispatches/frame.
     if (!arm9.RecompEnable || arm9.TraceHook || !arm9.RcDirectFn)
         return false;
-    // Allow skipping while Halted ONLY when safely inside BIOS9 IntrWait waiting on non-HBlank IRQ
-    // (e.g., OS_WaitVBlankIntr waits on bit 0 VBlank, R1 == 1, R15 >= 0xFFFF0000).
+    // Allow skipping while Halted when safely inside either:
+    // 1) BIOS9 IntrWait waiting on a non-HBlank IRQ (e.g., OS_WaitVBlankIntr: R15 >= 0xFFFF0000, R1 bit 1 == 0), or
+    // 2) NitroSDK OS_IdleThread -> OS_Halt (mcr p15, 0, r0, c7, c0, 4 at 0x020D3F5C -> R[15] == 0x020D3F64).
     const bool biosNonHBlankHalt = (arm9.Halted == 1) && (arm9.R[15] >= 0xFFFF0000u) && ((arm9.R[1] & (1u << 1)) == 0u);
-    if (arm9.Halted && !biosNonHBlankHalt)
+    const bool osIdleHalt = (arm9.Halted == 1) && (arm9.R[15] == 0x020D3F64u);
+    if (arm9.Halted && !biosNonHBlankHalt && !osIdleHalt)
         return false;
     if ((arm9.CPSR & 0x80u) || (arm9.CPSR & 0x1Fu) == 0x12u)
         return false;
@@ -626,12 +628,76 @@ bool TrySkipEmptyFieldHBlankIRQ(ARMv5& arm9, bool fromStartHBlank) noexcept
     if (!ram || arm9.NDS.MainRAMMask != 0x3FFFFFu)
         return false;
 
+    if (osIdleHalt)
+    {
+        u32 haltOp = 0;
+        memcpy(&haltOp, ram + 0x0D3F5Cu, 4);
+        if (haltOp != 0xEE070F90u)
+            return false;
+    }
+
     u32 v0, v1, v2;
     memcpy(&v0, arm9.DTCM + 0x3FFCu, 4);
     memcpy(&v1, arm9.DTCM + 0x0004u, 4);
     memcpy(&v2, arm9.DTCM + 0x0060u, 4);
-    if (v0 != 0x01FF8000u || v1 != 0x0201A159u || v2 != 0u)
+    if (v0 != 0x01FF8000u || v1 != 0x0201A159u)
         return false;
+
+    if (v2 != 0u)
+    {
+        // Only short-circuit non-empty OS_IrqThreadQueue when ARM9 is safely halted (OS_IdleThread
+        // or BIOS IntrWait), so an active background streaming/decompression thread is never
+        // cycle-perturbed or bypassed during map warps.
+        if (!arm9.Halted)
+            return false;
+        // Pass 29: When OS_IrqThreadQueue (DTCM[0x0060]) holds a single thread sleeping inside
+        // OS_WaitIrq(TRUE, waitMask) where waitMask does NOT include IRQ_HBlank (bit 1) and no
+        // waited bit is set in DTCM[0x3FF8], OS_IrqHandler_ThreadSwitch would wake that thread,
+        // OS_WaitIrq would immediately observe (waitMask & DTCM[0x3FF8]) == 0, call OS_SleepThread
+        // back onto DTCM[0x0060], and switch right back to the interrupted thread / OS_IdleThread.
+        // Skipping this no-op 2x context-switch round-trip eliminates ~101-177 wakeups/frame.
+        const u32 tOff = v2 - 0x02000000u;
+        if ((tOff & 3u) != 0u || tOff > 0x003DFF60u)
+            return false;
+
+        u32 waitOp0 = 0, waitOp1 = 0;
+        memcpy(&waitOp0, ram + 0x0D0EC4u, 4);
+        memcpy(&waitOp1, ram + 0x0D0EC8u, 4);
+        if (waitOp0 != 0xEB0003ECu || waitOp1 != 0xE5960000u)
+            return false;
+
+        u32 tState = 0, tQNext = 0, tSp = 0, tLr = 0, tPc4 = 0;
+        memcpy(&tState, ram + tOff + 0x64u, 4);
+        memcpy(&tQNext, ram + tOff + 0x80u, 4);
+        memcpy(&tSp,    ram + tOff + 0x38u, 4);
+        memcpy(&tLr,    ram + tOff + 0x3Cu, 4);
+        memcpy(&tPc4,   ram + tOff + 0x40u, 4);
+        if (tState != 0u || tQNext != 0u || tLr != 0x020D1920u || tPc4 != 0x020D2320u)
+            return false;
+
+        const u8* spMem = nullptr;
+        if ((tSp & 3u) == 0u)
+        {
+            if ((tSp - 0x027E0000u) <= 0x3FD0u)
+                spMem = arm9.DTCM + (tSp - 0x027E0000u);
+            else if ((tSp - 0x02000000u) <= 0x003DFFD0u)
+                spMem = ram + (tSp - 0x02000000u);
+        }
+        if (!spMem)
+            return false;
+
+        u32 s3 = 0, s4 = 0, s5 = 0, s6 = 0, s7 = 0, checkFlags = 0;
+        memcpy(&s3, spMem + 12u, 4);
+        memcpy(&s4, spMem + 16u, 4);
+        memcpy(&s5, spMem + 20u, 4);
+        memcpy(&s6, spMem + 24u, 4);
+        memcpy(&s7, spMem + 28u, 4);
+        memcpy(&checkFlags, arm9.DTCM + 0x3FF8u, 4);
+        if (s3 != 0x020D1EBCu || s5 != 0x027E0060u || s6 != 0x027E3FF8u || s7 != 0x020D0EC8u)
+            return false;
+        if ((s4 & (1u << 1)) != 0u || (s4 & checkFlags) != 0u)
+            return false;
+    }
 
     u16 resched = 0;
     memcpy(&resched, ram + 0x1E16A0u, 2);

@@ -42,6 +42,7 @@ extern bool rc_skip_sub2d;
 // ssrecomp: layers (bit 0-3 BG0-BG3, bit 4 sprites) the frontend asks not to be drawn, per 2D engine.
 // Display only; the emulated registers are not touched.
 unsigned rc_hide_layers[2] = { 0, 0 };
+extern std::atomic<uint8_t> rc_3d_const_fill_mode; // GPU3D_Soft.cpp: 0=var, 1=zero, 2=sentinel
 
 namespace melonDS
 {
@@ -361,7 +362,7 @@ struct LineCache
     u32 endWin0Active = 0, endWin1Active = 0;
     u32* lastDst = nullptr;
     u32* prevDst = nullptr;
-    bool has3D = false;
+    u8 has3D = 0; // 0=none, 1=variable (compare CacheInput3D), 2=const-zero, 3=const-sentinel
     u8 valid = 0;
 };
 
@@ -773,10 +774,22 @@ void SoftRenderer::DrawScanline(u32 line, Unit* unit)
         const u32 hideAndEdge = rc_hide_layers[num];
 #endif
         const bool with3D = num == 0 && (CurUnit->DispCnt & 0x8) && _3DLine;
+        u8 mode3D = 0;
+        if (with3D)
+        {
+            const uint8_t cm = rc_3d_const_fill_mode.load(std::memory_order_acquire);
+            const u16 rx = tInPpuWorker ? st->LineSnaps[0][line].RenderXPos : GPU.GPU3D.GetRenderXPos();
+            if (cm == 1u)
+                mode3D = 2u; // all-zero stays all-zero even when scrolled
+            else if (cm == 2u && rx == 0u)
+                mode3D = 3u; // constant 0x1F010101 across all 256 pixels
+            else
+                mode3D = 1u;
+        }
         if (cache->valid && cache->epoch == st->CacheEpoch[num] && cache->hide == hideAndEdge &&
-            cache->spriteRevision == st->CurSpriteRevision[num] && cache->has3D == with3D &&
+            cache->spriteRevision == st->CurSpriteRevision[num] && cache->has3D == mode3D &&
             memcmp(st->CacheUnitRegs[num][line], &CurUnit->DispCnt, UnitRegsLen(CurUnit)) == 0 &&
-            (!with3D || memcmp(st->CacheInput3D[line], _3DLine, sizeof(st->CacheInput3D[line])) == 0))
+            (mode3D != 1u || memcmp(st->CacheInput3D[line], _3DLine, sizeof(st->CacheInput3D[line])) == 0))
         {
             // What DrawScanline_BGOBJ changes besides the picture: the mosaic counter.
             if (CurUnit->BGMosaicY >= CurUnit->BGMosaicYMax)
@@ -811,9 +824,9 @@ void SoftRenderer::DrawScanline(u32 line, Unit* unit)
         cache->epoch = st->CacheEpoch[num];
         cache->hide = hideAndEdge;
         cache->spriteRevision = st->CurSpriteRevision[num];
-        cache->has3D = with3D;
+        cache->has3D = mode3D;
         memcpy(st->CacheUnitRegs[num][line], &CurUnit->DispCnt, UnitRegsLen(CurUnit));
-        if (with3D) memcpy(st->CacheInput3D[line], _3DLine, sizeof(st->CacheInput3D[line]));
+        if (mode3D == 1u) memcpy(st->CacheInput3D[line], _3DLine, sizeof(st->CacheInput3D[line]));
     }
 
     // always render regular graphics
@@ -3893,7 +3906,7 @@ bool PpuAdvanceAsyncLine(GPU& gpu, Renderer2D* r, u32 line, bool skip2D, bool sk
 
         FillLineSnap(st, gpu, num, line, (num == 0) ? dstA : dstB, true);
         st->PublishedLine[num].store((int)line, std::memory_order_release);
-        if ((line & 15u) == 0 || line == 191)
+        if ((line & 7u) == 0 || line == 191)
             SignalWakePpuWorker(st, num);
     }
 

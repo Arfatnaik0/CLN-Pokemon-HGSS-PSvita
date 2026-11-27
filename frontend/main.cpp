@@ -9093,6 +9093,7 @@ int main(int argc, char** argv)
         vitaSplash.ReleaseSplashTexture();
         audioStretch.Reset();
         if (audio) clearAudio();
+        nextTick = SDL_GetPerformanceCounter();
         return false;
     };
 #endif
@@ -11822,7 +11823,7 @@ int main(int argc, char** argv)
                             oldest.KeepWide();
                         }
                         if (!aheadRendered) renderFrame(oldest);
-                        presentFrame(oldest, false);
+                        presentFrame(oldest, true);
                     }
                     aheadRendered = false;
                     oldest.valid = false;

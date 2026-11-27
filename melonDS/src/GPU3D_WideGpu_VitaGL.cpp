@@ -105,7 +105,7 @@ static inline float FastInvSqrt(float x) noexcept
 
 std::atomic<bool> g_enabled { false };
 std::mutex g_sceneMutex;
-constexpr int kNumSceneSlots = 5;
+constexpr int kNumSceneSlots = 6;
 VitaGLScene g_scenes[kNumSceneSlots];
 int g_pendingIdx = -1;
 int g_frontIdx = -1;
@@ -677,13 +677,22 @@ bool BuildSceneRegs(const RenderRegs& g, Polygon* const* list, u32 count, int W,
 #else
     if (!g_enabled.load(std::memory_order_acquire) || W <= 0 || H <= 0) return false;
 
-    // Pick a free 5-buffer slot not currently held as pending, front, prev-front (for frameAhead), or rendering
+    // Pick the oldest (lowest serial) free 6-buffer slot not currently held as pending,
+    // front, prev-front (for 2-slot frameAhead), or rendering.
     int slot = 0;
     {
         std::lock_guard<std::mutex> lock(g_sceneMutex);
+        u64 oldestSerial = ~0ull;
         for (int i = 0; i < kNumSceneSlots; i++)
         {
-            if (i != g_pendingIdx && i != g_frontIdx && i != g_prevFrontIdx && i != g_renderIdx) { slot = i; break; }
+            if (i == g_pendingIdx || i == g_frontIdx || i == g_prevFrontIdx || i == g_renderIdx)
+                continue;
+            const u64 s = g_scenes[i].valid ? g_scenes[i].serial : 0ull;
+            if (s < oldestSerial)
+            {
+                oldestSerial = s;
+                slot = i;
+            }
         }
     }
 

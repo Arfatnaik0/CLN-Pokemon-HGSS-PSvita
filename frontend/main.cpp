@@ -2359,7 +2359,7 @@ struct Settings : OptionalFeatures
     bool cgearOff = true; // Black 2: answer its C-Gear question on starting (cgear_start=off|ask)
     bool pipeline = true; // Switch: show each frame while the next one is emulated (emuthread.h)
 #ifdef __vita__
-    bool frameAhead = false; // VitaGL vglSwapBuffers VSync-blocks; frameAhead fights scanout & doubles compose
+    bool frameAhead = true; // Pass 28: Vita VSync-native 2-slot ahead queue absorbs 30 Hz heavy/light frames
 #else
     bool frameAhead = true; // ... and one frame further ahead, shown at even times (`ahead`)
 #endif
@@ -3142,9 +3142,9 @@ int main(int argc, char** argv)
     cfg.frameAhead = true;
     cfg.padTouch = true;
 #elif defined(__vita__)
-    // VitaGL vglSwapBuffers VSync-blocks even with swapInterval=0; keep frameAhead=false so
-    // renderAhead/KeepLater do not fight scanout or double Title/outdoors compose cost.
-    cfg.frameAhead = false;
+    // Pass 28: Vita VSync-native 2-slot ahead queue absorbs 30 Hz heavy/light duty cycle
+    // (e.g. Goldenrod ~20 ms heavy + ~7.5 ms light -> locked 60.0 FPS) without fighting VSync.
+    cfg.frameAhead = true;
 #endif
     for (const std::string& kv : opt.sets) cfg.Apply(kv);
     if (!opt.sets.empty() || opt.keepSettings) cfg.readOnly = true;
@@ -8379,7 +8379,7 @@ int main(int argc, char** argv)
         Scene scene;
         WideImage wide;
         bool battleRender = false; // the widened battle picture is still to be made (BattleRender)
-        std::vector<uint8_t> flags[2], edgeFlat[2], objPrioCopy;
+        std::vector<uint8_t> flags[2], edgeFlat[2], objPrioCopy, hpMaskCopy;
         std::vector<uint32_t> edge[2], widePixels;
         std::vector<uint16_t> edgeBlend[2];
 
@@ -8466,6 +8466,21 @@ int main(int argc, char** argv)
                 widePixels.assign(wide.pixels, wide.pixels + (size_t)wide.w * wide.h);
                 wide.pixels = widePixels.data();
             }
+#ifdef __vita__
+            if (wide.vitaGL && wide.vitaGLLayered)
+            {
+                if (wide.vitaGLObjPrio && wide.vitaGLObjPrio != objPrioCopy.data())
+                {
+                    objPrioCopy.assign(wide.vitaGLObjPrio, wide.vitaGLObjPrio + 256 * 192);
+                    wide.vitaGLObjPrio = objPrioCopy.data();
+                }
+                if (wide.vitaGLShiftedHp && wide.vitaGLShiftedHp != hpMaskCopy.data())
+                {
+                    hpMaskCopy.assign(wide.vitaGLShiftedHp, wide.vitaGLShiftedHp + 256 * 192);
+                    wide.vitaGLShiftedHp = hpMaskCopy.data();
+                }
+            }
+#endif
         }
     };
     DrawJob nowJob, pendingJob;
@@ -11757,6 +11772,65 @@ int main(int argc, char** argv)
             nds->GPU.GPU3D.InterpolationEnabled = cfg.fps60 && !opt.lockstep && speed == 1;
             if (ahead)
             {
+#ifdef __vita__
+                // Pass 28: Vita VSync-native 2-slot ahead queue.
+                // Kick Core 0 FIRST so it never sleeps idle after a light (~7.5 ms) frame waiting
+                // for Core 2's hardware VSync; present the already-rendered oldest frame on VSync,
+                // then KeepLater + render the next queued frame in parallel while Core 0 runs Frame N.
+                emuThread.Kick();
+                if (aheadCount >= 2)
+                {
+                    DrawJob& oldest = aheadJobs[aheadHead];
+                    if (handleVitaFirstVisual(oldest))
+                    {
+                        aheadRendered = false;
+                        oldest.valid = false;
+                        aheadHead = (aheadHead + 1) % 3;
+                        aheadCount--;
+                    }
+                    else
+                    {
+                        if (!aheadRendered)
+                        {
+                            oldest.KeepLater(!vitaWaitingFirstVisual.load(std::memory_order_acquire));
+                            if (oldest.battleRender)
+                            {
+                                BattleRender(battleWide, oldest.wide, 0);
+                                oldest.battleRender = false;
+                                oldest.KeepWide();
+                            }
+                            renderFrame(oldest);
+                        }
+                        presentFrame(oldest, false);
+                        aheadRendered = false;
+                        oldest.valid = false;
+                        aheadHead = (aheadHead + 1) % 3;
+                        aheadCount--;
+                    }
+                }
+                if (aheadCount)
+                {
+                    DrawJob& nj = aheadJobs[(aheadHead + aheadCount - 1) % 3];
+                    nj.KeepLater(!vitaWaitingFirstVisual.load(std::memory_order_acquire));
+                    if (nj.battleRender)
+                    {
+                        BattleRender(battleWide, nj.wide, 0);
+                        nj.battleRender = false;
+                        nj.KeepWide();
+                    }
+                }
+                if (aheadCount >= 1 && !aheadRendered && !vitaWaitingFirstVisual.load(std::memory_order_acquire))
+                {
+                    DrawJob& next = aheadJobs[aheadHead];
+                    if (!next.keepLater && !next.battleRender)
+                    {
+                        renderFrame(next);
+                        aheadRendered = true;
+                    }
+                }
+                emuThread.Wait();
+                perfEmu += emuMs;
+#else
                 // Room for this frame's picture: at most two waiting to be shown.
                 while (aheadCount >= 2)
                     if (!presentDue(false))
@@ -11771,13 +11845,7 @@ int main(int argc, char** argv)
                 if (aheadCount)
                 {
                     DrawJob& nj = aheadJobs[(aheadHead + aheadCount - 1) % 3];
-                    nj.KeepLater(
-#ifdef __vita__
-                        !vitaWaitingFirstVisual.load(std::memory_order_acquire)
-#else
-                        false
-#endif
-                    );
+                    nj.KeepLater(false);
                     if (nj.battleRender)
                     {
                         BattleRender(battleWide, nj.wide, 0);
@@ -11794,6 +11862,7 @@ int main(int argc, char** argv)
                     if (emuThread.WaitFor(aheadCount ? std::max(0.0001, secondsToTick()) : 0.1)) break;
                 }
                 perfEmu += emuMs;
+#endif
             }
             else if (pipelined && pendingJob.valid)
             {
@@ -11842,8 +11911,13 @@ int main(int argc, char** argv)
         else if (ahead && aheadCount)
         {
             // (Not emulating, as while paused: the waiting pictures shown in turn.)
+#ifdef __vita__
+            while (aheadCount)
+                presentDue(true);
+#else
             while (aheadCount)
                 if (!presentDue(false)) SleepPrecise(std::max(0.0002, secondsToTick()));
+#endif
         }
         if(pokeActionJob)
         {
@@ -12383,9 +12457,15 @@ int main(int argc, char** argv)
                 melonDS::Wide.FrontVitaGL && topUnit == 0;
             const bool bagReplacesNow = bagGpu3d && sceneGpuAllowed(true) && wideFrames >= 1 &&
                 melonDS::Wide.FrontVitaGL && engAVisible;
+            // Pre-arm VitaGL replacement immediately on known 3D VitaGL scenes (Title / Field / Battle)
+            // even on Frame 0 before wideFrames >= 1 latches, eliminating the 1-2 frame CPU SoftRenderer
+            // wakeup spike (126.8 ms Intro->Title transition in SS #5).
+            const bool preArmVitaGl = vitaGlActive && show3D && !scene.edgeFill &&
+                (fieldWideLayout || (sceneGpu3d && sceneGpuAllowed(false) && engAVisible) ||
+                 (battleGpu3d && sceneGpuAllowed(true) && topUnit == 0));
             const bool softKeepWide = !opt.headless && !opt.lockstep && merged && !singleView() &&
                 !menu.open && !appBottomNow && std::strncmp(scene.name, "battle", 6) != 0 && !scene.edgeFill && !bagGpu3d;
-            if (wideReplacesNow || sceneReplacesNow || battleReplacesNow || bagReplacesNow)
+            if (wideReplacesNow || sceneReplacesNow || battleReplacesNow || bagReplacesNow || preArmVitaGl)
             {
                 if (wideSteadyFrames < 4) wideSteadyFrames++;
             }
@@ -12400,7 +12480,9 @@ int main(int argc, char** argv)
                 wideSteadyFrames = 0;
             }
             rc_wide_replaces_ds3d = vitaGlActive ? (wideSteadyFrames >= 1) : (wideSteadyFrames >= 2);
-            melonDS::rc_wide_3d_transparent = rc_wide_replaces_ds3d && (battleReplacesNow || bagReplacesNow);
+            melonDS::rc_wide_3d_transparent = rc_wide_replaces_ds3d &&
+                (battleReplacesNow || bagReplacesNow ||
+                 (vitaGlActive && battleGpu3d && sceneGpuAllowed(true) && topUnit == 0));
             static int topHiddenSteady = 0;
             bool topItemUsed = (scene.bgScreen == 0) || scene.wide || scene.edgeFill;
             for (const Element& el : scene.items)

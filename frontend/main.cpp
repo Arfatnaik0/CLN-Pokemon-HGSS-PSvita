@@ -11791,7 +11791,8 @@ int main(int argc, char** argv)
                 // emulation and lets Core 0 start the next frame immediately on VSync return
                 // (absorbing 30 Hz Goldenrod heavy/light cycles with zero Core 0 idle stalls).
                 const bool skipSubCopy = !vitaWaitingFirstVisual.load(std::memory_order_acquire);
-                if (speed > 1 && aheadCount)
+                const bool multiFrameKick = (speed > 1) || !skipSubCopy;
+                if (multiFrameKick && aheadCount)
                 {
                     DrawJob& nj = aheadJobs[(aheadHead + aheadCount - 1) % 3];
                     nj.KeepLater(skipSubCopy);
@@ -11803,7 +11804,7 @@ int main(int argc, char** argv)
                     }
                 }
                 emuThread.Kick();
-                if (speed == 1 && aheadCount)
+                if (!multiFrameKick && aheadCount)
                 {
                     DrawJob& nj = aheadJobs[(aheadHead + aheadCount - 1) % 3];
                     nj.KeepLater(skipSubCopy);

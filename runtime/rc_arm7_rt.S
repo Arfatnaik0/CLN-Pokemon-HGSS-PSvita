@@ -2933,6 +2933,8 @@ rc_asm_hle_MIi_DmaSetParams_wait:
     asm_hle_check_stop
     cmp     r8, #44
     bxle    lr
+    cmp     r0, #0                  @ ch == 0 needs guest DMA0 completion before dummy clear
+    bxeq    lr
     cmp     r0, #3
     bxhi    lr
     str     r8, [r9, #OFF_RC_LEFT]

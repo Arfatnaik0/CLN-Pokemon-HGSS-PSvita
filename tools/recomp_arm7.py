@@ -115,6 +115,10 @@ THUMB_SIG_HLE = {
 
 
 def arm7_extra_hle_match(img, off, opc, a):
+    # Never apply runtime ASM HLEs inside NitroStartUp / CRT0 bootstrap (< 0x02004000):
+    # that code runs before decompression, and partial-slice MI_Cpu* HLEs exit to main SDK PCs.
+    if 0x02000000 <= a < 0x02004000:
+        return None
     entry = ARM7_ADDR_HLE.get((a, opc))
     if entry:
         name, follow = entry
@@ -133,6 +137,8 @@ def arm7_extra_hle_match(img, off, opc, a):
 
 
 def thumb_asm_hle_match(img, off, opc, a):
+    if 0x02000000 <= a < 0x02004000:
+        return None
     cands = THUMB_SIG_HLE.get(opc)
     if not cands:
         return None

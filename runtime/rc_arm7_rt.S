@@ -103,6 +103,10 @@
     .extern rc_hle_c_gxi_burst_prefix
     .extern rc_hle_c_dma_set_params
     .extern rc_hle_c_dma_set_params_wait
+    .extern rc_hle_c_send_gx_async
+    .extern rc_hle_c_uncompress_lz8
+    .extern rc_hle_c_os_save_context
+    .extern rc_hle_c_os_load_context
     .extern rc_msr_op
     .extern _ZN7melonDS14ARMInterpreter5A_SWPEPNS_3ARME
     .extern _ZN7melonDS14ARMInterpreter6A_SWPBEPNS_3ARME
@@ -2950,6 +2954,298 @@ rc_asm_hle_MIi_DmaSetParams_wait:
     sub     r8, r8, #32
     ldr     r12, [r9, #OFF_R14]
     b       rc_asm_indirect_nof
+
+// ============================================================================
+// Pass 29 Pure-ASM / Native HLEs:
+//   - rc_asm_hle_MI_SendGXCommandAsync (0x020D44A8 & 0x020D46AC): synchronous
+//     full-burst into Core 1 64K AsyncGeomState ring -> sets r2=0 and falls
+//     through to guest synchronous callback completion (0 DMA3, 0 IRQ_GXFIFO!).
+//   - rc_asm_hle_OS_EnableIrqMask / OS_DisableIrqMask / OS_ResetRequestIrqMask
+//   - rc_asm_hle_Sum16 (0x020725E8, Thumb NEON u16 horizontal checksum)
+//   - rc_asm_hle_MI_UncompressLZ8 (0x020D4BE8, native LZ10/LZ11 burst)
+//   - rc_asm_hle_OS_SaveContext (0x020D22D8) & OS_LoadContext (0x020D2324)
+// ============================================================================
+    .global rc_asm_hle_MI_SendGXCommandAsync
+    .align 2
+rc_asm_hle_MI_SendGXCommandAsync:
+    movw    r11, #:lower16:rc_async_g3d_active
+    movt    r11, #:upper16:rc_async_g3d_active
+    ldr     r11, [r11]
+    tst     r11, #1
+    bxeq    lr
+    cmp     r0, #3
+    bxhi    lr
+    cmp     r2, #0
+    bxeq    lr
+    orr     r11, r1, r2
+    tst     r11, #3
+    bxne    lr
+    movw    r11, #0x1A20
+    movt    r11, #0x001E
+    ldr     r12, [r10, r11]         @ g[0] = GXi_DmaCopy32Async busy flag
+    cmp     r12, #0
+    bxne    lr
+    push    {r0-r3, r11, lr}        @ 24B, 8-byte aligned
+    str     r8, [r9, #OFF_RC_LEFT]
+    mov     r3, r2                  @ len
+    mov     r2, r1                  @ src
+    mov     r1, r0                  @ dmaNo
+    mov     r0, r9                  @ cpu
+    blx     rc_hle_c_send_gx_async
+    mov     r12, r0
+    ldr     r8, [r9, #OFF_RC_LEFT]
+    pop     {r0-r3, r11, lr}
+    cmp     r12, #0
+    movne   r2, #0                  @ fall through to guest r2==0 synchronous callback!
+    bx      lr
+
+    .global rc_asm_hle_OS_EnableIrqMask
+    .align 2
+rc_asm_hle_OS_EnableIrqMask:
+    asm_hle_check_stop
+    cmp     r8, #20
+    bxle    lr
+    ldr     r11, [r9, #OFF_NDS]
+    add     r11, r11, #NDS_OFF_IME0_HI
+    add     r11, r11, #NDS_OFF_IME0_LO
+    ldr     r2, [r11, #0]           @ IME[0]
+    ldr     r1, [r11, #8]           @ old IE[0]
+    ldr     r12, [r11, #16]         @ IF[0]
+    orr     r3, r1, r0              @ new IE[0]
+    tst     r2, #1
+    tstne   r3, r12
+    bxne    lr                      @ IRQ pending -> let guest deliver UpdateIRQ cleanly
+    str     r3, [r11, #8]
+    mov     r0, r1                  @ return old IE[0]
+    sub     r8, r8, #14
+    ldr     r12, [r9, #OFF_R14]
+    b       rc_asm_indirect_nof
+
+    .global rc_asm_hle_OS_DisableIrqMask
+    .align 2
+rc_asm_hle_OS_DisableIrqMask:
+    asm_hle_check_stop
+    cmp     r8, #20
+    bxle    lr
+    ldr     r11, [r9, #OFF_NDS]
+    add     r11, r11, #NDS_OFF_IME0_HI
+    add     r11, r11, #NDS_OFF_IME0_LO
+    ldr     r2, [r11, #0]           @ IME[0]
+    ldr     r1, [r11, #8]           @ old IE[0]
+    ldr     r12, [r11, #16]         @ IF[0]
+    bic     r3, r1, r0              @ new IE[0]
+    str     r3, [r11, #8]
+    mov     r0, r1                  @ return old IE[0]
+    mov     r1, #0
+    tst     r2, #1
+    tstne   r3, r12
+    movne   r1, #1
+    strb    r1, [r9, #OFF_IRQ]
+    sub     r8, r8, #14
+    ldr     r12, [r9, #OFF_R14]
+    b       rc_asm_indirect_nof
+
+    .global rc_asm_hle_OS_ResetRequestIrqMask
+    .align 2
+rc_asm_hle_OS_ResetRequestIrqMask:
+    asm_hle_check_stop
+    cmp     r8, #20
+    bxle    lr
+    tst     r0, #0x00200000         @ bit 21 (IRQ_GXFIFO) needs GPU3D.CheckFIFOIRQ()
+    bxne    lr
+    ldr     r11, [r9, #OFF_NDS]
+    add     r11, r11, #NDS_OFF_IME0_HI
+    add     r11, r11, #NDS_OFF_IME0_LO
+    ldr     r2, [r11, #0]           @ IME[0]
+    ldr     r1, [r11, #8]           @ IE[0]
+    ldr     r12, [r11, #16]         @ old IF[0]
+    bic     r3, r12, r0             @ new IF[0] (write-1-to-clear)
+    str     r3, [r11, #16]
+    mov     r0, r12                 @ return old IF[0]
+    mov     r12, #0
+    tst     r2, #1
+    tstne   r1, r3
+    movne   r12, #1
+    strb    r12, [r9, #OFF_IRQ]
+    sub     r8, r8, #14
+    ldr     r12, [r9, #OFF_R14]
+    b       rc_asm_indirect_nof
+
+    .global rc_asm_hle_Sum16
+    .align 2
+rc_asm_hle_Sum16:
+    asm_hle_check_stop
+    lsrs    r11, r1, #1             @ n = byteLen >> 1
+    beq     .L_s16_zero
+    tst     r0, #1
+    bxne    lr
+    cmp     r11, #0x8000
+    bxhi    lr
+    cmp     r8, #1
+    bxlt    lr
+    add     r12, r11, r11, lsl #2   @ n * 5
+    lsl     r12, r12, #1            @ n * 10
+    add     r12, r12, #14           @ cost = n * 10 + 14
+    cmp     r11, #256
+    bls     1f
+    add     r12, r12, #8
+    cmp     r8, r12
+    bxle    lr
+    sub     r12, r12, #8
+1:  push    {r4-r7, r12, lr}        @ 24B, 8-byte aligned ([sp,#16]=cost)
+    mov     r5, r0
+    lsl     r6, r11, #1             @ byteLen & ~1
+    bl      .L_hle_resolve_src_range
+    cmp     r5, #0
+    beq     .L_s16_fail
+    lsr     r2, r1, #1              @ exact exit r2 = n
+    mov     r7, r2
+    cmp     r7, #8
+    blo     .L_s16_h1_init
+    vmov.i16 q0, #0
+.L_s16_q8:
+    vld1.16 {q1}, [r5]!
+    vadd.i16 q0, q0, q1
+    sub     r7, r7, #8
+    cmp     r7, #8
+    bhs     .L_s16_q8
+    vadd.i16 d0, d0, d1
+    vpaddl.u16 d0, d0
+    vpadd.u32 d0, d0, d0
+    vmov.32 r0, d0[0]
+    b       .L_s16_h1
+.L_s16_h1_init:
+    mov     r0, #0
+.L_s16_h1:
+    cmp     r7, #0
+    beq     .L_s16_done
+.L_s16_h1_lp:
+    ldrh    r11, [r5], #2
+    add     r0, r0, r11
+    subs    r7, r7, #1
+    bne     .L_s16_h1_lp
+.L_s16_done:
+    uxth    r0, r0
+    mov     r1, r0
+    pop     {r4-r7, r12, lr}
+    sub     r8, r8, r12
+    ldr     r12, [r9, #OFF_R14]
+    b       rc_asm_indirect_nof
+.L_s16_fail:
+    pop     {r4-r7, r12, pc}
+.L_s16_zero:
+    cmp     r8, #16
+    bxle    lr
+    mov     r0, #0
+    mov     r2, #0
+    sub     r8, r8, #10
+    ldr     r12, [r9, #OFF_R14]
+    b       rc_asm_indirect_nof
+
+    .global rc_asm_hle_MI_UncompressLZ8
+    .align 2
+rc_asm_hle_MI_UncompressLZ8:
+    asm_hle_check_stop
+    cmp     r8, #40
+    bxle    lr
+    push    {r0-r3, r11, lr}        @ 24B, 8-byte aligned
+    str     r8, [r9, #OFF_RC_LEFT]
+    mov     r2, r1                  @ dst
+    mov     r1, r0                  @ src
+    mov     r0, r9                  @ cpu
+    blx     rc_hle_c_uncompress_lz8
+    cmp     r0, #0
+    beq     .L_lz8_fail
+    ldr     r8, [r9, #OFF_RC_LEFT]
+    add     sp, sp, #24
+    ldr     r12, [r9, #OFF_R14]
+    b       rc_asm_indirect_nof
+.L_lz8_fail:
+    pop     {r0-r3, r11, pc}
+
+    .global rc_asm_hle_OS_SaveContext
+    .align 2
+rc_asm_hle_OS_SaveContext:
+    mrs     r11, cpsr               @ preserve live APSR (KEEPF)
+    push    {r11, lr}               @ 8B aligned ([sp,#0]=cpsr, [sp,#4]=fallback_lr)
+    ldrb    r12, [r9, #OFF_STOP]
+    cmp     r12, #0
+    bne     .L_osc_fail
+    cmp     r8, #64
+    ble     .L_osc_fail
+    tst     r0, #3
+    bne     .L_osc_fail
+    msr     cpsr_f, r11             @ restore exact live APSR before asm_spill_state
+    asm_spill_state
+    mov     r1, r0                  @ ctxAddr
+    mov     r0, r9                  @ cpu
+    movw    r2, #0x2320
+    movt    r2, #0x020D             @ resumePc = 0x020D2320
+    blx     rc_hle_c_os_save_context
+    cmp     r0, #0
+    beq     .L_osc_fail_reload
+    asm_reload_state
+    add     sp, sp, #8
+    ldr     r12, [r9, #OFF_R14]
+    b       rc_asm_indirect
+.L_osc_fail_reload:
+    asm_reload_state
+    add     sp, sp, #4
+    pop     {pc}
+.L_osc_fail:
+    pop     {r11, lr}
+    msr     cpsr_f, r11
+    bx      lr
+
+    .global rc_asm_hle_OS_LoadContext
+    .align 2
+rc_asm_hle_OS_LoadContext:
+    mrs     r11, cpsr               @ preserve live APSR (KEEPF)
+    push    {r11, lr}               @ 8B aligned
+    ldrb    r12, [r9, #OFF_STOP]
+    cmp     r12, #0
+    bne     .L_olc_fail
+    cmp     r8, #64
+    ble     .L_olc_fail
+    tst     r0, #3
+    bne     .L_olc_fail
+    msr     cpsr_f, r11
+    asm_spill_state
+    mov     r1, r0                  @ ctxAddr
+    mov     r0, r9                  @ cpu
+    blx     rc_hle_c_os_load_context
+    cmp     r0, #0
+    beq     .L_olc_fail_reload
+    mov     r12, r0                 @ targetPc | thumbBit
+    ldr     r11, [r9, #OFF_CPSR]
+    ldrb    r2, [r9, #OFF_IRQ]
+    cmp     r2, #0
+    beq     .L_olc_chain
+    tst     r11, #0x80
+    bne     .L_olc_chain
+    add     sp, sp, #8
+    ldr     r8, [r9, #OFF_RC_LEFT]
+    ldr     r10, [r9, #OFF_RC_MAINRAM]
+    add     lr, r9, #OFF_REGS
+    ldmia   lr, {r0-r7}
+    msr     cpsr_f, r11
+    b       rc_asm_exit_at
+.L_olc_chain:
+    add     sp, sp, #8
+    ldr     r8, [r9, #OFF_RC_LEFT]
+    ldr     r10, [r9, #OFF_RC_MAINRAM]
+    add     lr, r9, #OFF_REGS
+    ldmia   lr, {r0-r7}
+    msr     cpsr_f, r11
+    b       rc_asm_indirect
+.L_olc_fail_reload:
+    asm_reload_state
+    add     sp, sp, #4
+    pop     {pc}
+.L_olc_fail:
+    pop     {r11, lr}
+    msr     cpsr_f, r11
+    bx      lr
 
     .global rc_asm_hle_CP_SaveContext
     .align 2

@@ -752,4 +752,251 @@ void rc_hle_c_dma_set_params_wait(ARMv5* cpu, u32 ch, u32 src, u32 dst, u32 cnt)
     cpu->CPSR = (cpu->CPSR & ~0x80u) | savedI;
 }
 
+// Pass 29: Synchronously burst an entire MI_SendGXCommandAsyncFast (0x020D44A8) or
+// MI_SendGXCommandAsync (0x020D46AC) display list directly into Core 1's 64K AsyncGeomState
+// SPSC ring buffer when async geometry is active and no prior GX DMA is in flight.
+// Returns 1 if handled (caller sets r2 = 0 and falls into the synchronous callback path),
+// or 0 to fall back to the guest DMA + IRQ_GXFIFO path.
+u32 rc_hle_c_send_gx_async(ARMv5* cpu, u32 dmaNo, u32 src, u32 len)
+{
+    auto& gpu3d = cpu->NDS.GPU.GPU3D;
+    if (!gpu3d.GeometryEnabled || !gpu3d.IsAsyncGeomActive())
+        return 0u;
+    if (dmaNo > 3u || len == 0u || len > 0x40000u || ((src | len) & 3u) != 0u)
+        return 0u;
+    if ((cpu->NDS.GXFIFODMAMask & (1u << dmaNo)) != 0u || (cpu->NDS.CPUStop & (1u << dmaNo)) != 0u)
+        return 0u;
+    u8* const ram = cpu->NDS.MainRAM;
+    if (!ram || cpu->NDS.MainRAMMask != 0x3FFFFFu)
+        return 0u;
+    u32 busy = 0;
+    memcpy(&busy, ram + 0x1E1A20u, 4);
+    if (busy != 0u)
+        return 0u;
+    const u32 srcOff = src - 0x02000000u;
+    if (srcOff >= 0x003E0000u || len > 0x003E0000u - srcOff)
+        return 0u;
+    gpu3d.WriteToGXFIFO_Burst(reinterpret_cast<const u32*>(ram + srcOff), len >> 2);
+    const s32 cost = (s32)std::min<u32>((len >> 4) + 24u, (u32)std::max<s32>(24, cpu->RcLeft - 32));
+    cpu->RcLeft -= cost;
+    return 1u;
+}
+
+// Pass 29: Fast native MI_UncompressLZ8 (0x020D4BE8, supports both LZ10 and LZ11).
+// Eliminates byte-by-byte SWPB overhead during Goldenrod map/texture/NARC streaming.
+// Falls back cleanly via FastWritePtr if dst overlaps any active code page (SMC-safe).
+u32 rc_hle_c_uncompress_lz8(ARMv5* cpu, u32 srcAddr, u32 dstAddr)
+{
+    const u8* const hdrPtr = FastReadPtr(cpu, srcAddr, 4u);
+    if (!hdrPtr) return 0u;
+    u32 hdr = 0;
+    memcpy(&hdr, hdrPtr, 4);
+    const u32 outSize = hdr >> 8;
+    const bool ext = (hdr & 0x0Fu) != 0u;
+    if (outSize == 0u || outSize > 0x100000u)
+        return 0u;
+
+    // Require source in MainRAM (or DTCM) and destination in MainRAM/DTCM outside active code pages.
+    u8* const dstBase = FastWritePtr(cpu, dstAddr, outSize);
+    if (!dstBase) return 0u;
+
+    const u8* srcBase = nullptr;
+    u32 srcAvail = 0;
+    if (srcAddr >= 0x02000000u && srcAddr < 0x02400000u && cpu->RcFastRead && cpu->RcMainRAM &&
+        cpu->ITCMSize <= 0x02000000u && !(cpu->DTCMBase >= 0x02000000u && cpu->DTCMBase < 0x02400000u))
+    {
+        srcBase = cpu->RcMainRAM + (srcAddr - 0x02000000u);
+        srcAvail = 0x02400000u - srcAddr;
+    }
+    else if ((srcAddr & cpu->DTCMMask) == cpu->DTCMBase && cpu->RcFastRead)
+    {
+        const u32 off = srcAddr & (DTCMPhysicalSize - 1u);
+        srcBase = &cpu->DTCM[off];
+        srcAvail = DTCMPhysicalSize - off;
+    }
+    else
+    {
+        return 0u;
+    }
+
+    // Refuse overlapping src/dst ranges (in-place decompression falls back to guest code).
+    if (dstBase + outSize > srcBase && srcBase + srcAvail > dstBase)
+    {
+        // Only safe if src is strictly beyond dst + outSize (disjoint in memory)
+        if (srcBase < dstBase + outSize)
+            return 0u;
+    }
+
+    const u8* s = srcBase + 4;
+    const u8* const sEnd = srcBase + srcAvail;
+    u8* d = dstBase;
+    s32 rem = (s32)outSize;
+
+    while (rem > 0)
+    {
+        if (s >= sEnd) return 0u;
+        u8 flags = *s++;
+        for (int bit = 0; bit < 8 && rem > 0; bit++, flags <<= 1)
+        {
+            if ((flags & 0x80u) == 0u)
+            {
+                if (s >= sEnd) return 0u;
+                *d++ = *s++;
+                rem--;
+            }
+            else
+            {
+                if (s >= sEnd) return 0u;
+                u32 b0 = *s;
+                u32 len;
+                if (!ext)
+                {
+                    len = 3u + (b0 >> 4);
+                    s++;
+                }
+                else
+                {
+                    if ((b0 & 0xE0u) != 0u)
+                    {
+                        len = 1u + (b0 >> 4);
+                        s++;
+                    }
+                    else
+                    {
+                        s++;
+                        u32 base = (b0 & 0x0Fu) << 4;
+                        if (b0 & 0x10u)
+                        {
+                            if (s >= sEnd) return 0u;
+                            base = (base << 8) + ((u32)(*s++) << 4) + 0x100u;
+                        }
+                        base += 0x11u;
+                        if (s >= sEnd) return 0u;
+                        b0 = *s++;
+                        len = base + (b0 >> 4);
+                    }
+                }
+                if (s >= sEnd) return 0u;
+                const u32 disp = (((b0 & 0x0Fu) << 8) | (u32)(*s++)) + 1u;
+                if ((size_t)(d - dstBase) < disp || (s32)len > rem)
+                    return 0u;
+                rem -= (s32)len;
+                const u8* ref = d - disp;
+                if (disp >= len)
+                {
+                    memcpy(d, ref, len);
+                    d += len;
+                }
+                else if (disp == 1u)
+                {
+                    memset(d, *ref, len);
+                    d += len;
+                }
+                else
+                {
+                    for (u32 k = 0; k < len; k++)
+                        *d++ = *ref++;
+                }
+            }
+        }
+    }
+
+    const s32 cost = (s32)std::min<u32>(outSize * 6u + 32u, (u32)std::max<s32>(32, cpu->RcLeft - 16));
+    cpu->RcLeft -= cost;
+    return 1u;
+}
+
+// Pass 29: Direct OS_SaveContext (0x020D22D8) & OS_LoadContext (0x020D2324) HLEs.
+// Eliminates 4x slow rc_asm_msr mode-switch exits + ldm^ + subs pc, lr, #4 per thread switch.
+u32 rc_hle_c_os_save_context(ARMv5* cpu, u32 ctxAddr, u32 resumePc)
+{
+    if (cpu->NDS.ConsoleType != 0 || (ctxAddr & 3u) != 0u)
+        return 0u;
+    if ((cpu->CPSR & 0x1Fu) != 0x1Fu) // SYS mode only (99.9% of calls)
+        return 0u;
+    u8* const raw = FastWritePtr(cpu, ctxAddr, 0x64u);
+    if (!raw) return 0u;
+
+    u32* const ctx = reinterpret_cast<u32*>(raw);
+    auto& nds = cpu->NDS;
+    const s32 spent = cpu->RcBudget - cpu->RcLeft;
+    const u64 now9 = nds.ARM9Timestamp + (spent > 0 ? (u32)spent : 0u);
+    u32 extra = 0;
+    if (!nds.SaveMathContextAt(ctx + 18, now9, extra))
+        return 0u;
+
+    const u32 origCpsr = cpu->CPSR;
+    ctx[0] = origCpsr;
+    ctx[1] = 1u;                 // saved r0 = 1 (returned when resumed via OS_LoadContext)
+    ctx[2] = ctxAddr;            // saved r1 = ctxAddr
+    ctx[3] = origCpsr;           // saved r2 = origCpsr
+    memcpy(ctx + 4, &cpu->R[3], 12 * sizeof(u32)); // r3..r14
+    ctx[16] = resumePc;          // pc+4 (0x020D2320 -> subs pc, lr, #4 lands at 0x020D231C bx lr)
+    ctx[17] = cpu->R_SVC[0];     // sp_svc (exact since current mode is SYS)
+
+    cpu->R[0] = 0u;
+    cpu->R[1] = ctxAddr;
+    cpu->R[2] = origCpsr;
+    cpu->RcLeft -= (s32)(56u + extra);
+    return 1u;
+}
+
+u32 rc_hle_c_os_load_context(ARMv5* cpu, u32 ctxAddr)
+{
+    if (cpu->NDS.ConsoleType != 0 || (ctxAddr & 3u) != 0u)
+        return 0u;
+    const u32 oldCpsr = cpu->CPSR;
+    const u32 oldMode = oldCpsr & 0x1Fu;
+    if (oldMode != 0x1Fu && oldMode != 0x12u && oldMode != 0x13u)
+        return 0u;
+    const u8* const raw = FastReadPtr(cpu, ctxAddr, 0x64u);
+    if (!raw) return 0u;
+
+    const u32* const ctx = reinterpret_cast<const u32*>(raw);
+    const u32 newCpsr = ctx[0];
+    const u32 newMode = newCpsr & 0x1Fu;
+    if (newMode != 0x1Fu && newMode != 0x10u)
+        return 0u;
+
+    auto& nds = cpu->NDS;
+    const s32 spent = cpu->RcBudget - cpu->RcLeft;
+    const u64 now9 = nds.ARM9Timestamp + (spent > 0 ? (u32)spent : 0u);
+    nds.RestoreMathContextAt(ctx + 18, now9);
+
+    const u32 ctxPcPlus4 = ctx[16];
+    const u32 newSpSvc = ctx[17];
+
+    // Exact architectural sequence of 0x020D2338..0x020D2360:
+    // Switch current mode -> SVC (0xD3), write SPSR_svc, sp_svc, lr_svc,
+    // then switch SVC -> newCpsr (SYS/USR) and load user/sys R[0..14].
+    const u32 svcCpsr = (oldCpsr & ~0x1Fu) | 0xD3u;
+    cpu->CPSR = svcCpsr;
+    cpu->UpdateMode(oldCpsr, svcCpsr);
+    cpu->R_SVC[2] = newCpsr;
+    cpu->R[13] = newSpSvc;
+    cpu->R[14] = ctxPcPlus4;
+
+    cpu->CPSR = newCpsr;
+    cpu->UpdateMode(svcCpsr, newCpsr);
+    memcpy(cpu->R, ctx + 1, 15 * sizeof(u32));
+
+    u32 targetPc = ctxPcPlus4 - 4u;
+    if (targetPc == 0x020D231Cu && (newCpsr & 0x20u) == 0u)
+    {
+        // Fast-forward through 0x020D231C (`bx lr`) directly to caller return address!
+        const u32 lr = cpu->R[14];
+        if (lr & 1u)
+            cpu->CPSR |= 0x20u;
+        targetPc = lr;
+        cpu->RcLeft -= 60;
+    }
+    else
+    {
+        if (newCpsr & 0x20u)
+            targetPc |= 1u;
+        cpu->RcLeft -= 56;
+    }
+    return targetPc ? targetPc : 0u;
+}
+
 } // extern "C"

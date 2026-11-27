@@ -99,15 +99,32 @@ ARM7_SIG_HLE = {
         ('rc_asm_hle_ulmod', (0xE3A04001, 0xE1935002, 0x1A000001, 0xE8BD58F0, 0xE12FFF1E, 0xE1915003)),
     ],
     0xE92D500F: [('rc_asm_hle_BIOS_IrqHandler', (0xEE190F11, 0xE3C000FF, 0xE2800901, 0xE1A0E00F, 0xE510F004))],
+    # Pass 29: address-independent NitroSDK IRQ mask + LZ8 decompression HLEs (HG == SS == Platinum)
+    0xE59F3024: [('rc_asm_hle_OS_EnableIrqMask', (0xE3A01000, 0xE1D320B0, 0xE1C310B0, 0xE5931008, 0xE1810000, 0xE5830008, 0xE1D300B0, 0xE1A00001, 0xE1C320B0, 0xE12FFF1E, 0x04000208))],
+    0xE59FC024: [('rc_asm_hle_OS_DisableIrqMask', (0xE3A02000, 0xE1DC30B0, 0xE1E01000, 0xE1CC20B0, 0xE59C0008, 0xE0001001, 0xE58C1008, 0xE1DC10B0, 0xE1CC30B0, 0xE12FFF1E, 0x04000208))],
+    0xE59F3020: [('rc_asm_hle_OS_ResetRequestIrqMask', (0xE3A01000, 0xE1D320B0, 0xE1C310B0, 0xE593100C, 0xE583000C, 0xE1D300B0, 0xE1A00001, 0xE1C320B0, 0xE12FFF1E, 0x04000208))],
+    0xE92D40F0: [('rc_asm_hle_MI_UncompressLZ8', (0xE4905004, 0xE1A02425, 0xE3A07000, 0xE315000F, 0x1A000000, 0xEA000000, 0xE3A07001, 0xE3520000, 0xDA000033, 0xE4D0E001, 0xE3A04008))],
 }
 # Address-pinned pure-ASM HLEs that reference HG/SS-specific static RAM globals:
 ARM7_ADDR_HLE = {
     (0x020D1004, 0xE92D43F8): ('rc_asm_hle_OS_SetIrqFunction', (0xE3A08000, 0xE3A0200C, 0xE59F406C, 0xE59F606C)),
     (0x020D108C, 0xE59F207C): ('rc_asm_hle_OS_GetIrqFunction', (0xE3A01000, 0xE3100001, 0x0A000015, 0xE3510008)),
     (0x020D45A0, 0xE92D4038): ('rc_asm_hle_GXi_DmaCopy32Async_ISR', (0xE59F0090, 0xE590500C, 0xE3550000, 0x08BD8038, 0xE59F0080, 0xE3550F76, 0xE590100C, 0x23A05F76)),
+    (0x020D44A8, 0xE92D4010): ('rc_asm_hle_MI_SendGXCommandAsync', (0xE1A04000, 0xE3520000, 0x1A000004, 0xE3530000, 0x08BD8010, 0xE59D0008, 0xE12FFF33, 0xE8BD8010, 0xE59F00C0)),
+    (0x020D46AC, 0xE92D4070): ('rc_asm_hle_MI_SendGXCommandAsync', (0xE1B04002, 0xE1A06000, 0xE1A05001, 0x1A000004, 0xE3530000, 0x08BD8070, 0xE59D0010, 0xE12FFF33, 0xE8BD8070, 0xE59F007C)),
+    (0x020D22D8, 0xE92D4001): ('rc_asm_hle_OS_SaveContext', (0xE2800048, 0xE59F1038, 0xE12FFF31, 0xE8BD4001, 0xE2801000, 0xE10F2000, 0xE4812004, 0xE3A000D3, 0xE121F000, 0xE581D040, 0xE121F002)),
+    (0x020D2324, 0xE92D4001): ('rc_asm_hle_OS_LoadContext', (0xE2800048, 0xE59F1030, 0xE12FFF31, 0xE8BD4001, 0xE10F1000, 0xE3C1101F, 0xE38110D3, 0xE121F001, 0xE4901004, 0xE16FF001, 0xE590D040)),
+}
+# ASM HLEs that read/preserve live APSR NZCV on entry (do not wipe entry liveness in flag analysis):
+ASM_EXTRA_KEEPF = {
+    'rc_asm_hle_OS_SaveContext',
+    'rc_asm_hle_OS_LoadContext',
 }
 THUMB_SIG_HLE = {
-    0xB418: [('rc_asm_hle_CalcMonChecksum', (0x2300, 0x1C1C, 0x2900, 0xD905, 0x7802, 0x1C64, 0x1C40, 0x189B, 0x428C, 0xD3F9, 0x1C18, 0xBC18, 0x4770))],
+    0xB418: [
+        ('rc_asm_hle_CalcMonChecksum', (0x2300, 0x1C1C, 0x2900, 0xD905, 0x7802, 0x1C64, 0x1C40, 0x189B, 0x428C, 0xD3F9, 0x1C18, 0xBC18, 0x4770)),
+        ('rc_asm_hle_Sum16', (0x2300, 0x1C1A, 0x084C, 0xD007, 0x8801, 0x1C52, 0x1C80, 0x1859, 0x0409, 0x0C0B, 0x42A2, 0xD3F7, 0x1C18, 0xBC18, 0x4770)),
+    ],
     0xB40F: [('rc_asm_hle_CryptMonData', (0xB5F8, 0x1C05, 0x2400, 0x084E, 0xD00A, 0xAF08, 0x1C38, 0xF000, 0xF810, 0x8829))],
     # Verify exact LCRNG polynomial literals 0x41C64E6D and 0x00006073 as well as code body!
     0x6802: [('rc_asm_hle_LCRNG_Next', (0x4905, 0x1C13, 0x434B, 0x4904, 0x1859, 0x6001, 0x0C08, 0x0400, 0x0C00, 0x4770, 0x46C0, 0x4E6D, 0x41C6, 0x6073, 0x0000))],
@@ -389,7 +406,7 @@ def compute_global_flag_liveness(sections, arm_tbl, thumb_tbl):
                 off = a - base
                 opc = struct.unpack_from('<I', img, off)[0]
                 hfn = recomp.hle_match(img, off, opc, a) or arm7_extra_hle_match(img, off, opc, a)
-                if (hfn in ASM_INLINE_HLES or hfn in NOF_CPP_HLES or (hfn and hfn.startswith('rc_asm_hle_'))) and (False, a) in nodes:
+                if (hfn in ASM_INLINE_HLES or hfn in NOF_CPP_HLES or (hfn and hfn.startswith('rc_asm_hle_') and hfn not in ASM_EXTRA_KEEPF)) and (False, a) in nodes:
                     r, kill, succs, ctgt, ret_k, kind = nodes[(False, a)]
                     nodes[(False, a)] = (FL_NONE, FL_NZCV, (), None, None, 'RET')
 
@@ -995,15 +1012,7 @@ class Arm7Emitter:
                 out.append('    cmp     r11, #0x003E0000')
                 out.append(f'    bhs     {slow_lbl}')
                 page_shift = 12
-            need_smc = (
-                size_bits == 8 or
-                self.sec.base < 0x02000000 or
-                self.sec.base >= 0xFFFF0000 or
-                self.sec.name == 'ds_protect' or
-                (0x0225E000 <= ins_a < 0x02262000) or
-                (self.sec.index == 0 and (ins_a < 0x02004000 or ins_a >= 0x020D0000))
-            )
-            if need_smc:
+            if self._need_smc(ins_a):
                 self._emit_ram_code_check(out, page_shift, slow_lbl)
             if size_bits == 32:
                 if isinstance(val_reg, int):
@@ -1437,6 +1446,15 @@ class Arm7Emitter:
             emit_mov_imm(stub, 'r12', target_guest | (1 if thumb else 0))
             stub.append('    b       rc_asm_exit_at')
             self.stubs.extend(stub)
+
+    def _need_smc(self, ins_a):
+        return (
+            self.sec.base < 0x02000000 or
+            self.sec.base >= 0xFFFF0000 or
+            self.sec.name == 'ds_protect' or
+            (0x0225E000 <= ins_a < 0x02262000) or
+            (self.sec.index == 0 and (ins_a < 0x02004000 or ins_a >= 0x020D0000))
+        )
 
     def _emit_ram_code_check(self, out, page_shift, slow_lbl):
         limit = self.code_limit >> (12 - page_shift)
@@ -1910,7 +1928,7 @@ class Arm7Emitter:
         stub.append(f'    b       {done_lbl}')
         self.stubs.extend(stub)
 
-    def _emit_mainram_stm_burst(self, out, rlist, next_pc_thumb, flags_live):
+    def _emit_mainram_stm_burst(self, out, rlist, next_pc_thumb, flags_live, ins_a=0):
         """Inline hardware STMIA burst into MainRAM (0x02000000..0x023DFFFF) for non-SP STMs."""
         slow_lbl = self.new_stub('mstm')
         done_lbl = self.new_stub('mstmdone')
@@ -1925,12 +1943,13 @@ class Arm7Emitter:
         emit_mov_imm(out, 'lr', 0x000F8000 - cnt)
         out.append('    cmp     r11, lr')
         out.append(f'    bhi     {slow_lbl}')
-        if cnt > 1:
-            out.append(f'    add     lr, r11, #{cnt - 1}')
-            out.append('    eor     lr, lr, r11')
-            out.append('    lsrs    lr, lr, #10')
-            out.append(f'    bne     {slow_lbl}')
-        self._emit_ram_code_check(out, 10, slow_lbl)
+        if self._need_smc(ins_a):
+            if cnt > 1:
+                out.append(f'    add     lr, r11, #{cnt - 1}')
+                out.append('    eor     lr, lr, r11')
+                out.append('    lsrs    lr, lr, #10')
+                out.append(f'    bne     {slow_lbl}')
+            self._emit_ram_code_check(out, 10, slow_lbl)
         out.append('    add     r11, r10, r11, lsl #2')
         if lo_regs:
             if len(lo_regs) == 1:
@@ -2059,7 +2078,7 @@ class Arm7Emitter:
             if rn == 13:
                 self._emit_dtcm_stm_burst(out, rlist, next_pc, flags_live)
             else:
-                self._emit_mainram_stm_burst(out, rlist, next_pc, flags_live)
+                self._emit_mainram_stm_burst(out, rlist, next_pc, flags_live, a)
             return True, False, 0
         else:
             has_pc = bool(rlist & (1 << 15))
@@ -2466,7 +2485,7 @@ class Arm7Emitter:
             out.append(f'    mov     r12, r{rb}')
             if handler == 'T_STMIA':
                 out.append(f'    add     r{rb}, r{rb}, #{bytes_sz}')
-                self._emit_mainram_stm_burst(out, rlist, next_pc_t, flags_live)
+                self._emit_mainram_stm_burst(out, rlist, next_pc_t, flags_live, a)
             else:
                 if not (rlist & (1 << rb)):
                     out.append(f'    add     r{rb}, r{rb}, #{bytes_sz}')

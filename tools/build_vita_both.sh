@@ -37,6 +37,9 @@ ensure_codegen() {
 build_one() {
   local game="$1" bdir="$2" target="$3" title="$4" out_vpk="$5"
   echo "=== [$game] Configuring & building $bdir ($target) ==="
+  if [[ "$REGEN" -eq 1 ]]; then
+    rm -f "$bdir"/libgamecode_*.a
+  fi
   cmake -B "$bdir" -GNinja -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_TOOLCHAIN_FILE="$VITASDK/share/vita.toolchain.cmake" \
     -DVITA_GAME="$game" \

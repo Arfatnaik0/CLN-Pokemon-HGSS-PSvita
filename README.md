@@ -1,16 +1,16 @@
 # Pokémon HeartGold & SoulSilver: PS Vita Port
 
+Native-speed single-screen **16:9 widescreen (`960×544`)** PlayStation Vita port of **Pokémon HeartGold** (`PKMNHG001`) and **Pokémon SoulSilver** (`PKMNSS001`), powered by static AOT ARMv5→ARMv7-A recompilation, native ARM7 HLE, and hardware-accelerated **`vitaGL` (SGX543MP4+)** 3D rendering across all 4 Vita CPU cores.
+
+<a href="https://www.buymeacoffee.com/arfatnaik0" target="_blank">
+  <img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" alt="Buy Me A Coffee" style="height: 45px !important;width: 162px !important;">
+</a> <br><br>
+
 | Widescreen 3D Overworld (`vitaGL`) | Single-Screen 16:9 Battle |
 | :---: | :---: |
 | ![HeartGold Overworld](images/HeartGold-1.png) | ![HeartGold Battle](images/HeartGold-3.png) |
 | **Single-Screen Menu & PlayStation Prompts** | **SoulSilver 3D Title Screen** |
 | ![HeartGold Menu](images/HeartGold-2.png) | ![SoulSilver Title](images/SoulSilver-1.png) |
-
-Native-speed single-screen **16:9 widescreen (`960×544`)** PlayStation Vita port of **Pokémon HeartGold** (`PKMNHG001`) and **Pokémon SoulSilver** (`PKMNSS001`), powered by static AOT ARMv5→ARMv7-A recompilation, native ARM7 HLE, and hardware-accelerated **`vitaGL` (SGX543MP4+)** 3D rendering across all 4 Vita CPU cores.
-
-<a href="https://www.buymeacoffee.com/arfatnaik0" target="_blank">
-  <img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" alt="Buy Me A Coffee" style="height: 45px !important;width: 162px !important;">
-</a>
 
 ## Features
 

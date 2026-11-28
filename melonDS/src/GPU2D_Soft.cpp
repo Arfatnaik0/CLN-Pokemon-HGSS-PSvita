@@ -414,6 +414,7 @@ struct PpuAsyncState
     std::atomic<u32> DrainWaiting[2]{0, 0};
     std::atomic<bool> Shutdown{false};
 
+    int last3DReader = -1;
     bool FrameAsync[2]{false, false};
     u32 SnapBgVramSeq[2]{0, 0};
     u32 SnapObjVramSeq[2]{0, 0};
@@ -1585,6 +1586,13 @@ void SoftRenderer::DrawScanline_BGOBJ(u32 line)
                 uint8x16_t hasSpec = vandq_u8(top.val[3], specialMask);
                 if (effect == 1)
                 {
+                    // Many battle lines enable all second targets and no first
+                    // targets (BLDCNT=3F40). Ordinary top pixels then pass through,
+                    // even when there is a sprite or 3D pixel underneath.
+                    const uint64x2_t candidates = vreinterpretq_u64_u8(
+                        vandq_u8(top.val[3], vorrq_u8(blend1Vec, specialMask)));
+                    if ((vgetq_lane_u64(candidates, 0) | vgetq_lane_u64(candidates, 1)) == 0)
+                        continue;
                     const auto bot = vld4q_u8(reinterpret_cast<const u8*>(&BGOBJLine[256 + i]));
                     hasSpec = vorrq_u8(hasSpec, vandq_u8(bot.val[3], specialMask));
                     const uint64x2_t sp64 = vreinterpretq_u64_u8(hasSpec);
@@ -1806,6 +1814,9 @@ void SoftRenderer::DrawBG_3D()
     }
     else
     {
+        // Hardware-composited battles supply a known transparent DS layer.
+        // A scrolled transparent line is still transparent in every window.
+        if (rc_3d_const_fill_mode.load(std::memory_order_acquire) == 1u) return;
 #if defined(__ARM_NEON) || defined(__ARM_NEON__)
         if (!(CurUnit->DispCnt & 0xE000))
         {
@@ -3570,8 +3581,12 @@ void PpuWorkerMain(PpuAsyncState* st, u32 num) noexcept
             if (nextLine < 191)
                 st->Owner->DrawSprites((u32)(nextLine + 1), wu);
 
-            st->WorkerPalReadIdx[num].store(snap.PalSlot, std::memory_order_release);
-            st->WorkerOamReadIdx[num].store(snap.OamSlot, std::memory_order_release);
+            // The producer consults these cursors only when the corresponding
+            // snapshot changes. CompletedLine still publishes every scanline.
+            if (nextLine == 0 || snap.PalSlot != st->LineSnaps[num][nextLine - 1].PalSlot)
+                st->WorkerPalReadIdx[num].store(snap.PalSlot, std::memory_order_release);
+            if (nextLine == 0 || snap.OamSlot != st->LineSnaps[num][nextLine - 1].OamSlot)
+                st->WorkerOamReadIdx[num].store(snap.OamSlot, std::memory_order_release);
             st->CompletedLine[num].store(nextLine, std::memory_order_release);
             nextLine++;
         }
@@ -3607,6 +3622,11 @@ inline void EnsurePpuWorker(PpuAsyncState* st, u32 num)
 inline void FillLineSnap(PpuAsyncState* st, GPU& gpu, u32 num, u32 line, u32* dstLine, bool trackRefDelta) noexcept
 {
     const Unit& u = (num == 0) ? gpu.GPU2D_A : gpu.GPU2D_B;
+    if (num == 0)
+    {
+        if (line == 0) st->last3DReader = -1;
+        if ((u.DispCnt & 8u) || u.CaptureLatch) st->last3DReader = (int)line;
+    }
     LineRegSnap& snap = st->LineSnaps[num][line];
     const u32 curRegSeq = rc_gpu2d_reg_seq[num];
     if (line == 0 || st->SnapRegSeq[num] != curRegSeq)
@@ -3737,6 +3757,13 @@ void PpuShutdownRenderer(Renderer2D* r)
     if (tCurPpuState == st)
         tCurPpuState = nullptr;
     delete st;
+}
+
+void PpuWaitFor3DReads(Renderer2D* r)
+{
+    PpuAsyncState* st = FindPpuStateByRenderer(r);
+    if (st && st->FrameAsync[0])
+        WaitPpuWorkerLine(st, 0, st->last3DReader);
 }
 
 void PpuJoinEngine(GPU& gpu, Renderer2D* r, u32 num)

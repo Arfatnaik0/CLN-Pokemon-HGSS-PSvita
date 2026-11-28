@@ -426,6 +426,9 @@ struct PadState
 #include "touchpad.h"
 #include "ui_lang_sdl.h"
 #include "controls.h"
+#ifdef __vita__
+#include "vita_dex_prompts.h"
+#endif
 #include "cheats.h"
 
 static int PadButtonFromName(const std::string& n)
@@ -5403,8 +5406,15 @@ int main(int argc, char** argv)
                 // The page is drawn on plain paper: the two most common colours in an empty
                 // strip of the top screen are the paper and its ruling, and the ruling is
                 // left out of the rearranged pieces so that they do not show as patches.
-                uint32_t paper = 0;
+                // The saved page contains the exact pixels used by the last
+                // histogram. Cursor and cry animation often change only the
+                // touch screen. Reuse the result only after comparing its input.
+                static bool rulingMatchesSavedPage = false;
+                const bool samePaper = rulingMatchesSavedPage &&
+                    !memcmp(g_dexPages[0] + 24 * 256, screens[0].pixels + 24 * 256, 107 * 256 * sizeof(uint32_t));
+                uint32_t paper = g_dexPaper;
                 std::vector<std::pair<int, uint32_t>> ruling;
+                if (!samePaper)
                 {
                     // Fast flat open-addressed histogram (avoids ~10k std::map RB-tree allocations/frame).
                     struct ColorHist
@@ -5485,6 +5495,10 @@ int main(int argc, char** argv)
                     std::sort(ruling.begin(), ruling.end());
                     if (ruling.size() > 3) ruling.resize(3);
                     if (line != paper) ruling.push_back({ 0, line });
+                    g_dexRuling.clear();
+                    for (auto& r : ruling) g_dexRuling.push_back(r.second);
+                }
+                {
                     sc.bgScreen = 0;
                     for (int i = 127 * 256 + 4; i < 131 * 256; i++)
                         if ((screens[0].pixels[i] & 0xFFFFFF) == paper)
@@ -5495,9 +5509,9 @@ int main(int argc, char** argv)
                         }
                 }
                 g_dexPaper = paper;
-                g_dexRuling.clear();
-                for (auto& r : ruling) g_dexRuling.push_back(r.second);
-                if (!fade && shift < 0)
+                rulingMatchesSavedPage = !fade && shift < 0;
+
+                if (rulingMatchesSavedPage)
                 {
                     memcpy(g_dexPages[0], screens[0].pixels, sizeof g_dexPages[0]);
                     memcpy(g_dexPages[1], screens[1].pixels, sizeof g_dexPages[1]);
@@ -5541,7 +5555,9 @@ int main(int argc, char** argv)
                 put(Crop(1, 0, 0, 256, 162), 128 + (W / 2 - 256 * b) / 2, headH + (room - 162 * b) / 2, b);
                 for (float x = L + 200; x < L + W; x += 40) put(Crop(0, 100, 0, 40, 18), x, 0, 1);
                 put(Crop(0, 0, 0, 220, 18), L, 0, 1);
-                for (float x = L; x < L + W; x += 6) put(Crop(1, 61, 162, 6, 28), x, 192 - footH, 1);
+                for (float x = L; x < L + W; x += 6)
+                    if (x < 0 || x + 6 > 256)
+                        put(Crop(1, 61, 162, 6, 28), x, 192 - footH, 1);
                 put(Crop(1, 0, 162, 256, 28), 0, 192 - footH, 1);
             }
         }
@@ -8391,6 +8407,7 @@ int main(int argc, char** argv)
         std::vector<uint16_t> edgeBlend[2];
 #ifdef __vita__
         uint64_t copiedBattleSerial = 0;
+        uint64_t inputPollTick = 0;
 #endif
 
         // For drawing while the next frame is emulated: copies of what that changes. The
@@ -8541,7 +8558,7 @@ int main(int argc, char** argv)
                 const size_t totalPx = (size_t)256 * (192 + scene.extraRows[i]);
                 if (screenPixels[i].size() != totalPx) screenPixels[i].resize(totalPx);
                 const int ry0 = copyRowY0[i], ry1 = copyRowY1[i];
-                if (ry1 > ry0)
+                if (ry1 > ry0 && old != screenPixels[i].data())
                     memcpy(screenPixels[i].data() + (size_t)ry0 * 256, old + (size_t)ry0 * 256, (size_t)(ry1 - ry0) * 256 * sizeof(uint32_t));
                 sc.pixels = screenPixels[i].data();
                 if (top == old) top = sc.pixels;
@@ -8772,6 +8789,9 @@ int main(int argc, char** argv)
 #ifdef __vita__
     const char* presentScene = nullptr;
     unsigned presentSceneChanges = 0;
+    double inputToSwapMs = 0;
+    unsigned timedInputs = 0;
+    int fieldReserveFrames = 0;
 #endif
     // Showing a frame in two steps: drawn (renderFrame), then handed to the screen
     // (presentFrame), which with `ahead` happens at the frame's own time, a while after.
@@ -9134,6 +9154,13 @@ int main(int argc, char** argv)
             presentScene = j.scene.name;
 #endif
             const uint64_t r = SDL_GetPerformanceCounter();
+#ifdef __vita__
+            if (j.inputPollTick && !j.wantShot)
+            {
+                inputToSwapMs += double(r - j.inputPollTick) * 1000.0 / perfFreq;
+                ++timedInputs;
+            }
+#endif
             if (lastPresentRet && !j.wantShot) presentIntervals.push_back((double)(r - lastPresentRet) * 1000.0 / perfFreq);
             lastPresentRet = r;
         }
@@ -9487,6 +9514,13 @@ int main(int argc, char** argv)
                 snprintf(extra, sizeof(extra), "; scene=%s changes=%u queued=%d",
                     presentScene ? presentScene : "none", presentSceneChanges, aheadCount);
                 tail += extra;
+                if (timedInputs)
+                {
+                    snprintf(extra, sizeof(extra), "; input poll to swap %.2f ms", inputToSwapMs / timedInputs);
+                    tail += extra;
+                    timedInputs = 0;
+                    inputToSwapMs = 0;
+                }
                 presentScene = nullptr;
                 presentSceneChanges = 0;
                 if (audio)
@@ -9524,6 +9558,9 @@ int main(int argc, char** argv)
         // than a tick, which reading the buttons alone misses while a slow menu page is drawn,
         // still counts as pressed for this one.)
         uint32_t padTaps = 0;
+#ifdef __vita__
+        const uint64_t inputPollTick = perfOn ? SDL_GetPerformanceCounter() : 0;
+#endif
 
         int outW = opt.composeW > 0 ? opt.composeW : 1280, outH = opt.composeH > 0 ? opt.composeH : 720;
 
@@ -11935,22 +11972,32 @@ int main(int argc, char** argv)
                     newest->KeepLater(!boot);
                     finishBattle(*newest);
                 }
-                emuThread.Kick();
-                if (singleFrameKick && newest) newest->KeepLater(true);
-
-                // Give steady VitaGL field scenes one more buffered picture when ARM9
-                // finishes early. A long frame can then present two queued pictures at
-                // their own deadlines while ARM9 continues, and a short frame refills it.
                 auto steadyField = [](const DrawJob& job) {
                     return job.scene.wide && !job.scene.narrow && job.wide.vitaGL &&
                         !job.wide.placed && !job.battleRender && !job.wantShot &&
                         std::strcmp(job.scene.name, "top") == 0;
                 };
-                const bool canBuffer = singleFrameKick && aheadCount >= 2 &&
-                    steadyField(aheadJobs[aheadHead]) && steadyField(*newest);
-                const int ready = aheadCount;
+                // Sample only a completed field frame, before the worker writes emuMs again.
+                const bool field = singleFrameKick && newest && steadyField(*newest);
+                if (!field) fieldReserveFrames = 0;
+                else if (emuMs >= 0.85 * paceTime * 1000.0) fieldReserveFrames = 45;
+                else if (fieldReserveFrames > 0) --fieldReserveFrames;
+                emuThread.Kick();
+                if (singleFrameKick && newest) newest->KeepLater(true);
+
+                const bool busyField = field && fieldReserveFrames > 0;
+                const bool canBuffer = busyField && aheadCount >= 2 && steadyField(aheadJobs[aheadHead]);
+                // A light field, party menu, or command selector can show the
+                // last completed frame while the next one runs.
+                const bool interactive = singleFrameKick && newest &&
+                    (!std::strncmp(newest->scene.name, "pokedex", 7) ||
+                     !std::strncmp(newest->scene.name, "battle-", 7) ||
+                     !std::strcmp(newest->scene.name, "party") || !std::strcmp(newest->scene.name, "bottom") ||
+                     !std::strcmp(newest->scene.name, "start-menu") ||
+                     (!busyField && field));
+                const int depth = interactive && aheadCount < 3 ? 1 : 2;
                 bool emuFinished = false;
-                while (aheadCount >= 2)
+                while (aheadCount >= depth)
                 {
                     DrawJob& oldest = aheadJobs[aheadHead];
                     if (!handleVitaFirstVisual(oldest))
@@ -11977,8 +12024,6 @@ int main(int argc, char** argv)
                     oldest.valid = false;
                     aheadHead = (aheadHead + 1) % 3;
                     aheadCount--;
-                    // Once a field has ended, drain the extra picture at the normal pace.
-                    if (!canBuffer && ready < 3) break;
                 }
                 if (newest) finishBattle(*newest);
                 if (!emuFinished) emuThread.Wait();
@@ -12230,6 +12275,16 @@ int main(int argc, char** argv)
 #endif
         if (!vitaBootSplashActive)
         {
+            DrawJob& job = ahead ? aheadJobs[(aheadHead + aheadCount) % 3] : pipelined ? pendingJob : nowJob;
+#ifdef __vita__
+            if (VitaDexPrompts::HasBar(bot) && appActive("Pokedex"))
+            {
+                auto& pixels = job.screenPixels[1];
+                pixels.assign(bot, bot + 256 * 192);
+                VitaDexPrompts::Draw(pixels.data(), cfg.controls, cfg.byLabel);
+                bot = pixels.data();
+            }
+#endif
             // The two screens with their per-pixel layer flags, for the merged view.
             auto& renderer2d = static_cast<GPU2D::SoftRenderer&>(nds->GPU.GetRenderer2D());
             const int topUnit = topUnitOf();
@@ -12741,19 +12796,6 @@ int main(int argc, char** argv)
             // waiting in the queue. Averaged over about a second, so that frames that come
             // quicker and slower in turn do not make the music speed up and slow down with
             // them (the queue takes up the difference).
-#ifdef __vita__
-            SDL_LockAudioDevice(audio);
-            const int queued = vitaAudio.Queued();
-            const bool primed = vitaAudio.Playing() || vitaAudio.Recovering();
-            const int queueTarget = vitaAudio.TargetFrames();
-            SDL_UnlockAudioDevice(audio);
-            constexpr int queueLimit = VitaAudioQueue::Capacity;
-#else
-            const int queued = (int)SDL_GetQueuedAudioSize(audio) / 4;
-            constexpr bool primed = true;
-            constexpr int queueTarget = 4800;
-            constexpr int queueLimit = 48000 / 4;
-#endif
             const uint64_t t = SDL_GetPerformanceCounter();
             if (audioTick)
             {
@@ -12761,7 +12803,19 @@ int main(int argc, char** argv)
                 if (dt < 0.25) audioSlow += (std::min(dt / frameTime, 4.0) - audioSlow) * 0.03;
             }
             audioTick = t;
+#ifdef __vita__
+            SDL_LockAudioDevice(audio);
+            const int queued = vitaAudio.Queued();
+            constexpr int queueLimit = VitaAudioQueue::Capacity;
+            const double slowdown = speed == 1 || steadyMusic ? vitaAudio.Slowdown(audioSlow) : 1.0;
+            SDL_UnlockAudioDevice(audio);
+#else
+            const int queued = (int)SDL_GetQueuedAudioSize(audio) / 4;
+            constexpr bool primed = true;
+            constexpr int queueTarget = 4800;
+            constexpr int queueLimit = 48000 / 4;
             const double slowdown = primed && (speed == 1 || steadyMusic) ? AudioQueueSlowdown(audioSlow, queued, queueTarget) : 1.0;
+#endif
             audioOut.clear();
             audioStretch.Process(audioBuf.data(), got, slowdown, audioOut);
             // VOLUME: scaled here, after the game's own mixing (silence at OFF, still queued, so
@@ -13671,13 +13725,15 @@ int main(int argc, char** argv)
                 lastFlat = flatTenths;
             }
             sceneMark(4);
-            DrawJob& job = ahead ? aheadJobs[(aheadHead + aheadCount) % 3] : pipelined ? pendingJob : nowJob;
             job.merged = merged;
             job.overlayUsed = overlayUsed;
             job.liveUsed = liveUsed;
             job.shoesBadgeActive = shoesBadgeActive;
             job.wantShot = wantShot && opt.windowShots;
             job.frameNo = frame;
+#ifdef __vita__
+            job.inputPollTick = inputPollTick;
+#endif
             job.outW = outW;
             job.outH = outH;
             job.rects[0] = rects[0];

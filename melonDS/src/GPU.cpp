@@ -61,6 +61,7 @@ void PpuStartLine0Sprites(GPU& gpu, Renderer2D* r);
 bool PpuTryStartAsyncFrame(GPU& gpu, Renderer2D* r, bool skip2D, bool skipSub2D, u32* fbA, u32* fbB);
 bool PpuAdvanceAsyncLine(GPU& gpu, Renderer2D* r, u32 line, bool skip2D, bool skipSub2D, u32* dstA, u32* dstB);
 void PpuJoinEngine(GPU& gpu, Renderer2D* r, u32 num);
+void PpuWaitFor3DReads(Renderer2D* r);
 }
 #include "GPU3D.h"
 
@@ -1099,6 +1100,10 @@ void GPU::StartHBlank(u32 line) noexcept
     }
     else if (VCount == 215)
     {
+        // The previous frame's 2D-A worker may still be reading the DS color
+        // buffer and its constant-fill flag. Finish that reader before the
+        // 3D renderer fills or starts writing the next frame into that buffer.
+        GPU2D::PpuWaitFor3DReads(GPU2D_Renderer.get());
         GPU3D.VCount215(*this);
     }
     else if (VCount == 262)

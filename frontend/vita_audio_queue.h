@@ -16,6 +16,15 @@ public:
     bool Playing() const { return playing; }
     bool Recovering() const { return recoverySamples > 0; }
     int TargetFrames() const { return Target + (Recovering() ? 2048 : 0); }
+    // Spend the buffered audio on isolated long frames before stretching a
+    // song. Resume queue correction below the startup reserve or during recovery.
+    double Slowdown(double frameRatio) const
+    {
+        if (!playing && !Recovering()) return 1.0;
+        if (!Recovering() && size >= Prime) return 1.0;
+        return std::max(1.0, frameRatio) *
+            (1.0 + 0.5 * (TargetFrames() - size) / TargetFrames());
+    }
     unsigned Underruns() const { return underruns; }
 
     void Reset()

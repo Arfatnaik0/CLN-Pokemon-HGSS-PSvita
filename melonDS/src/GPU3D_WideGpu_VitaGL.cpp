@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright 2026 ssrecomp / FullDex / PS Vita port contributors.
+// Modified 2026-11-28 for native-resolution foliage rendering and scene handoff.
 // PS Vita SGX543MP4+ hardware 3D renderer for ssrecomp widescreen view (via vitaGL / GLES2).
 #include "GPU3D_WideGpu_VitaGL.h"
 
@@ -41,6 +42,9 @@ struct VitaGLBatch
     u32 count = 0;
     u64 texKey = 0;       // 0 = untextured (white dummy tex)
     u8 pixels = 0;        // 0=all, 1=opaque only, 2=translucent only
+    bool fullAlpha = false; // polygon alpha is one
+    bool decal = false;     // texture alpha controls color only
+    bool unfogged = false;
     bool early = false;   // opaque & never discards -> no-discard shader (hardware HSR)
     bool depthLequal = false;
     bool depthWrite = true;
@@ -54,6 +58,8 @@ struct PendingTexUpload
     u16 h = 0;
     u8 wrapS = 0;         // 0=clamp, 1=repeat, 2=mirror
     u8 wrapT = 0;
+    bool allOpaque = true;
+    bool binaryAlpha = true;
     std::vector<u32> rgba;
 };
 
@@ -65,6 +71,7 @@ struct VitaGLScene
     bool valid = false;
     bool wDepth = false;
     bool blendEnabled = false;
+    bool usesTranslucentIds = false;
     float alphaRef = 0.0f;
     float clearColor[4] = { 0.f, 0.f, 0.f, 0.f };
     float clearDepthVal = 1.0f;
@@ -204,8 +211,10 @@ bool AnyBlockChanged(const u64* blocks, u32 words, u32 from, u32 to)
     return false;
 }
 
-void DecodeTextureRGBA8(const u8* texMem, const u8* palMem, u32 texParam, u32 texPal, u32* out)
+void DecodeTextureRGBA8(const u8* texMem, const u8* palMem, u32 texParam, u32 texPal, PendingTexUpload& up)
 {
+    u32 alphaAnd = 31, partial = 0;
+    u32* out = up.rgba.data();
     auto tex8 = [&](u32 a) -> u32 { return texMem[a & 0x7FFFFu]; };
     auto tex16 = [&](u32 a) -> u32 { a &= 0x7FFFEu; return (u32)texMem[a] | ((u32)texMem[a + 1] << 8); };
     auto pal16 = [&](u32 a) -> u32 { a &= 0x1FFFEu; return (u32)palMem[a] | ((u32)palMem[a + 1] << 8); };
@@ -317,10 +326,14 @@ void DecodeTextureRGBA8(const u8* texMem, const u8* palMem, u32 texParam, u32 te
             const u32 r8 = (r5 << 3) | (r5 >> 2);
             const u32 g8 = (g5 << 3) | (g5 >> 2);
             const u32 b8 = (b5 << 3) | (b5 >> 2);
+            alphaAnd &= alpha;
+            partial |= (alpha != 0u && alpha != 31u);
             const u32 a8 = (alpha << 3) | (alpha >> 2);
             out[pos] = r8 | (g8 << 8) | (b8 << 16) | (a8 << 24);
         }
     }
+    up.allOpaque = alphaAnd == 31u;
+    up.binaryAlpha = partial == 0;
 }
 
 inline float EvalFogFactor(u32 z, u32 fogOffset, u32 fogShift, const u8* fogDensity)
@@ -358,12 +371,14 @@ struct GlTexEntry
     u16 w = 0;
     u16 h = 0;
     u64 lastFrame = 0;
+    bool allOpaque = true, binaryAlpha = true;
 };
 
 struct GlState
 {
     bool initialized = false;
     bool failed = false;
+    GLuint progModulate = 0, progCutout = 0;
     GLuint progOpaque = 0;
     GLuint progAlpha = 0;
     GLint locOpTex = -1, locOpFade = -1, locOpFog = -1;
@@ -491,6 +506,26 @@ bool InitGL()
 
     g_gl.progOpaque = LinkCgProgram(vs, fsOp, "wide_opaque");
     g_gl.progAlpha = LinkCgProgram(vs, fsAl, "wide_alpha");
+    // Plain modulated geometry dominates field scenes. These optional shaders
+    // avoid evaluating decal, fog and fade for every native-resolution fragment.
+    auto linkModulate = [&](bool cutout) {
+        const char* code = cutout
+            ? "float4 main(uniform sampler2D u_tex, float4 c : COLOR, float4 uv : TEXCOORD0) : COLOR {"
+              " float4 t = tex2D(u_tex, uv.xy); if (t.a < 0.5) discard; return float4(t.rgb * c.rgb, 1.0); }"
+            : "float4 main(uniform sampler2D u_tex, float4 c : COLOR, float4 uv : TEXCOORD0) : COLOR {"
+              " return float4(tex2D(u_tex, uv.xy).rgb * c.rgb, 1.0); }";
+        const char* tag = cutout ? "wide_cutout" : "wide_modulate";
+        GLuint fs = CompileCgShader(GL_CG_FRAGMENT_SHADER_EXT, code, tag);
+        if (!fs) return GLuint(0);
+        GLuint prog = LinkCgProgram(vs, fs, tag);
+        glDeleteShader(fs);
+        return prog;
+    };
+    if (g_gl.progOpaque && g_gl.progAlpha)
+    {
+        g_gl.progModulate = linkModulate(false);
+        g_gl.progCutout = linkModulate(true);
+    }
     glDeleteShader(vs);
     glDeleteShader(fsOp);
     glDeleteShader(fsAl);
@@ -589,6 +624,9 @@ void UploadPendingTextures(const std::vector<PendingTexUpload>& uploads, const s
             glGenTextures(1, &tid);
             g_gl.texCache[up.key] = { tid, up.w, up.h, g_gl.frameCounter };
         }
+        auto& entry = g_gl.texCache.at(up.key);
+        entry.allOpaque = up.allOpaque;
+        entry.binaryAlpha = up.binaryAlpha;
         glBindTexture(GL_TEXTURE_2D, tid);
         if (reuseInPlace)
         {
@@ -679,7 +717,7 @@ bool BuildSceneRegs(const RenderRegs& g, Polygon* const* list, u32 count, int W,
 
     // Pick the oldest (lowest serial) free 6-buffer slot not currently held as pending,
     // front, prev-front (for 2-slot frameAhead), or rendering.
-    int slot = 0;
+    int slot = -1;
     {
         std::lock_guard<std::mutex> lock(g_sceneMutex);
         u64 oldestSerial = ~0ull;
@@ -694,11 +732,17 @@ bool BuildSceneRegs(const RenderRegs& g, Polygon* const* list, u32 count, int W,
                 slot = i;
             }
         }
+        if (slot < 0) return false;
+        // A queued draw can still ask for an old serial. Retire it before the
+        // builder releases the mutex and mutates this slot's vertex vectors.
+        g_scenes[slot].valid = false;
+        g_scenes[slot].serial = 0;
     }
 
     VitaGLScene& sc = g_scenes[slot];
     sc.w = W;
     sc.h = H;
+    sc.usesTranslucentIds = false;
     sc.verts.clear();
     sc.batches.clear();
     std::vector<PendingTexUpload> newUploads;
@@ -838,7 +882,7 @@ bool BuildSceneRegs(const RenderRegs& g, Polygon* const* list, u32 count, int W,
             up.wrapS = (texParam & (1u << 16)) ? ((texParam & (1u << 18)) ? 2u : 1u) : 0u;
             up.wrapT = (texParam & (1u << 17)) ? ((texParam & (1u << 19)) ? 2u : 1u) : 0u;
             up.rgba.resize((size_t)tw * th);
-            DecodeTextureRGBA8(texMem, palMem, texParam, texPal, up.rgba.data());
+            DecodeTextureRGBA8(texMem, palMem, texParam, texPal, up);
             newUploads.push_back(std::move(up));
             meta->valid = true;
         }
@@ -1070,12 +1114,18 @@ bool BuildSceneRegs(const RenderRegs& g, Polygon* const* list, u32 count, int W,
     // Pass 1: Opaque non-decal polygons (sorted by early-Z + texture key to minimize state switches!)
     // Since hardware Z-buffer resolves opaque occlusion regardless of draw order (except rare exact-Z ties,
     // which DS resolves by first-drawn winning with GL_LESS — so we preserve game order within runs!).
-    auto pushBatch = [&](u32 first, u32 vcnt, u64 texKey, u8 pixels, bool early, bool lequal, bool dwrite, u8 pid) {
+    auto pushBatch = [&](const Polygon* poly, u32 first, u32 vcnt, u64 texKey, u8 pixels, bool early, bool lequal, bool dwrite, u8 pid) {
         if (!vcnt) return;
+        const u32 alpha = (poly->Attr >> 16) & 31u;
+        const bool fullAlpha = alpha == 0 || alpha == 31;
+        const bool decal = texKey && (poly->Attr & (1u << 4));
+        const bool unfogged = !(fogEnabled && fogColorOn && (poly->Attr & (1u << 15)));
+        sc.usesTranslucentIds |= pixels == 2;
         if (!sc.batches.empty())
         {
             VitaGLBatch& prev = sc.batches.back();
             if (prev.first + prev.count == first && prev.texKey == texKey && prev.pixels == pixels &&
+                prev.fullAlpha == fullAlpha && prev.decal == decal && prev.unfogged == unfogged &&
                 prev.early == early && prev.depthLequal == lequal && prev.depthWrite == dwrite && prev.polyId == pid)
             {
                 prev.count += vcnt;
@@ -1083,6 +1133,9 @@ bool BuildSceneRegs(const RenderRegs& g, Polygon* const* list, u32 count, int W,
             }
         }
         VitaGLBatch b;
+        b.fullAlpha = fullAlpha;
+        b.decal = decal;
+        b.unfogged = unfogged;
         b.first = first;
         b.count = vcnt;
         b.texKey = texKey;
@@ -1102,7 +1155,7 @@ bool BuildSceneRegs(const RenderRegs& g, Polygon* const* list, u32 count, int W,
         const bool early = neverDiscards(poly);
         const u32 first = (u32)sc.verts.size();
         appendPoly(poly, texKey, 0, early);
-        pushBatch(first, (u32)sc.verts.size() - first, texKey, 0, early, false, true, 0);
+        pushBatch(poly, first, (u32)sc.verts.size() - first, texKey, 0, early, false, true, 0);
     }
 
     // Pass 2: Decals & Translucent polygons strictly in game order
@@ -1125,9 +1178,9 @@ bool BuildSceneRegs(const RenderRegs& g, Polygon* const* list, u32 count, int W,
         const u32 vcnt = (u32)sc.verts.size() - first;
         if (!vcnt) continue;
         if (hasOpaque)
-            pushBatch(first, vcnt, texKey, hasTrans ? 1u : 0u, false, lequal, true, 0);
+            pushBatch(poly, first, vcnt, texKey, hasTrans ? 1u : 0u, false, lequal, true, 0);
         if (hasTrans)
-            pushBatch(first, vcnt, texKey, 2u, false, lequal, writeDepth, pid);
+            pushBatch(poly, first, vcnt, texKey, 2u, false, lequal, writeDepth, pid);
     }
 
     if (!newEvicts.empty() || !newUploads.empty())
@@ -1137,9 +1190,9 @@ bool BuildSceneRegs(const RenderRegs& g, Polygon* const* list, u32 count, int W,
         for (auto& up : newUploads) g_pendingUploads.push_back(std::move(up));
     }
 
-    sc.valid = true;
     {
         std::lock_guard<std::mutex> lock(g_sceneMutex);
+        sc.valid = true;
         g_pendingIdx = slot;
     }
     return true;
@@ -1156,6 +1209,7 @@ void Publish()
         if (g_frontIdx >= 0 && g_frontIdx != g_pendingIdx)
             g_prevFrontIdx = g_frontIdx;
         g_frontIdx = g_pendingIdx;
+        g_pendingIdx = -1;
         g_frontSerial.store(newSerial, std::memory_order_release);
         g_hasScene.store(true, std::memory_order_release);
     }
@@ -1275,8 +1329,9 @@ bool RenderScene(int vx, int vy, int vw, int vh, int outW, int outH, float fadeK
     // When preserving an underlying 2D BG behind transparent ClearAlpha==0 (Battles/Bag),
     // seed stencil bit 0x80 so translucent 3D polygons alpha-blend directly over BG3!
     const u8 effClearStencil = keepUnderlyingBg ? 0x80u : sc.clearStencil;
-    glClearStencil(effClearStencil);
-    glClear((keepUnderlyingBg ? 0u : GL_COLOR_BUFFER_BIT) | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+    if (sc.usesTranslucentIds) glClearStencil(effClearStencil);
+    glClear((keepUnderlyingBg ? 0u : GL_COLOR_BUFFER_BIT) | GL_DEPTH_BUFFER_BIT |
+            (sc.usesTranslucentIds ? GL_STENCIL_BUFFER_BIT : 0u));
 
     if (!sc.verts.empty() && !sc.batches.empty())
     {
@@ -1305,8 +1360,12 @@ bool RenderScene(int vx, int vy, int vw, int vh, int outW, int outH, float fadeK
 
         glEnable(GL_DEPTH_TEST);
         glDepthRangef(0.0f, 1.0f);
-        glEnable(GL_STENCIL_TEST);
-        glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
+        if (sc.usesTranslucentIds)
+        {
+            glEnable(GL_STENCIL_TEST);
+            glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
+        }
+        else glDisable(GL_STENCIL_TEST);
 
         GLuint curProg = 0;
         GLuint curTex = 0;
@@ -1325,7 +1384,7 @@ bool RenderScene(int vx, int vy, int vw, int vh, int outW, int outH, float fadeK
                 glUniform4f(g_gl.locOpFade, fadeScale, fadeScale, fadeScale, fadeAdd);
                 glUniform4f(g_gl.locOpFog, sc.fogColor[0], sc.fogColor[1], sc.fogColor[2], 1.0f);
             }
-            else
+            else if (prog == g_gl.progAlpha)
             {
                 glUniform1i(g_gl.locAlTex, 0);
                 glUniform4f(g_gl.locAlFade, fadeScale, fadeScale, fadeScale, fadeAdd);
@@ -1335,11 +1394,13 @@ bool RenderScene(int vx, int vy, int vw, int vh, int outW, int outH, float fadeK
 
         auto bindTex = [&](u64 key) {
             GLuint tid = g_gl.whiteTex;
+            const GlTexEntry* texture = nullptr;
             if (key != 0ull)
             {
                 auto it = g_gl.texCache.find(key);
                 if (it != g_gl.texCache.end())
                 {
+                    texture = &it->second;
                     tid = it->second.id;
                     it->second.lastFrame = g_gl.frameCounter;
                 }
@@ -1349,32 +1410,45 @@ bool RenderScene(int vx, int vy, int vw, int vh, int outW, int outH, float fadeK
                 curTex = tid;
                 glBindTexture(GL_TEXTURE_2D, tid);
             }
+            return texture;
         };
 
         for (const VitaGLBatch& b : sc.batches)
         {
-            bindTex(b.texKey);
+            const GlTexEntry* texture = bindTex(b.texKey);
+            // Use the metadata of the bound GL texture. Ahead-of-time frames
+            // can share a key with a newer upload that changed its alpha.
+            const bool solid = b.fullAlpha && (b.decal || !texture || texture->allOpaque);
+            const bool binary = solid || (b.fullAlpha && texture && texture->binaryAlpha);
+            if (b.pixels == 2 && binary) continue;
+            const bool passesOne = b.pixels == 1 || sc.alphaRef < 1.0f;
+            const bool plain = !b.decal && b.unfogged && fadeK == 1.0f && whiteK == 0.0f;
             const GLenum dfunc = sc.wDepth
                 ? (b.depthLequal ? GL_GEQUAL : GL_GREATER)
                 : (b.depthLequal ? GL_LEQUAL : GL_LESS);
             glDepthFunc(dfunc);
             glDepthMask(b.depthWrite ? GL_TRUE : GL_FALSE);
 
-            if (b.early)
+            if (b.early || (solid && passesOne))
             {
-                bindProg(g_gl.progOpaque);
+                bindProg(plain && g_gl.progModulate ? g_gl.progModulate : g_gl.progOpaque);
                 if (curBlend) { glDisable(GL_BLEND); curBlend = false; }
-                glStencilFunc(GL_ALWAYS, 0x80, 0xFF);
+                if (sc.usesTranslucentIds) glStencilFunc(GL_ALWAYS, 0x80, 0xFF);
                 glDrawArrays(GL_TRIANGLES, (GLint)b.first, (GLsizei)b.count);
             }
             else if (b.pixels != 2)
             {
                 // Opaque cutout or opaque pixels of a mixed polygon
-                bindProg(g_gl.progAlpha);
-                const float minA = (b.pixels == 1) ? 0.967f : sc.alphaRef;
-                glUniform4f(g_gl.locAlRange, minA, 1.01f, 0.0f, 0.0f);
+                if (plain && binary && passesOne && g_gl.progCutout)
+                    bindProg(g_gl.progCutout);
+                else
+                {
+                    bindProg(g_gl.progAlpha);
+                    const float minA = (b.pixels == 1) ? 0.967f : sc.alphaRef;
+                    glUniform4f(g_gl.locAlRange, minA, 1.01f, 0.0f, 0.0f);
+                }
                 if (curBlend) { glDisable(GL_BLEND); curBlend = false; }
-                glStencilFunc(GL_ALWAYS, 0x80, 0xFF);
+                if (sc.usesTranslucentIds) glStencilFunc(GL_ALWAYS, 0x80, 0xFF);
                 glDrawArrays(GL_TRIANGLES, (GLint)b.first, (GLsizei)b.count);
             }
             else
@@ -1452,6 +1526,8 @@ void ShutdownGL()
         memset(g_gl.vbos, 0, sizeof(g_gl.vbos));
         memset(g_gl.vboCap, 0, sizeof(g_gl.vboCap));
     }
+    if (g_gl.progModulate) { glDeleteProgram(g_gl.progModulate); g_gl.progModulate = 0; }
+    if (g_gl.progCutout) { glDeleteProgram(g_gl.progCutout); g_gl.progCutout = 0; }
     if (g_gl.progOpaque) { glDeleteProgram(g_gl.progOpaque); g_gl.progOpaque = 0; }
     if (g_gl.progAlpha) { glDeleteProgram(g_gl.progAlpha); g_gl.progAlpha = 0; }
     g_gl.initialized = false;

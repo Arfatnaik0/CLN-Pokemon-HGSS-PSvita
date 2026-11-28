@@ -1,3 +1,4 @@
+// Modified 2026-11-28 for battle worker scheduling.
 // PS Vita multi-core thread creation and CPU affinity scheduler.
 #ifdef __vita__
 #include "vita_platform.h"
@@ -222,9 +223,9 @@ void PinHelperThread(int role)
     }
     if (role == 9)
     {
-        // Async BattleWide side-strip renderer on Core 1 (prio 93: below SPU=86, 3D=89, 2D B=90,
-        // 3D geom=91) — overlaps battle widening with Core 2 pickScene & VSync presentation!
-        configure_thread("battle wide", self, SCE_KERNEL_CPU_MASK_USER_1, 93);
+        // Core 2 can take this work while the UI sleeps in a presentation or
+        // join. Its lower priority lets input and presentation preempt it.
+        configure_thread("battle wide", self, workerMask, 108);
         return;
     }
     if (role == 5)

@@ -3991,8 +3991,12 @@ int main(int argc, char** argv)
                                   red(128, 60) && !orange(40, 160) && !blue(128, 166) && !blue(40, 166);
         const bool cmd = pt.dp ? (dpShown && ptPanel == 1) || battleFightOnly
                                : (red(128, 60) && orange(40, 160) && blue(128, 166) && ptPanel != 4) || battleFightOnly;
+        // HGSS draws the same blue Cancel bar below both the move and target menus.
+        // The target menu has two orange opponent cards across the top of the touch screen.
+        const bool target = !pt.on && !cmd && red(20, 20) && red(234, 20) &&
+            blue(18, 170) && blue(236, 170);
         const bool moves = pt.dp ? dpShown && ptPanel == 3
-                                 : !cmd && ptPanel != 4 && blue(40, 166) && blue(128, 166) && blue(216, 166);
+                                 : !cmd && !target && ptPanel != 4 && blue(40, 166) && blue(128, 166) && blue(216, 166);
         const bool idle = AutoFocus::Blank(screens[1].pixels) || (!blue(128, 166) && !red(128, 60));
         battleUnknown = (cmd || moves || idle) ? 0 : battleUnknown + 1;
         // (Another of Platinum's panels, known for what it is: the touch screen shown at once.)
@@ -4000,7 +4004,7 @@ int main(int argc, char** argv)
         // Only after the commands (FIGHT): after a move is chosen the battle goes on and
         // its messages must not be covered.
         if (cmd) battleStripUntil = frame + 20;
-        else if (moves || idle) battleStripUntil = 0;
+        else if (moves || target || idle) battleStripUntil = 0;
         const float L = 128 - viewWidth / 2;
         auto put = [&](int sx, int sy, int sw, int sh, float x, float y, float scale) {
             sc.items.push_back({ 1, sx, sy, sw, sh, x, y, scale, 0, 255, false });
@@ -4217,9 +4221,9 @@ int main(int argc, char** argv)
             put(6, 107, 244, 60, x, y1 + h + gap, scale);
             for (size_t k = sc.items.size() - 2; k < sc.items.size(); k++) sc.items[k].border = true;
         }
-        else if (viewWidth < 300 || battleUnknown >= 20)
+        else if (target || viewWidth < 300 || battleUnknown >= 20)
         {
-            sc.name = "battle-menu";
+            sc.name = target ? "battle-target" : "battle-menu";
             float scale = std::min((126 - L) / 256, 98.0f / 192);
             sc.items.push_back({ 1, 0, 0, 256, 192, L + 1, 144 - 192 * scale, scale, 0, 255, false });
             sc.items.back().border = !AutoFocus::Blank(screens[1].pixels);
@@ -8385,6 +8389,9 @@ int main(int argc, char** argv)
         std::vector<uint8_t> flags[2], edgeFlat[2], objPrioCopy, hpMaskCopy;
         std::vector<uint32_t> edge[2], widePixels;
         std::vector<uint16_t> edgeBlend[2];
+#ifdef __vita__
+        uint64_t copiedBattleSerial = 0;
+#endif
 
         // For drawing while the next frame is emulated: copies of what that changes. The
         // screens themselves stay: the emulation draws into the other framebuffer and swaps
@@ -8409,6 +8416,9 @@ int main(int argc, char** argv)
             {
                 widePixels.assign(wide.pixels, wide.pixels + (size_t)wide.w * wide.h);
                 wide.pixels = widePixels.data();
+#ifdef __vita__
+                copiedBattleSerial = 0;
+#endif
             }
 #ifdef __vita__
             if (wide.vitaGL && wide.vitaGLLayered && !wide.placed && wide.vitaGLObjPrio)
@@ -8554,7 +8564,15 @@ int main(int argc, char** argv)
         {
             if (wide.pixels && wide.w > 0 && wide.h > 0 && wide.pixels != widePixels.data())
             {
-                widePixels.assign(wide.pixels, wide.pixels + (size_t)wide.w * wide.h);
+                const size_t count = (size_t)wide.w * wide.h;
+#ifdef __vita__
+                const uint64_t serial = wide.placed ? wide.serial : 0;
+                if (!serial || serial != copiedBattleSerial || widePixels.size() != count)
+#endif
+                    widePixels.assign(wide.pixels, wide.pixels + count);
+#ifdef __vita__
+                copiedBattleSerial = serial;
+#endif
                 wide.pixels = widePixels.data();
             }
 #ifdef __vita__
@@ -8751,6 +8769,10 @@ int main(int argc, char** argv)
     uint64_t lastShownAt = 0, shownGaps = 0, shownGapsLong = 0;
     uint64_t lastPresentRet = 0; // when the last SDL_RenderPresent returned (what a frame-time graph sees)
     std::vector<double> presentIntervals; // ms between returns, for the perf line
+#ifdef __vita__
+    const char* presentScene = nullptr;
+    unsigned presentSceneChanges = 0;
+#endif
     // Showing a frame in two steps: drawn (renderFrame), then handed to the screen
     // (presentFrame), which with `ahead` happens at the frame's own time, a while after.
     auto renderFrame = [&](DrawJob& j) {
@@ -9107,6 +9129,10 @@ int main(int argc, char** argv)
         SDL_RenderPresent(renderer);
         if (perfOn)
         {
+#ifdef __vita__
+            if (presentScene && std::strcmp(presentScene, j.scene.name) != 0) presentSceneChanges++;
+            presentScene = j.scene.name;
+#endif
             const uint64_t r = SDL_GetPerformanceCounter();
             if (lastPresentRet && !j.wantShot) presentIntervals.push_back((double)(r - lastPresentRet) * 1000.0 / perfFreq);
             lastPresentRet = r;
@@ -9323,6 +9349,15 @@ int main(int argc, char** argv)
                     tail += extra;
                     gpuCompose->WideUploadMs = 0;
                     gpuCompose->WideUploads = 0;
+#ifdef __vita__
+                    if (gpuCompose->BattleUploadBytes)
+                    {
+                        snprintf(extra, sizeof(extra), "; battle texture %.1f KiB/frame",
+                            double(gpuCompose->BattleUploadBytes) / (1024.0 * perfN));
+                        tail += extra;
+                        gpuCompose->BattleUploadBytes = 0;
+                    }
+#endif
                 }
                 if (gpuCompose && (perfOn || SsrProf::On))
                 {
@@ -9449,6 +9484,11 @@ int main(int argc, char** argv)
                     tail += extra;
                 }
 #ifdef __vita__
+                snprintf(extra, sizeof(extra), "; scene=%s changes=%u queued=%d",
+                    presentScene ? presentScene : "none", presentSceneChanges, aheadCount);
+                tail += extra;
+                presentScene = nullptr;
+                presentSceneChanges = 0;
                 if (audio)
                 {
                     SDL_LockAudioDevice(audio);
@@ -11881,55 +11921,54 @@ int main(int argc, char** argv)
             if (ahead)
             {
 #ifdef __vita__
-                // Pass 28: Vita VSync-native 2-slot ahead queue.
-                // On 1x speed, Core 0 only writes to !FrontBuffer during Frame K, so nj's
-                // FrontBuffer pixels stay immutable while we KeepLater right after Kick.
-                // Rendering oldest BEFORE hardware VSync overlaps Core 2 rendering with Core 0
-                // emulation and lets Core 0 start the next frame immediately on VSync return
-                // (absorbing 30 Hz Goldenrod heavy/light cycles with zero Core 0 idle stalls).
-                const bool skipSubCopy = !vitaWaitingFirstVisual.load(std::memory_order_acquire);
-                const bool multiFrameKick = (speed > 1) || !skipSubCopy;
-                if (multiFrameKick && aheadCount)
+                const bool boot = vitaWaitingFirstVisual.load(std::memory_order_acquire);
+                const bool singleFrameKick = speed == 1 && !boot;
+                DrawJob* newest = aheadCount ? &aheadJobs[(aheadHead + aheadCount - 1) % 3] : nullptr;
+                auto finishBattle = [&](DrawJob& job) {
+                    if (!job.battleRender) return;
+                    BattleRender(battleWide, job.wide, 0);
+                    job.battleRender = false;
+                    job.KeepWide();
+                };
+                if (!singleFrameKick && newest)
                 {
-                    DrawJob& nj = aheadJobs[(aheadHead + aheadCount - 1) % 3];
-                    nj.KeepLater(skipSubCopy);
-                    if (nj.battleRender)
-                    {
-                        BattleRender(battleWide, nj.wide, 0);
-                        nj.battleRender = false;
-                        nj.KeepWide();
-                    }
+                    newest->KeepLater(!boot);
+                    finishBattle(*newest);
                 }
                 emuThread.Kick();
-                if (!multiFrameKick && aheadCount)
-                {
-                    DrawJob& nj = aheadJobs[(aheadHead + aheadCount - 1) % 3];
-                    nj.KeepLater(skipSubCopy);
-                }
-                if (aheadCount >= 2)
+                if (singleFrameKick && newest) newest->KeepLater(true);
+
+                // Give steady VitaGL field scenes one more buffered picture when ARM9
+                // finishes early. A long frame can then present two queued pictures at
+                // their own deadlines while ARM9 continues, and a short frame refills it.
+                auto steadyField = [](const DrawJob& job) {
+                    return job.scene.wide && !job.scene.narrow && job.wide.vitaGL &&
+                        !job.wide.placed && !job.battleRender && !job.wantShot &&
+                        std::strcmp(job.scene.name, "top") == 0;
+                };
+                const bool canBuffer = singleFrameKick && aheadCount >= 2 &&
+                    steadyField(aheadJobs[aheadHead]) && steadyField(*newest);
+                const int ready = aheadCount;
+                bool emuFinished = false;
+                while (aheadCount >= 2)
                 {
                     DrawJob& oldest = aheadJobs[aheadHead];
                     if (!handleVitaFirstVisual(oldest))
                     {
-                        if (oldest.keepLater) oldest.KeepLater(skipSubCopy);
-                        if (oldest.battleRender)
+                        if (!aheadRendered)
                         {
-                            BattleRender(battleWide, oldest.wide, 0);
-                            oldest.battleRender = false;
-                            oldest.KeepWide();
+                            finishBattle(oldest);
+                            renderFrame(oldest);
+                            aheadRendered = true;
                         }
-                        if (!aheadRendered) renderFrame(oldest);
-                        // Pass 29: Join newest frame's async BattleWide + KeepWide BEFORE VSync sleep
-                        // so Core 1 finishes and KeepWide runs inside the idle wait window (never after
-                        // presentFrame where it would delay emuThread.Wait and the next Kick!).
-                        if (!multiFrameKick && aheadCount >= 2)
+                        if (newest) finishBattle(*newest);
+                        if (canBuffer && aheadCount == 2)
                         {
-                            DrawJob& nj = aheadJobs[(aheadHead + aheadCount - 1) % 3];
-                            if (nj.battleRender)
+                            const uint64_t now = SDL_GetPerformanceCounter();
+                            if (now < nextTick && emuThread.WaitFor(double(nextTick - now) / perfFreq))
                             {
-                                BattleRender(battleWide, nj.wide, 0);
-                                nj.battleRender = false;
-                                nj.KeepWide();
+                                emuFinished = true;
+                                break;
                             }
                         }
                         presentFrame(oldest, true);
@@ -11938,18 +11977,11 @@ int main(int argc, char** argv)
                     oldest.valid = false;
                     aheadHead = (aheadHead + 1) % 3;
                     aheadCount--;
+                    // Once a field has ended, drain the extra picture at the normal pace.
+                    if (!canBuffer && ready < 3) break;
                 }
-                if (aheadCount)
-                {
-                    DrawJob& nj = aheadJobs[(aheadHead + aheadCount - 1) % 3];
-                    if (nj.battleRender)
-                    {
-                        BattleRender(battleWide, nj.wide, 0);
-                        nj.battleRender = false;
-                        nj.KeepWide();
-                    }
-                }
-                emuThread.Wait();
+                if (newest) finishBattle(*newest);
+                if (!emuFinished) emuThread.Wait();
                 perfEmu += emuMs;
 #else
                 // Room for this frame's picture: at most two waiting to be shown.

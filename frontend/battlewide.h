@@ -30,13 +30,13 @@ extern void SsrHelperThreadStart(int role);
 class BattleWide
 {
 #ifdef __vita__
-    // Capture compares complete rows and VRAM pages, all multiples of 64 bytes.
     static bool SameBlocks(const void* a, const void* b, size_t bytes)
     {
 #if defined(__ARM_NEON)
         const auto* left = static_cast<const uint8_t*>(a);
         const auto* right = static_cast<const uint8_t*>(b);
-        for (size_t i = 0; i < bytes; i += 64)
+        size_t i = 0;
+        for (; i + 64 <= bytes; i += 64)
         {
             const uint8x16_t ab = vorrq_u8(veorq_u8(vld1q_u8(left+i), vld1q_u8(right+i)),
                                            veorq_u8(vld1q_u8(left+i+16), vld1q_u8(right+i+16)));
@@ -46,7 +46,7 @@ class BattleWide
             const uint32x2_t pair = vorr_u32(vget_low_u32(diff), vget_high_u32(diff));
             if (vget_lane_u32(pair, 0) | vget_lane_u32(pair, 1)) return false;
         }
-        return true;
+        return i == bytes || memcmp(left + i, right + i, bytes - i) == 0;
 #else
         return memcmp(a, b, bytes) == 0;
 #endif
@@ -512,6 +512,9 @@ public:
                     out.placed = true;
                     out.baseX = -extend;
                     out.serial = RenderSerial;
+#ifdef __vita__
+                    VitaRowsAvailable = !C.nds && PrevRenderValid;
+#endif
                     return;
                 }
                 LastRenderHash = h;
@@ -1178,8 +1181,10 @@ public:
             memcpy(CachedBgScroll, C.lineScroll, sizeof(CachedBgScroll));
             memcpy(CachedBgBlend, C.lineBlend, sizeof(CachedBgBlend));
             memcpy(CachedBgPal, C.pal, sizeof(CachedBgPal));
-            bool redrawn = false;
-            if (Pixels.size() != (size_t)w * 192) Pixels.resize((size_t)w * 192);
+            uint64_t rewrittenRows[3] = {};
+            const bool havePreviousPixels = Pixels.size() == (size_t)w * 192;
+            if (!havePreviousPixels) Pixels.resize((size_t)w * 192);
+            RowScratch.resize(w);
             const bool anyGhost = Ghosts[0].moving || Ghosts[1].moving;
 #if defined(__ARM_NEON)
             const uint32x4_t opaque32 = vdupq_n_u32(0xFF000000u);
@@ -1188,8 +1193,7 @@ public:
             {
                 if (!C.nds && sameRow[y] && !bgRowChanged[y] && !hpChanged && !edgeSpriteRow[y] && !anyGhost && !PrevHadEdgeSprite)
                     continue;
-                redrawn = true;
-                uint32_t* const row = &Pixels[(size_t)y * w];
+                uint32_t* const row = RowScratch.data();
                 const uint32_t* const bgRow = &CachedBgPx[(size_t)y * w];
                 const uint8_t* const bgpRow = &CachedBgPrio[(size_t)y * w];
                 const uint32_t* const topRow = top.pixels + y * 256;
@@ -1313,6 +1317,13 @@ public:
                             if (lblRow[sx] == 2) row[sx + 2 * extend] = 0xFF000000u | topRow[sx];
                     }
                 }
+
+                uint32_t* const savedRow = Pixels.data() + (size_t)y * w;
+                if (!havePreviousPixels || !SameBlocks(savedRow, row, size_t(w) * sizeof(uint32_t)))
+                {
+                    memcpy(savedRow, row, size_t(w) * sizeof(uint32_t));
+                    rewrittenRows[y >> 6] |= uint64_t{1} << (y & 63);
+                }
             }
 
             const unsigned now = GrabFrame.load(std::memory_order_relaxed);
@@ -1328,8 +1339,9 @@ public:
             PrevRenderValid = !C.nds;
             PrevRenderWidth = w;
             PrevHadEdgeSprite = anyEdgeSprite || anyGhost;
-            if (redrawn) ++RenderSerial;
+            if (rewrittenRows[0] || rewrittenRows[1] || rewrittenRows[2]) ++RenderSerial;
             out.serial = RenderSerial;
+            std::copy_n(rewrittenRows, 3, out.rewrittenRows);
             return;
         }
 #endif
@@ -2126,6 +2138,7 @@ private:
     bool PrevRenderValid = false;
     bool PrevHadEdgeSprite = false;
     int PrevRenderWidth = 0;
+    std::vector<uint32_t> RowScratch;
     std::vector<uint32_t> PrevTopPixels;
     std::vector<uint8_t> PrevObjPrio;
     uint8_t CachedRowFlat[192] = {};

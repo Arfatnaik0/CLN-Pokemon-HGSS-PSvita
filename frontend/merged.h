@@ -221,6 +221,10 @@ struct WideImage
     const uint8_t* vitaGLShiftedHp = nullptr; // Optional 256x192 BattleWide center HP-shift mask (bit0=erased, bit1=stamped).
     int baseX = 0;
     uint64_t serial = 0;
+#ifdef __vita__
+    // Rows written by BattleWide when advancing from serial - 1 to serial.
+    uint64_t rewrittenRows[3] = {};
+#endif
 };
 
 struct ScreenImage

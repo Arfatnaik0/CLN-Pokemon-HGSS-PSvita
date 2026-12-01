@@ -974,24 +974,26 @@ void NDS::RunSystem(u64 timestamp)
         {
             SchedListMask &= ~(1u << i);
 
-            EventFunc func = evt.Funcs[evt.FuncID];
+            const u32 funcId = evt.FuncID;
+            const u32 param = evt.Param;
+            EventFunc func = evt.Funcs[funcId];
             if (!prof)
             {
-                func(evt.That, evt.Param);
+                func(evt.That, param);
             }
             else
             {
                 const u32 t0 = EmuProfileTimeUs();
-                func(evt.That, evt.Param);
+                func(evt.That, param);
                 const uint64_t dt = (uint64_t)(EmuProfileTimeUs() - t0) * 1000 * kProfileStride;
                 if (i == Event_LCD || i == Event_DisplayFIFO)
                 {
                     g_ssrEmuSplit.sysLcdNs += dt;
                     if (i == Event_LCD)
                     {
-                        if (evt.FuncID == 0 && evt.Param == 215) g_ssrEmuSplit.lcdV215Ns += dt;
-                        else if (evt.FuncID == 1 && evt.Param == 192) g_ssrEmuSplit.lcdVbNs += dt;
-                        else if (evt.FuncID == 0 && evt.Param <= 192) g_ssrEmuSplit.lcdHblNs += dt;
+                        if (funcId == 0 && param == 215) g_ssrEmuSplit.lcdV215Ns += dt;
+                        else if (funcId == 1 && param == 192) g_ssrEmuSplit.lcdVbNs += dt;
+                        else if (funcId == 0 && param <= 192) g_ssrEmuSplit.lcdHblNs += dt;
                         else g_ssrEmuSplit.lcdOtherNs += dt;
                     }
                     else

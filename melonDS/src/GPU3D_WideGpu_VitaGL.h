@@ -47,6 +47,20 @@ void SetReplayHints(bool allFullViewport, bool anyExtended);
 // Build batched vertex/draw scene from snapshotted regs (safe to run asynchronously on Core 3!).
 bool BuildSceneRegs(const RenderRegs& regs, Polygon* const* list, u32 count, int w, int h);
 
+struct RawPairingView
+{
+    const s32* Partner = nullptr;
+    u32 Matched = 0;
+};
+
+// Direct RawPolygon -> VitaGL scene builder (bypasses DS SubmitPolygon/Replay 100% on Vita!).
+// rawCur/rawPrev point to GPU3D::RawPolygon arrays.
+bool BuildSceneFromRaw(const RenderRegs& regs,
+                       const void* rawCur, u32 curCount,
+                       const void* rawPrev, u32 prevCount,
+                       const RawPairingView* pairing, bool interpolate,
+                       s64 xnum, s64 xden, u32 flushAttrs, int w, int h);
+
 // Build batched vertex/draw scene for a widescreen 3D frame on the emulator thread (no GL calls!).
 // Queues the built scene into the pending slot; call Publish() on the next frame (matching WideAccess::Publish).
 bool BuildScene(const GPU& gpu, Polygon* const* list, u32 count, int w, int h);

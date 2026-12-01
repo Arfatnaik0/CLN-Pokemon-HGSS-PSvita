@@ -575,13 +575,16 @@ struct WideAccess
             // Avoid slow software 64-bit __aeabi_ldivmod inside O(N*96) & O(N*512) pairing loops
             // while preserving 64-bit subtraction overflow safety for large clip coordinates.
             s32 sumX = 0, sumY = 0;
+            s32 minDx = INT32_MAX, maxDx = INT32_MIN, minDy = INT32_MAX, maxDy = INT32_MIN;
             for (int i = 0; i < nverts; i++)
             {
-                s64 wa = a.Vertices[i].Position[3], wb = b.Vertices[i].Position[3];
-                if (wa < 0) wa = -wa;
-                if (wb < 0) wb = -wb;
-                s64 w = (wa > wb ? wa : wb);
-                if (w < 4096) w = 4096;
+                const s64 waRaw = a.Vertices[i].Position[3], wbRaw = b.Vertices[i].Position[3];
+                if ((waRaw > 0) != (wbRaw > 0)) return false;
+                s64 wa = waRaw < 0 ? -waRaw : waRaw;
+                s64 wb = wbRaw < 0 ? -wbRaw : wbRaw;
+                const s64 maxW = wa > wb ? wa : wb;
+                if (maxW > 4096 && std::abs(wb - wa) * 8 > maxW) return false;
+                s64 w = maxW < 4096 ? 4096 : maxW;
                 const s64 dxRaw = (s64)b.Vertices[i].Position[0] - (s64)a.Vertices[i].Position[0];
                 const s64 dyRaw = (s64)b.Vertices[i].Position[1] - (s64)a.Vertices[i].Position[1];
                 const u64 adx = (u64)(dxRaw < 0 ? -dxRaw : dxRaw);
@@ -591,28 +594,42 @@ struct WideAccess
                 const s32 dx = (s32)((float)dxRaw * scale);
                 const s32 dy = (s32)((float)dyRaw * scale);
                 if (dx > 128 || dx < -128 || dy > 128 || dy < -128) return false;
+                if (dx < minDx) minDx = dx;
+                if (dx > maxDx) maxDx = dx;
+                if (dy < minDy) minDy = dy;
+                if (dy > maxDy) maxDy = dy;
                 sumX += dx;
                 sumY += dy;
             }
+            // Reject >4 DS px of differential vertex stretch/shear across a single polygon
+            // (prevents 1-frame horizontal expansion/smear on caps, billboards, and following Pokemon).
+            if ((maxDx - minDx) > 16 || (maxDy - minDy) > 16) return false;
             mx = (nverts == 4) ? (sumX / 4) : (sumX / 3);
             my = (nverts == 4) ? (sumY / 4) : (sumY / 3);
             return true;
 #else
             s64 sum[2] = { 0, 0 };
+            s64 minDx = INT64_MAX, maxDx = INT64_MIN, minDy = INT64_MAX, maxDy = INT64_MIN;
             for (int i = 0; i < nverts; i++)
             {
-                s64 wa = a.Vertices[i].Position[3], wb = b.Vertices[i].Position[3];
-                if (wa < 0) wa = -wa;
-                if (wb < 0) wb = -wb;
-                s64 w = (wa > wb ? wa : wb);
-                if (w < 4096) w = 4096;
-                for (int c = 0; c < 2; c++)
-                {
-                    s64 d = ((s64)b.Vertices[i].Position[c] - a.Vertices[i].Position[c]) * 512 / w;
-                    if (d > 128 || d < -128) return false;
-                    sum[c] += d;
-                }
+                const s64 waRaw = a.Vertices[i].Position[3], wbRaw = b.Vertices[i].Position[3];
+                if ((waRaw > 0) != (wbRaw > 0)) return false;
+                s64 wa = waRaw < 0 ? -waRaw : waRaw;
+                s64 wb = wbRaw < 0 ? -wbRaw : wbRaw;
+                const s64 maxW = wa > wb ? wa : wb;
+                if (maxW > 4096 && std::abs(wb - wa) * 8 > maxW) return false;
+                s64 w = maxW < 4096 ? 4096 : maxW;
+                s64 dx = ((s64)b.Vertices[i].Position[0] - a.Vertices[i].Position[0]) * 512 / w;
+                s64 dy = ((s64)b.Vertices[i].Position[1] - a.Vertices[i].Position[1]) * 512 / w;
+                if (dx > 128 || dx < -128 || dy > 128 || dy < -128) return false;
+                if (dx < minDx) minDx = dx;
+                if (dx > maxDx) maxDx = dx;
+                if (dy < minDy) minDy = dy;
+                if (dy > maxDy) maxDy = dy;
+                sum[0] += dx;
+                sum[1] += dy;
             }
+            if ((maxDx - minDx) > 16 || (maxDy - minDy) > 16) return false;
             mx = sum[0] / nverts;
             my = sum[1] / nverts;
             return true;
@@ -656,6 +673,74 @@ struct WideAccess
 #endif
         };
 
+        // Pass 34: Precompute compact O(N) screen-space centroids & half-spans for O(1)
+        // rejection in both the voting pass and the matching loop (eliminates O(N*512) double-battle
+        // particle stalls) and rejects billboard size-change / horizontal-inversion mis-pairs.
+        struct PolyHint
+        {
+            s16 cx, cy;
+            s16 halfW, halfH;
+            s16 diagX, diagY;
+            s8 areaSign;
+        };
+        auto buildHints = [](const std::vector<RawPolygon>& raw, std::vector<PolyHint>& hints) {
+            hints.resize(raw.size());
+            for (size_t i = 0; i < raw.size(); i++)
+            {
+                const RawPolygon& p = raw[i];
+                const int nv = (p.PolygonMode & 0x1) ? 4 : 3;
+                s32 minX = INT32_MAX, maxX = INT32_MIN, minY = INT32_MAX, maxY = INT32_MIN;
+                s32 sumX = 0, sumY = 0;
+                s32 vx[4] = {}, vy[4] = {};
+                for (int v = 0; v < nv; v++)
+                {
+                    s64 w = p.Vertices[v].Position[3];
+                    if (w < 0) w = -w;
+                    if (w < 4096) w = 4096;
+                    const float scale = 512.0f / (float)w;
+                    const s32 sx = (s32)std::clamp<float>((float)p.Vertices[v].Position[0] * scale, -16384.0f, 16384.0f);
+                    const s32 sy = (s32)std::clamp<float>((float)p.Vertices[v].Position[1] * scale, -16384.0f, 16384.0f);
+                    vx[v] = sx;
+                    vy[v] = sy;
+                    if (sx < minX) minX = sx;
+                    if (sx > maxX) maxX = sx;
+                    if (sy < minY) minY = sy;
+                    if (sy > maxY) maxY = sy;
+                    sumX += sx;
+                    sumY += sy;
+                }
+                hints[i].cx = (s16)(nv == 4 ? (sumX / 4) : (sumX / 3));
+                hints[i].cy = (s16)(nv == 4 ? (sumY / 4) : (sumY / 3));
+                hints[i].halfW = (s16)std::min<s32>((maxX - minX) / 2, 16384);
+                hints[i].halfH = (s16)std::min<s32>((maxY - minY) / 2, 16384);
+                const int di = (nv == 4) ? 2 : 1;
+                hints[i].diagX = (s16)std::clamp<s32>(vx[di] - vx[0], -16384, 16384);
+                hints[i].diagY = (s16)std::clamp<s32>(vy[di] - vy[0], -16384, 16384);
+                const s64 cross = (s64)(vx[1] - vx[0]) * (vy[2] - vy[0]) - (s64)(vy[1] - vy[0]) * (vx[2] - vx[0]);
+                hints[i].areaSign = (cross > 16) ? 1 : ((cross < -16) ? -1 : 0);
+            }
+        };
+        static thread_local std::vector<PolyHint> curHints, prevHints;
+        buildHints(rawCur, curHints);
+        buildHints(rawPrev, prevHints);
+        auto hintCompatible = [](const PolyHint& a, const PolyHint& b) -> bool {
+            if (std::abs((s32)b.cx - (s32)a.cx) > 160 || std::abs((s32)b.cy - (s32)a.cy) > 160)
+                return false;
+            // Reject pairing across >12.5% billboard width/height changes, winding flips, or diagonal flips
+            // (prevents 1-frame horizontal enlargement/collapse on caps, vertical-first billboards, & following Pokemon).
+            if (a.halfW > 4 && b.halfW > 4 &&
+                std::abs((s32)b.halfW - (s32)a.halfW) * 8 > std::max<s32>(a.halfW, b.halfW))
+                return false;
+            if (a.halfH > 4 && b.halfH > 4 &&
+                std::abs((s32)b.halfH - (s32)a.halfH) * 8 > std::max<s32>(a.halfH, b.halfH))
+                return false;
+            if (a.areaSign != 0 && b.areaSign != 0 && a.areaSign != b.areaSign)
+                return false;
+            if (std::abs((s32)a.diagX) > 8 && std::abs((s32)b.diagX) > 8 && ((s32)a.diagX * (s32)b.diagX) < 0)
+                return false;
+            return true;
+        };
+
         // The movement most pairings agree on: every polygon votes with each candidate it
         // could be paired with; the true pairings all say the same, the false ones scatter.
         s64 sceneX = 0, sceneY = 0;
@@ -665,11 +750,16 @@ struct WideAccess
             static thread_local std::vector<u16> votes;
             votes.assign(129 * 129, 0);
             const size_t np = rawPrev.size(), nc = rawCur.size();
+#ifdef __vita__
+            const size_t step = nc > 256 ? nc / 256 : 1;
+#else
             const size_t step = nc > 600 ? nc / 600 : 1;
+#endif
             int best = 0;
             for (size_t i = 0; i < nc; i += step)
             {
                 const RawPolygon& cur = rawCur[i];
+                const PolyHint& ch = curHints[i];
                 const int nverts = (cur.PolygonMode & 0x1) ? 4 : 3;
                 // The lists differ by whole objects that came or went, so the partner is
                 // near the same place counted from the front of the list or from its end.
@@ -678,10 +768,12 @@ struct WideAccess
                     const s64 centre = pass == 0 ? (s64)i : (s64)i + (s64)np - (s64)nc;
                     if (pass == 1 && np == nc) break;
                     const s64 lo = std::max<s64>(0, centre - 48), hi = std::min<s64>((s64)np, centre + 48);
+                    int evals = 0;
                     for (s64 k = lo; k < hi; k++)
                     {
+                        if (!sameKind(rawPrev[k], cur) || !hintCompatible(prevHints[k], ch)) continue;
                         s64 mx, my;
-                        if (!sameKind(rawPrev[k], cur) || !movement(rawPrev[k], cur, nverts, mx, my)) continue;
+                        if (!movement(rawPrev[k], cur, nverts, mx, my)) continue;
                         const int bx = (int)(mx + 128) / 2, by = (int)(my + 128) / 2;
                         const int n = ++votes[by * 129 + bx];
                         if (n > best)
@@ -690,6 +782,7 @@ struct WideAccess
                             sceneX = bx * 2 - 128;
                             sceneY = by * 2 - 128;
                         }
+                        if (++evals >= 16) break;
                     }
                 }
             }
@@ -700,13 +793,23 @@ struct WideAccess
         out.Matched = 0;
         size_t ia = 0;
         s64 lastPair = -1;
+        u32 consecutiveMisses = 0;
         static const bool dbgPairOn = getenv("SSR_PAIR_DEBUG") != nullptr;
         const bool dbgPair = dbgPairOn && debug;
         s64 dbgOff = 0;
         if (dbgPair) fprintf(stderr, "[pair] --- frame, scene motion %lld,%lld\n", (long long)sceneX, (long long)sceneY);
-        for (size_t ci = 0; ci < rawCur.size(); ci++)
+        const size_t nc = rawCur.size();
+        for (size_t ci = 0; ci < nc; ci++)
         {
+            // Early abort: if even matching every remaining polygon cannot reach 50% (matched*2 >= nc),
+            // BuildInterpolatedFrame will discard the interpolated frame anyway.
+            if (!dbgPair && (ci - out.Matched) * 2 > nc)
+            {
+                out.Matched = 0;
+                break;
+            }
             const RawPolygon& cur = rawCur[ci];
+            const PolyHint& ch = curHints[ci];
             const int nverts = (cur.PolygonMode & 0x1) ? 4 : 3;
 
             // Polygons of a strip share two corners with the one before, and the DS takes
@@ -736,17 +839,21 @@ struct WideAccess
             if (ia < rawPrev.size() && !loose)
             {
                 s64 mx, my;
-                if (sameKind(rawPrev[ia], cur) && movement(rawPrev[ia], cur, nverts, mx, my) &&
+                if (sameKind(rawPrev[ia], cur) && hintCompatible(prevHints[ia], ch) &&
+                    movement(rawPrev[ia], cur, nverts, mx, my) &&
                     unlike(rawPrev[ia], cur, nverts, sceneX, sceneY) <= nverts * 40)
                 {
                     bestMove = 0;
                     bestIndex = ia;
                 }
             }
-            for (size_t k = ia; bestMove < 0 && k < rawPrev.size() && k < ia + 512; k++)
+            const size_t window = consecutiveMisses >= 16 ? 64 : 512;
+            const size_t kEnd = std::min(rawPrev.size(), ia + window);
+            for (size_t k = ia; bestMove < 0 && k < kEnd; k++)
             {
+                if (!sameKind(rawPrev[k], cur) || !hintCompatible(prevHints[k], ch)) continue;
                 s64 mx, my;
-                if (!sameKind(rawPrev[k], cur) || !movement(rawPrev[k], cur, nverts, mx, my)) continue;
+                if (!movement(rawPrev[k], cur, nverts, mx, my)) continue;
                 s64 m = unlike(rawPrev[k], cur, nverts, sceneX, sceneY);
                 if (m > limit) continue;
                 if (bestMove < 0 || m < bestMove)
@@ -760,6 +867,11 @@ struct WideAccess
             {
                 prev = &rawPrev[bestIndex];
                 ia = bestIndex + 1;
+                consecutiveMisses = 0;
+            }
+            else
+            {
+                consecutiveMisses++;
             }
             const s64 pairIndex = prev ? (s64)bestIndex : -1;
             const bool keepStrip = (pairIndex < 0 && lastPair < 0) || (pairIndex >= 0 && lastPair >= 0 && pairIndex == lastPair + 1);
@@ -873,17 +985,23 @@ struct WideAccess
                     for (int c = 0; c < 2; c++)
                     {
                         const int d0 = cur.Vertices[0].TexCoords[c] - prev->Vertices[0].TexCoords[c];
+                        int minD = d0, maxD = d0;
                         int lo = cur.Vertices[0].TexCoords[c], hi = lo;
                         bool alike = d0 != 0;
                         for (int i = 1; i < nverts; i++)
                         {
                             const int t = cur.Vertices[i].TexCoords[c];
+                            const int di = t - prev->Vertices[i].TexCoords[c];
+                            if (di < minD) minD = di;
+                            if (di > maxD) maxD = di;
                             lo = std::min(lo, t);
                             hi = std::max(hi, t);
-                            if (t - prev->Vertices[i].TexCoords[c] != d0) alike = false;
+                            if (di != d0) alike = false;
                         }
-                        const bool repeats = (tp & (1 << (16 + c))) && hi - lo > texSize[c] + 16;
-                        texStep[c] = alike && hi > lo && std::abs(d0) >= hi - lo && !repeats;
+                        const bool repeatBit = (tp & (1 << (16 + c))) != 0;
+                        const bool repeats = repeatBit && hi - lo > texSize[c] + 16;
+                        const bool uvFlipOrScale = (minD < 0 && maxD > 0) || (maxD - minD > 32);
+                        texStep[c] = !repeatBit || uvFlipOrScale || (alike && hi > lo && std::abs(d0) >= hi - lo && !repeats);
                     }
                     for (int i = 0; i < nverts; i++)
                     {
@@ -1067,6 +1185,8 @@ struct WideAccess
         static inline VitaGLWide::RenderRegs VitaGLRegs{};
         static inline int VitaGLW = 0, VitaGLH = 0;
         static inline bool VitaGLInterp = false;
+        static inline u32 CurFlushAttrs = 0;
+        static inline bool DirectRawMode = false;
 
         static void CheckSema(const char* op, int rc)
         {
@@ -1099,6 +1219,23 @@ struct WideAccess
                     if (which < 3)
                     {
                         Build(which);
+                    }
+                    else if (DirectRawMode)
+                    {
+                        VitaGLWide::RawPairingView pv{};
+                        const bool useInterp = VitaGLInterp && Paired && !Prev.empty() &&
+                                               (Shared.Matched * 2 >= Cur.size());
+                        if (useInterp && Shared.Partner.size() >= Cur.size())
+                        {
+                            pv.Partner = Shared.Partner.data();
+                            pv.Matched = Shared.Matched;
+                        }
+                        VitaGLWide::BuildSceneFromRaw(
+                            VitaGLRegs,
+                            Cur.data(), (u32)Cur.size(),
+                            Prev.data(), (u32)Prev.size(),
+                            useInterp ? &pv : nullptr, useInterp,
+                            XNum, XDen, CurFlushAttrs, VitaGLW, VitaGLH);
                     }
                     else
                     {
@@ -1175,6 +1312,13 @@ struct WideAccess
                 Pair(Cur, Prev, true, Shared);
             else if (which == 1)
             {
+                if (Shared.Matched * 2 < Cur.size())
+                {
+                    NumInterp = 0;
+                    VitaGLFullVp[1] = false;
+                    VitaGLAnyExt[1] = false;
+                    return;
+                }
                 bool fullVp = false;
                 Replay(*Jobs[1].Engine, true, XNum, XDen, VtxInterp.data(), PolyInterp.data(), ListInterp.data(), NumInterp, matched,
                     Cur, Prev, MaxPolygons, MaxVertices, &Shared, vglFast, &fullVp);
@@ -1266,6 +1410,8 @@ struct WideAccess
             NumInterp = 0;
 #ifdef __vita__
             Paired = interpolate && !Prev.empty();
+            CurFlushAttrs = g.FlushAttributes;
+            DirectRawMode = VitaGLWide::IsEnabled() && !Wide.ExtendEdges;
             u32 mask = 0;
             for (int i = 0; i < 3; i++)
             {
@@ -1273,12 +1419,15 @@ struct WideAccess
                 j.Engine->FlushAttributes = g.FlushAttributes;
                 j.Engine->ZeroDotWLimit = g.ZeroDotWLimit;
                 j.Interpolate = i < 2;
-                const bool active = (i == 2) || Paired;
+                const bool active = DirectRawMode ? (i == 0 && Paired) : ((i == 2) || Paired);
                 Queued[i] = active;
                 if (active) mask |= (1u << i);
             }
-            PendingBits.fetch_or(mask, std::memory_order_release);
-            CheckSema("signal-wake", sceKernelSignalSema(WakeSema, 1));
+            if (mask)
+            {
+                PendingBits.fetch_or(mask, std::memory_order_release);
+                CheckSema("signal-wake", sceKernelSignalSema(WakeSema, 1));
+            }
             VitaDiag::stage.store(4, std::memory_order_relaxed);
 #else
             {

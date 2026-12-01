@@ -3458,9 +3458,14 @@ void SoftRenderer::RenderFrame(GPU& gpu)
         else if (rc_wide_replaces_ds3d && gpu.GPU3D.RenderNumPolygons > 0)
         {
             const u16 blendCnt = gpu.GPU2D_A.BlendCnt;
+#ifdef __vita__
+            const bool blendWith3D = (((blendCnt >> 6) & 3u) == 1u) &&
+                (((blendCnt & 0x0001u) != 0u) && ((blendCnt & 0x3E00u) != 0u) && (gpu.GPU2D_A.EVB > 0) && (gpu.GPU2D_A.EVA < 16));
+#else
             const bool blendWith3D = (((blendCnt >> 6) & 3u) == 1u) && (
                 (((blendCnt & 0x0100u) != 0u) && ((blendCnt & 0x001Eu) != 0u) && (gpu.GPU2D_A.EVB > 0)) ||
                 (((blendCnt & 0x0001u) != 0u) && ((blendCnt & 0x3E00u) != 0u) && (gpu.GPU2D_A.EVB > 0) && (gpu.GPU2D_A.EVA < 16)));
+#endif
             wideSkip = !blendWith3D;
         }
         const bool skip = (rc_3d_render_skip || rc_top_hidden_skip_3d || wideSkip) && !(gpu.GPU2D_A.CaptureCnt & (1u << 31)) && ((gpu.GPU2D_A.DispCnt >> 16) & 3) != 3;

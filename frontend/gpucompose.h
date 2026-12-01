@@ -65,9 +65,13 @@ public:
             (wide->pixels || wide->vitaGL) && wide->w > 0 && wide->h > 0;
         const MergedView v = MergedMakeView(outW, outH);
 
-        SDL_SetRenderDrawBlendMode(R, SDL_BLENDMODE_NONE);
-        SDL_SetRenderDrawColor(R, useWide ? 0 : (bg >> 16) & 0xFF, useWide ? 0 : (bg >> 8) & 0xFF, useWide ? 0 : bg & 0xFF, 255);
-        SDL_RenderClear(R);
+        const bool skipFullClear = useWide && wide->vitaGL && !wide->placed && !wide->vitaGLLayered;
+        if (!skipFullClear)
+        {
+            SDL_SetRenderDrawBlendMode(R, SDL_BLENDMODE_NONE);
+            SDL_SetRenderDrawColor(R, useWide ? 0 : (bg >> 16) & 0xFF, useWide ? 0 : (bg >> 8) & 0xFF, useWide ? 0 : bg & 0xFF, 255);
+            SDL_RenderClear(R);
+        }
 
         if (useWide) DrawWide(scene, screens, outW, outH, v, smooth, *wide);
         else if (scene.edgeFill && !scene.items.empty() && scene.items[0].screen >= 0) DrawEdgeFill(screens[scene.items[0].screen], outW, v);
@@ -332,6 +336,7 @@ public:
                     mix(((uint64_t)(uint32_t)wide->w << 32) | (uint32_t)wide->h);
                     mix(((uint64_t)(uint32_t)outW << 32) | (uint32_t)outH);
                     mix((uint64_t)(nearest ? 1u : 0u));
+                    mix(((uint64_t)wide->blend2dMask << 8) | (uint64_t)wide->blend2dAlpha);
                     for (int y = simpleVisY0; y <= simpleVisY1; y++)
                     {
                         const int sy = el.sy + y;
@@ -878,6 +883,9 @@ private:
     {
         if (yEnd < 0) yEnd = el.sh - 1;
         const uint32_t transparentMask = premul ? 0u : 0x00FFFFFFu;
+        const uint8_t bMask = wide.blend2dMask;
+        const uint8_t bAlpha = wide.blend2dAlpha;
+        const bool hasHwBlend = (bMask != 0 && bAlpha < 255);
 #if defined(__vita__) && defined(__ARM_NEON)
         const uint8x8_t layerBits = vdup_n_u8(0xC0), layer3D = vdup_n_u8(0x40), backdropBits = vdup_n_u8(0xDF);
         const uint32x4_t opaque = vdupq_n_u32(0xFF000000u), transparent = vdupq_n_u32(transparentMask);
@@ -897,6 +905,8 @@ private:
                 return wideX && wideX[x] >= 0 && worldRow && (worldRow[wideX[x]] >> 24);
             };
             int x = 0;
+            if (!hasHwBlend)
+            {
 #if defined(__vita__) && defined(__ARM_NEON)
             for (; x + 8 <= el.sw; x += 8)
             {
@@ -931,10 +941,34 @@ private:
                 vst1q_u32(out + x + 4, vandq_u32(vorrq_u32(vld1q_u32(row + x + 4), opaque), vorrq_u32(high, transparent)));
             }
 #endif
+            }
             for (; x < el.sw; x++)
             {
-                const bool skip = (flags[x] & 0xC0) == 0x40 || (!(flags[x] & 0xDF) && covered(x));
-                out[x] = skip ? row[x] & transparentMask : row[x] | 0xFF000000u;
+                const uint8_t fl = flags[x];
+                const bool skip = (fl & 0xC0) == 0x40 || (!(fl & 0xDF) && covered(x));
+                if (skip)
+                {
+                    out[x] = row[x] & transparentMask;
+                }
+                else if (hasHwBlend && (((fl & 0x80u) ? 0x10u : (fl & 0x0Eu)) & bMask))
+                {
+                    const uint32_t px = row[x];
+                    if (premul)
+                    {
+                        const uint32_t r = (((px >> 16) & 0xFFu) * bAlpha + 127u) / 255u;
+                        const uint32_t g = (((px >> 8) & 0xFFu) * bAlpha + 127u) / 255u;
+                        const uint32_t b = ((px & 0xFFu) * bAlpha + 127u) / 255u;
+                        out[x] = ((uint32_t)bAlpha << 24) | (r << 16) | (g << 8) | b;
+                    }
+                    else
+                    {
+                        out[x] = (px & 0x00FFFFFFu) | ((uint32_t)bAlpha << 24);
+                    }
+                }
+                else
+                {
+                    out[x] = row[x] | 0xFF000000u;
+                }
             }
         }
     }

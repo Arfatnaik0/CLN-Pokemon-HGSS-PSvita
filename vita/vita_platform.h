@@ -31,6 +31,7 @@ void InitButtonPrompts(bool byLabel);
 
 /// Update in-memory PlayStation button prompt overlay when the PS VITA / DS POSITIONS setting toggles.
 void SetButtonPromptsByLabel(bool byLabel);
+bool HasDexRomPatch();
 
 // Legacy shims kept compatible for any caller referencing StopRomStream / EnsureRomRange.
 inline void StopRomStream() { CloseRomPager(); }

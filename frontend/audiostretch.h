@@ -36,14 +36,31 @@ public:
         {
             if (slowdown < StartAt)
             {
+                // Keep the last H stereo samples so activating WSOLA on a sudden dip
+                // starts emitting stretched audio immediately without swallowing 2 frames.
+                if (n >= H)
+                {
+                    std::copy_n(in + (n - H) * 2, H * 2, Tail);
+                    TailLen = H;
+                }
+                else if (n > 0)
+                {
+                    const int keep = std::min(TailLen, H - n);
+                    if (keep > 0 && TailLen > keep)
+                        std::copy_n(Tail + (TailLen - keep) * 2, keep * 2, Tail);
+                    std::copy_n(in, n * 2, Tail + keep * 2);
+                    TailLen = keep + n;
+                }
                 out.insert(out.end(), in, in + n * 2);
                 return;
             }
-            // Start: the first piece continues exactly where the plain samples ended.
+            // Start: seed with the passthrough tail so WSOLA continues seamlessly.
             Active = true;
             Buf.clear();
-            Prev = -H;
-            Pos = 0;
+            if (TailLen > 0)
+                Buf.insert(Buf.end(), Tail, Tail + TailLen * 2);
+            Prev = TailLen - H;
+            Pos = (double)TailLen;
             CalmFrames = 0;
             SilentSamples = 0;
         }
@@ -74,6 +91,7 @@ public:
         Active = false;
         CalmFrames = 0;
         SilentSamples = 0;
+        TailLen = 0;
     }
 
     bool Stretching() const { return Active; }
@@ -91,6 +109,8 @@ private:
     bool Active = false;
     int CalmFrames = 0;
     int SilentSamples = 0;
+    int16_t Tail[H * 2] = {};
+    int TailLen = 0;
 
     int Samples() const { return (int)Buf.size() / 2; }
     float Mono(int i) const { return (float)Buf[i * 2] + (float)Buf[i * 2 + 1]; }

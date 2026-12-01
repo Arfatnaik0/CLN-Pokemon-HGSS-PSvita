@@ -262,7 +262,7 @@ bool Start(int& argc, char**& argv)
             scePowerGetArmClockFrequency(),
             scePowerGetBusClockFrequency(),
             scePowerGetGpuClockFrequency());
-    fprintf(stderr, "[vita] build=vita-perf-pass-33 requestedARM=%dMHz result=0x%08x\n",
+    fprintf(stderr, "[vita] build=vita-perf-pass-36 requestedARM=%dMHz result=0x%08x\n",
             VITA_CPU_MHZ, (unsigned)clockResult);
 
     // Move main thread off Core 0 BEFORE SDL_Init / audio / splash so child OS threads inherit Core 2,
@@ -757,6 +757,11 @@ void SetButtonPromptsByLabel(bool byLabel)
         read_raw_rom_locked(off, len, (uint8_t*)dst);
     };
     g_buttonPrompts.SetByLabel(rawRead, byLabel);
+}
+
+bool HasDexRomPatch()
+{
+    return g_buttonPromptsActive.load(std::memory_order_relaxed) && g_buttonPrompts.HasDexPatch();
 }
 
 void ReadRomBytes(size_t offset, size_t len, void* dst)

@@ -217,6 +217,8 @@ struct WideImage
     uint64_t vitaGLSerial = 0;  // VitaGL scene serial (separate from BattleWide pixels serial).
     uint8_t vitaGLBg0Prio = 3;  // Engine A BG0 priority (0..3) for foreground overlay pass.
     uint8_t vitaGLFgBgMask = 0; // Bitmask of BG1..3 (bits 1..3) with prio < BG0 prio.
+    uint8_t blend2dMask = 0;    // Pass 35: Engine A BLDCNT bits 1..4 alpha-blended over 3D in hardware.
+    uint8_t blend2dAlpha = 255; // Pass 35: Hardware alpha (0..255) from Engine A EVA for blend2dMask layers.
     const uint8_t* vitaGLObjPrio = nullptr;   // 256x192 Engine A ObjPrio for OBJ prio <= BG0 prio.
     const uint8_t* vitaGLShiftedHp = nullptr; // Optional 256x192 BattleWide center HP-shift mask (bit0=erased, bit1=stamped).
     int baseX = 0;

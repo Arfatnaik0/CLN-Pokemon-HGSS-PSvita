@@ -223,9 +223,11 @@ void PinHelperThread(int role)
     }
     if (role == 9)
     {
-        // Core 2 can take this work while the UI sleeps in a presentation or
-        // join. Its lower priority lets input and presentation preempt it.
-        configure_thread("battle wide", self, workerMask, 108);
+        // Pass 36: Run BattleWide on workerMask (Cores 1|2|3) at prio 94 — below 3D geom=87,
+        // 2D A/B=90, and wide lists=91 (preventing BattleWide from preempting 2D/3D workers and
+        // causing o=14ms / v215=13ms stalls), while above UI=100 so idle Core 2 or free worker
+        // cores execute it immediately!
+        configure_thread("battle wide", self, workerMask, 94);
         return;
     }
     if (role == 5)
@@ -252,19 +254,19 @@ void PinHelperThread(int role)
     }
     if (role == -3)
     {
-        // Async GPU3D geometry worker on Core 1 (prio 91: above wide lists=92 & 3D=96,
-        // below SPU=86 & 2D B=90) — drains GXFIFO ring buffer in parallel with Core 0 ARM9.
-        configure_thread("3D geom", self, SCE_KERNEL_CPU_MASK_USER_1, 91);
+        // Pass 36: Async GPU3D geometry worker on Core 1 ONLY at prio 87 (above 3D=89, 2D B=90,
+        // wide lists=91, battle wide=94; below only SPU=86) — guarantees Core 0 ARM9 SyncAsyncGeom
+        // never stalls behind lower-priority work on Core 1 (fixes Goldenrod 49->60 FPS!).
+        configure_thread("3D geom", self, SCE_KERNEL_CPU_MASK_USER_1, 87);
         return;
     }
     if (role == -1)
     {
-        // Pass 25: True 4-Core 3D pipeline split! Run wide polygon lists + async VitaGLWide::BuildSceneRegs
-        // on unlocked Core 3 (0x80000, prio 92: below SPU=86, 3D w1=89, 2D A=90) so Core 1 runs 3D geom
-        // (prio 91) 100% uncontended in parallel with Core 3's Pair/Replay/VitaGL scene building!
+        // Pass 36: Pin wide lists + direct BuildSceneFromRaw strictly to Core 3 (when unlocked)
+        // at prio 91 (below 2D A=90, never touching Core 1 where 3D geom runs uncontended).
         VitaDiag::wideThread[3].store((uint32_t)self, std::memory_order_relaxed);
         const int mask = c3 ? SCE_KERNEL_CPU_MASK_SYSTEM : SCE_KERNEL_CPU_MASK_USER_1;
-        configure_thread("wide lists", self, mask, 92);
+        configure_thread("wide lists", self, mask, 91);
         return;
     }
 

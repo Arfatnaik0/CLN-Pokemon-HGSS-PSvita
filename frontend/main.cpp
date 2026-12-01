@@ -4128,8 +4128,8 @@ int main(int argc, char** argv)
                 // POKeMON. Each button is the coloured inside of the touch screen's button
                 // with its label, cut to the same height (the buttons are one colour across,
                 // apart from the label).
-                static const Cut cuts[4] = { { 30, 67, 196, 34, 86, 146, 33, 4 }, { 6, 152, 66, 34, 30, 51, 9, 4 },
-                                             { 182, 151, 68, 34, 192, 241, 185, 4 }, { 94, 158, 68, 34, 118, 139, 97, 4 } };
+                static const Cut cuts[4] = { { 30, 67, 196, 34, 56, 196, 33, 4 }, { 6, 152, 66, 34, 14, 64, 9, 4 },
+                                             { 182, 151, 68, 34, 192, 241, 185, 4 }, { 94, 158, 68, 34, 102, 154, 97, 4 } };
                 // (Platinum's buttons are shaded towards their edges: their flat insides only. The
                 // label is all of it but the plain columns at each end, as "BOLSA" and "HUIR" in
                 // Spanish Diamond are wider than "BAG" and "RUN" and were split across the button.)
@@ -11470,7 +11470,9 @@ int main(int argc, char** argv)
             const bool fullFade = (wideBright == 1 || wideBright == 2) && (wideUnit.MasterBrightness & 0x1F) >= 16;
             const bool wideWarmReady =
 #ifdef __vita__
-                melonDS::VitaGLWide::IsEnabled() ? (wideFrames >= 1) : (wideFrames > 3);
+                melonDS::VitaGLWide::IsEnabled()
+                    ? (wideFrames >= 1 || nds->GPU.GPU3D.WideSkippedLastFrame)
+                    : (wideFrames > 3);
 #else
                 (wideFrames > 3);
 #endif
@@ -11512,6 +11514,16 @@ int main(int argc, char** argv)
                         wideImage.vitaGLScreen = topUnitOf() == 0 ? 0 : 1;
                     else
                         wideImage = WideImage();
+                }
+                if (wideImage.vitaGL && !wideImage.vitaGLLayered)
+                {
+                    const u16 bc = nds->GPU.GPU2D_A.BlendCnt;
+                    if ((((bc >> 6) & 3u) == 1u) && (bc & 0x0100u) && (bc & 0x001Eu) && nds->GPU.GPU2D_A.EVB > 0)
+                    {
+                        wideImage.blend2dMask = (uint8_t)(bc & 0x001Eu);
+                        const int eva = std::min<int>(16, (int)nds->GPU.GPU2D_A.EVA);
+                        wideImage.blend2dAlpha = (uint8_t)((eva * 255 + 8) / 16);
+                    }
                 }
 #endif
             }
@@ -11987,11 +11999,11 @@ int main(int argc, char** argv)
 
                 const bool busyField = field && fieldReserveFrames > 0;
                 const bool canBuffer = busyField && aheadCount >= 2 && steadyField(aheadJobs[aheadHead]);
-                // A light field, party menu, or command selector can show the
-                // last completed frame while the next one runs.
+                // Light fields and menus use depth=1 (~32ms input-to-swap). Battle scenes (including
+                // battle-moves/battle-target/battle-strip) stay at depth=2 so BattleWide::Render()
+                // overlaps 100% with the next emulation frame instead of stalling compose!
                 const bool interactive = singleFrameKick && newest &&
                     (!std::strncmp(newest->scene.name, "pokedex", 7) ||
-                     !std::strncmp(newest->scene.name, "battle-", 7) ||
                      !std::strcmp(newest->scene.name, "party") || !std::strcmp(newest->scene.name, "bottom") ||
                      !std::strcmp(newest->scene.name, "start-menu") ||
                      (!busyField && field));
@@ -12277,7 +12289,7 @@ int main(int argc, char** argv)
         {
             DrawJob& job = ahead ? aheadJobs[(aheadHead + aheadCount) % 3] : pipelined ? pendingJob : nowJob;
 #ifdef __vita__
-            if (VitaDexPrompts::HasBar(bot) && appActive("Pokedex"))
+            if (!VitaPlatform::HasDexRomPatch() && VitaDexPrompts::HasBar(bot) && appActive("Pokedex"))
             {
                 auto& pixels = job.screenPixels[1];
                 pixels.assign(bot, bot + 256 * 192);
@@ -12311,13 +12323,7 @@ int main(int argc, char** argv)
                     (rc_wide_replaces_ds3d && melonDS::Wide.FrontVitaGL && nds->GPU.GPU3D.RenderNumPolygons > 0);
                 if (wideSkippedA && show3DA && !fullFadeA && renderer2d.LayerFlags[0])
                 {
-                    const u8* lfA = renderer2d.LayerFlags[0];
-                    if (LayerClass(lfA[128 * 256 + 128]) == LAYER_3D ||
-                        LayerClass(lfA[64 * 256 + 128]) == LAYER_3D ||
-                        LayerClass(lfA[0]) == LAYER_3D)
-                    {
-                        AutoFocus::SetWideNonBlank(topUnit == 0 ? top : bot);
-                    }
+                    AutoFocus::SetWideNonBlank(topUnit == 0 ? top : bot);
                 }
             }
 #endif
@@ -12668,8 +12674,8 @@ int main(int argc, char** argv)
             // Pre-arm VitaGL replacement immediately on known 3D VitaGL scenes (Title / Field / Battle)
             // even on Frame 0 before wideFrames >= 1 latches, eliminating the 1-2 frame CPU SoftRenderer
             // wakeup spike (126.8 ms Intro->Title transition in SS #5).
-            const bool preArmVitaGl = vitaGlActive && show3D && !scene.edgeFill &&
-                (fieldWideLayout || (sceneGpu3d && sceneGpuAllowed(false) && engAVisible) ||
+            const bool preArmVitaGl = vitaGlActive && show3D &&
+                ((!scene.edgeFill && (fieldWideLayout || (sceneGpu3d && sceneGpuAllowed(false) && engAVisible))) ||
                  (battleGpu3d && sceneGpuAllowed(true) && topUnit == 0));
             const bool softKeepWide = !opt.headless && !opt.lockstep && merged && !singleView() &&
                 !menu.open && !appBottomNow && std::strncmp(scene.name, "battle", 6) != 0 && !scene.edgeFill && !bagGpu3d;
@@ -12800,7 +12806,12 @@ int main(int argc, char** argv)
             if (audioTick)
             {
                 const double dt = (double)(t - audioTick) / perfFreq;
-                if (dt < 0.25) audioSlow += (std::min(dt / frameTime, 4.0) - audioSlow) * 0.03;
+                if (dt < 0.50)
+                {
+                    const double inst = std::min(dt / frameTime, 4.0);
+                    const double alpha = inst > audioSlow ? 0.15 : 0.04;
+                    audioSlow += (inst - audioSlow) * alpha;
+                }
             }
             audioTick = t;
 #ifdef __vita__

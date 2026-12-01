@@ -433,14 +433,95 @@ public:
             }
         }
 
-        Initialized = !A014Orig.empty() || !UncompIcons.empty() || !FontSpans.empty();
+        // 5. Pokedex bottom bar (a/0/6/8[4] NCGR + a/0/6/8[5, 6, 71] NSCRs, LZ10, HG & SS identical)
+        {
+            NarcTable nt;
+            if (openNarc("a/0/6/8", nt) && nt.members.size() > 71)
+            {
+                auto loadLzMember = [&](uint32_t idx, uint32_t& outOff, uint32_t& outLen, std::vector<uint8_t>& outDec, const char* magic) -> bool {
+                    const uint32_t ms = nt.gmifBase + nt.members[idx].first;
+                    const uint32_t ml = nt.members[idx].second - nt.members[idx].first;
+                    if (ml < 16 || ml >= 65536) return false;
+                    std::vector<uint8_t> raw(ml);
+                    read(ms, ml, raw.data());
+                    if (!Lz10Decompress(raw.data(), raw.size(), outDec) || outDec.size() < 48 ||
+                        memcmp(outDec.data(), magic, 4) != 0)
+                        return false;
+                    outOff = ms;
+                    outLen = ml;
+                    return true;
+                };
+                uint32_t ncOff = 0, ncLen = 0;
+                std::vector<uint8_t> ncDec;
+                if (loadLzMember(4, ncOff, ncLen, ncDec, "RGCN"))
+                {
+                    const uint32_t charOff = ReadU16(ncDec.data() + 12) + 0x20u;
+                    if (charOff + 51u * 32u <= ncDec.size())
+                    {
+                        static constexpr uint32_t kDexNscrIds[3] = { 5, 6, 71 };
+                        bool allOk = true;
+                        for (int i = 0; i < 3; i++)
+                        {
+                            if (!loadLzMember(kDexNscrIds[i], DexNscrOff[i], DexNscrLen[i], DexNscrOrig[i], "RCSN"))
+                                allOk = false;
+                        }
+                        if (allOk)
+                        {
+                            DexNcgrOrig = std::move(ncDec);
+                            DexNcgrOff = ncOff;
+                            DexNcgrLen = ncLen;
+                        }
+                        else
+                        {
+                            for (int i = 0; i < 3; i++) DexNscrOrig[i].clear();
+                        }
+                    }
+                }
+            }
+        }
+
+        // 6. Pokegear Town Map 6 skins (a/1/4/4[26..31] NCGR + a/1/4/4[32..37] NSCR, uncompressed)
+        {
+            NarcTable nt;
+            if (openNarc("a/1/4/4", nt) && nt.members.size() >= 38)
+            {
+                for (uint32_t s = 0; s < 6; s++)
+                {
+                    const uint32_t ngOff = nt.gmifBase + nt.members[26 + s].first;
+                    const uint32_t ngLen = nt.members[26 + s].second - nt.members[26 + s].first;
+                    const uint32_t nsOff = nt.gmifBase + nt.members[32 + s].first;
+                    const uint32_t nsLen = nt.members[32 + s].second - nt.members[32 + s].first;
+                    if (ngLen < 0x30 + 64 * 32 || nsLen < 0x24 + 32 * 40 * 2) continue;
+                    std::vector<uint8_t> ng(ngLen), ns(nsLen);
+                    read(ngOff, ngLen, ng.data());
+                    read(nsOff, nsLen, ns.data());
+                    if (memcmp(ng.data(), "RGCN", 4) != 0 || memcmp(ns.data(), "RCSN", 4) != 0) continue;
+                    const uint32_t charOff = ReadU16(ng.data() + 12) + 0x20u;
+                    const uint32_t scOff = ReadU16(ns.data() + 12) + 0x14u;
+                    if (charOff >= ngLen || scOff + 32u * 40u * 2u > nsLen) continue;
+                    GearSkinSlot gs;
+                    gs.ncgrOff = ngOff;
+                    gs.nscrOff = nsOff;
+                    gs.charOff = charOff;
+                    gs.scOff = scOff;
+                    gs.ncgrOrig = std::move(ng);
+                    gs.nscrOrig = std::move(ns);
+                    GearSkins.push_back(std::move(gs));
+                }
+            }
+        }
+
+        Initialized = !A014Orig.empty() || !UncompIcons.empty() || !FontSpans.empty() ||
+                      !DexNcgrOrig.empty() || !GearSkins.empty();
         if (Initialized)
             RebuildSpans(read, byLabel);
-        fprintf(stderr, "[vita-prompts] ready: a014=%d icons=%u fonts=%u text=%u spans=%u byLabel=%d\n",
+        fprintf(stderr, "[vita-prompts] ready: a014=%d icons=%u fonts=%u text=%u dex=%d gear=%u spans=%u byLabel=%d\n",
                 A014Orig.empty() ? 0 : 1,
                 (unsigned)UncompIcons.size(),
                 (unsigned)(FontSpans.size() / 2),
                 (unsigned)TextSlots.size(),
+                DexPatched ? 1 : 0,
+                (unsigned)GearSkins.size(),
                 (unsigned)Spans.size(),
                 byLabel ? 1 : 0);
         return Initialized;
@@ -474,13 +555,26 @@ public:
     }
 
     bool Active() const { return !Spans.empty(); }
+    bool HasDexPatch() const { return DexPatched; }
     size_t SpanCount() const { return Spans.size(); }
 
 private:
+    struct GearSkinSlot
+    {
+        uint32_t ncgrOff = 0, nscrOff = 0;
+        uint32_t charOff = 0, scOff = 0;
+        std::vector<uint8_t> ncgrOrig, nscrOrig;
+    };
     std::vector<PatchSpan> Spans;
     std::vector<uint8_t> A014Orig;
     uint32_t A014RomOff = 0;
     uint32_t A014RawLen = 0;
+    std::vector<uint8_t> DexNcgrOrig;
+    uint32_t DexNcgrOff = 0, DexNcgrLen = 0;
+    std::vector<uint8_t> DexNscrOrig[3];
+    uint32_t DexNscrOff[3] = {}, DexNscrLen[3] = {};
+    bool DexPatched = false;
+    std::vector<GearSkinSlot> GearSkins;
     std::vector<UncompIconSlot> UncompIcons;
     std::vector<PatchSpan> FontSpans;
     std::vector<TextPatchSlot> TextSlots;
@@ -605,7 +699,7 @@ private:
         return out.size() == outLen;
     }
 
-    static std::vector<uint8_t> Lz10Compress(const uint8_t* src, size_t len)
+    static std::vector<uint8_t> Lz10Compress(const uint8_t* src, size_t len, bool vramSafe = true)
     {
         // Optimal-parse VRAM-safe LZ10 (minDisp = 2, maxDisp = 4096, matchLen = 3..18).
         // Each literal costs 9 bits (1 flag + 8 data); each match costs 17 bits (1 flag + 16 ref).
@@ -640,7 +734,7 @@ private:
                 for (int q = prev[i]; q >= minQ; q = prev[q])
                 {
                     const size_t disp = i - (size_t)q;
-                    if (disp < 2) continue; // VRAM-safe minDisp = 2
+                    if (vramSafe && disp < 2) continue; // VRAM-safe minDisp = 2
                     if (src[q + 2] != src[i + 2]) continue;
                     size_t l = 3;
                     while (l < maxL && src[q + l] == src[i + l]) l++;
@@ -763,6 +857,212 @@ private:
         {
             const uint16_t enc = (uint16_t)(PsCharCode(MapDsToPs(ts.dsBtn, byLabel)) ^ ts.xorKey);
             Spans.push_back({ ts.romOff, { (uint8_t)(enc & 0xFFu), (uint8_t)(enc >> 8) } });
+        }
+
+        // 5. Pokedex bottom bar (a/0/6/8[4] NCGR + a/0/6/8[5, 6, 71] NSCRs)
+        DexPatched = false;
+        if (!DexNcgrOrig.empty())
+        {
+            auto set4bpp = [](uint8_t* pixBase, uint32_t tid, int x, int y, uint8_t col) {
+                uint8_t& byte = pixBase[tid * 32u + (uint32_t)y * 4u + (uint32_t)(x >> 1)];
+                if (x & 1) byte = (uint8_t)((byte & 0x0Fu) | ((col & 0x0Fu) << 4));
+                else       byte = (uint8_t)((byte & 0xF0u) | (col & 0x0Fu));
+            };
+            std::vector<uint8_t> mod = DexNcgrOrig;
+            const uint32_t charOff = ReadU16(mod.data() + 12) + 0x20u;
+            uint8_t* pix = mod.data() + charOff;
+
+            // Y (Search): tiles [15X, 15 / 17, 18] — write right half into 15 (mirrored to 15X) and bottom into 17, 18
+            {
+                const uint8_t* bm = kIconBitmap[(int)MapDsToPs(DS_BTN_Y, byLabel)];
+                for (int dy = 0; dy < 8; dy++)
+                {
+                    const uint8_t fg = (dy <= 2) ? 0xF : (dy <= 4 ? 0xE : 0xD);
+                    const uint8_t bits = bm[dy];
+                    if (dy < 3)
+                    {
+                        for (int dx = 4; dx < 8; dx++)
+                            set4bpp(pix, 15, dx - 4, 5 + dy, (bits & (0x80u >> dx)) ? fg : 0x3);
+                    }
+                    else
+                    {
+                        for (int dx = 0; dx < 8; dx++)
+                        {
+                            const uint8_t col = (bits & (0x80u >> dx)) ? fg : 0x3;
+                            const uint32_t tid = (dx < 4) ? 17u : 18u;
+                            set4bpp(pix, tid, (dx < 4) ? (4 + dx) : (dx - 4), dy - 3, col);
+                        }
+                    }
+                }
+            }
+            // X (List): tiles [14, 14X / 50, 50X] — symmetric left half into 14 & 50
+            {
+                const uint8_t* bm = kIconBitmap[(int)MapDsToPs(DS_BTN_X, byLabel)];
+                for (int dy = 0; dy < 8; dy++)
+                {
+                    const uint8_t fg = (dy <= 2) ? 0xF : (dy <= 4 ? 0xE : 0xD);
+                    const uint8_t bits = bm[dy];
+                    for (int dx = 0; dx < 4; dx++)
+                    {
+                        const uint8_t col = (bits & (0x80u >> dx)) ? fg : 0x3;
+                        if (dy < 3) set4bpp(pix, 14, 4 + dx, 5 + dy, col);
+                        else        set4bpp(pix, 50, 4 + dx, dy - 3, col);
+                    }
+                }
+            }
+            // A (Check): tiles [3, 4 / 8, 9] at (4, 5)
+            {
+                static constexpr uint16_t kDexA[4] = { 3, 4, 8, 9 };
+                Patch4bppIcon(pix, kDexA, 4, 5, 0x3, 0xF, 0xE, 0xD, MapDsToPs(DS_BTN_A, byLabel));
+            }
+            // B (Back/Quit): tiles [19, 20 / 23, 24] at (4, 3) (preserves rows 3..7 of 23,24)
+            {
+                static constexpr uint16_t kDexB[4] = { 19, 20, 23, 24 };
+                Patch4bppIcon(pix, kDexB, 4, 3, 0x3, 0xF, 0xE, 0xD, MapDsToPs(DS_BTN_B, byLabel));
+            }
+
+            std::vector<uint8_t> compNcgr = Lz10Compress(mod.data(), mod.size());
+            std::vector<uint8_t> compNscr[3];
+            bool allFit = compNcgr.size() <= DexNcgrLen;
+            for (int i = 0; i < 3 && allFit; i++)
+            {
+                std::vector<uint8_t> ns = DexNscrOrig[i];
+                const uint32_t scOff = ReadU16(ns.data() + 12) + 0x14u;
+                // Slot 0 top-left is at (r0, c2): remap tile 14 -> 15X (preserving palette bits)
+                if (scOff + 6u <= ns.size())
+                {
+                    const uint16_t e = ReadU16(ns.data() + scOff + 4u);
+                    if ((e & 0x3FFu) == 14u)
+                    {
+                        const uint16_t ne = (uint16_t)((e & 0xF000u) | 0x0400u | 15u);
+                        ns[scOff + 4u] = (uint8_t)(ne & 0xFFu);
+                        ns[scOff + 5u] = (uint8_t)(ne >> 8);
+                    }
+                }
+                compNscr[i] = Lz10Compress(ns.data(), ns.size(), false);
+                if (compNscr[i].size() > DexNscrLen[i]) allFit = false;
+            }
+            if (allFit)
+            {
+                compNcgr.resize(DexNcgrLen, 0);
+                Spans.push_back({ DexNcgrOff, std::move(compNcgr) });
+                for (int i = 0; i < 3; i++)
+                {
+                    compNscr[i].resize(DexNscrLen[i], 0);
+                    Spans.push_back({ DexNscrOff[i], std::move(compNscr[i]) });
+                }
+                DexPatched = true;
+            }
+            else
+            {
+                fprintf(stderr, "[vita-prompts] WARNING: Pokedex LZ10 overflow (ncgr %u/%u), skipping\n",
+                        (unsigned)compNcgr.size(), (unsigned)DexNcgrLen);
+            }
+        }
+
+        // 6. Pokegear Town Map 6 skins (a/1/4/4[26..31] NCGR + a/1/4/4[32..37] NSCR, uncompressed)
+        for (const GearSkinSlot& gs : GearSkins)
+        {
+            std::vector<uint8_t> ng = gs.ncgrOrig;
+            std::vector<uint8_t> ns = gs.nscrOrig;
+            uint8_t* pix = ng.data() + gs.charOff;
+            const uint32_t ntiles = (uint32_t)(ng.size() - gs.charOff) / 32u;
+            std::vector<uint8_t> used(ntiles, 0);
+            for (uint32_t i = 0; i < 32u * 40u; i++)
+            {
+                const uint16_t tid = ReadU16(ns.data() + gs.scOff + i * 2u) & 0x3FFu;
+                if (tid < ntiles) used[tid] = 1;
+            }
+            auto allocUnused = [&]() -> uint16_t {
+                for (uint32_t t = 1; t < ntiles; t++)
+                {
+                    if (!used[t]) { used[t] = 1; return (uint16_t)t; }
+                }
+                return 0;
+            };
+            auto get4bpp = [&](uint32_t tid, int x, int y) -> uint8_t {
+                const uint8_t byte = pix[tid * 32u + (uint32_t)y * 4u + (uint32_t)(x >> 1)];
+                return (x & 1) ? (uint8_t)(byte >> 4) : (uint8_t)(byte & 0x0Fu);
+            };
+            auto set4bpp = [&](uint32_t tid, int x, int y, uint8_t col) {
+                uint8_t& byte = pix[tid * 32u + (uint32_t)y * 4u + (uint32_t)(x >> 1)];
+                if (x & 1) byte = (uint8_t)((byte & 0x0Fu) | ((col & 0x0Fu) << 4));
+                else       byte = (uint8_t)((byte & 0xF0u) | (col & 0x0Fu));
+            };
+            auto cellAt = [&](int r, int c) -> uint16_t {
+                return ReadU16(ns.data() + gs.scOff + (uint32_t)(r * 32 + c) * 2u);
+            };
+            auto setCell = [&](int r, int c, uint16_t v) {
+                const uint32_t off = gs.scOff + (uint32_t)(r * 32 + c) * 2u;
+                ns[off] = (uint8_t)(v & 0xFFu);
+                ns[off + 1] = (uint8_t)(v >> 8);
+            };
+
+            // Patch (Y) badge: left half is (rMid, c) & (rBot, c) (mirrored horizontally at c+1)
+            auto patchGearY = [&](int rMid, int rBot, int c) {
+                const uint16_t tMid = cellAt(rMid, c) & 0x3FFu;
+                const uint16_t tBot = cellAt(rBot, c) & 0x3FFu;
+                if (tMid >= ntiles || tBot >= ntiles) return;
+                const uint8_t bgCol = get4bpp(tMid, 4, 0);
+                const uint8_t fgCol = get4bpp(tMid, 7, 4);
+                const uint8_t* bm = kIconBitmap[(int)MapDsToPs(DS_BTN_Y, byLabel)];
+                for (int dy = 0; dy < 8; dy++)
+                {
+                    const uint8_t bits = bm[dy];
+                    for (int dx = 0; dx < 4; dx++)
+                    {
+                        const uint8_t col = (bits & (0x80u >> dx)) ? fgCol : bgCol;
+                        if (dy < 7) set4bpp(tMid, 4 + dx, 1 + dy, col);
+                        else        set4bpp(tBot, 4 + dx, 0, col);
+                    }
+                }
+            };
+            // Patch (X) badge: left half is (rTop, c) & (rBot, c); split shared flipY tile so triangle is upright!
+            auto patchGearX = [&](int rTop, int rBot, int c) {
+                const uint16_t eTop = cellAt(rTop, c);
+                const uint16_t eBot = cellAt(rBot, c);
+                const uint16_t tTop = eTop & 0x3FFu;
+                uint16_t tBot = eBot & 0x3FFu;
+                if (tTop >= ntiles || tBot >= ntiles) return;
+                if (tBot == tTop && (eBot & 0x0800u))
+                {
+                    const uint16_t fresh = allocUnused();
+                    if (!fresh) return;
+                    for (int y = 0; y < 8; y++)
+                        for (int x = 0; x < 8; x++)
+                            set4bpp(fresh, x, y, get4bpp(tTop, x, 7 - y));
+                    const uint16_t pal = eBot & 0xF000u;
+                    setCell(rBot, c, (uint16_t)(pal | fresh));
+                    setCell(rBot, c + 1, (uint16_t)(pal | 0x0400u | fresh));
+                    tBot = fresh;
+                }
+                const uint8_t bgCol = get4bpp(tTop, 4, 2);
+                const uint8_t fgCol = get4bpp(tTop, 7, 7);
+                const uint8_t* bm = kIconBitmap[(int)MapDsToPs(DS_BTN_X, byLabel)];
+                for (int dy = 0; dy < 8; dy++)
+                {
+                    const uint8_t bits = bm[dy];
+                    for (int dx = 0; dx < 4; dx++)
+                    {
+                        const uint8_t col = (bits & (0x80u >> dx)) ? fgCol : bgCol;
+                        if (dy < 4) set4bpp(tTop, 4 + dx, 4 + dy, col);
+                        else        set4bpp(tBot, 4 + dx, dy - 4, col);
+                    }
+                }
+            };
+
+            const uint16_t yNormMid = cellAt(3, 28) & 0x3FFu;
+            const uint16_t yPresMid = cellAt(22, 8) & 0x3FFu;
+            patchGearY(3, 4, 28);
+            if (yPresMid != yNormMid) patchGearY(22, 23, 8);
+
+            const uint16_t xNormTop = cellAt(12, 28) & 0x3FFu;
+            const uint16_t xPresTop = cellAt(22, 26) & 0x3FFu;
+            patchGearX(12, 13, 28);
+            if (xPresTop != xNormTop) patchGearX(22, 23, 26);
+
+            Spans.push_back({ gs.ncgrOff, std::move(ng) });
+            Spans.push_back({ gs.nscrOff, std::move(ns) });
         }
 
         std::sort(Spans.begin(), Spans.end(),

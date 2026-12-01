@@ -4910,9 +4910,17 @@ void GPU3D::VBlank() noexcept
             // Latch single-pass wide/hidden geometry skip for the NEXT frame (also active with 60 FPS
             // interpolation: RawCurrent still records all vertices for Core 1 wide replay/pairing!).
             const u16 blendCnt = NDS.GPU.GPU2D_A.BlendCnt;
+#ifdef __vita__
+            // Pass 35: Hardware 2D-over-3D alpha blending in GpuCompositor handles 2D layers (BG1-3/OBJ)
+            // alpha-blended over 3D (e.g. Ilex Forest canopy BLDCNT=0x2144), keeping WideSkipDSGeom=true!
+            // Only fall back to DS SoftRenderer when 3D itself is the 1st target blended over a 2D BG.
+            const bool blendWith3D = (((blendCnt >> 6) & 3u) == 1u) &&
+                (((blendCnt & 0x0001u) != 0u) && ((blendCnt & 0x3E00u) != 0u) && (NDS.GPU.GPU2D_A.EVB > 0) && (NDS.GPU.GPU2D_A.EVA < 16));
+#else
             const bool blendWith3D = (((blendCnt >> 6) & 3u) == 1u) && (
                 (((blendCnt & 0x0100u) != 0u) && ((blendCnt & 0x001Eu) != 0u) && (NDS.GPU.GPU2D_A.EVB > 0)) ||
                 (((blendCnt & 0x0001u) != 0u) && ((blendCnt & 0x3E00u) != 0u) && (NDS.GPU.GPU2D_A.EVB > 0) && (NDS.GPU.GPU2D_A.EVA < 16)));
+#endif
             const bool noCapOrMain = !(NDS.GPU.GPU2D_A.CaptureCnt & (1u << 31)) &&
                 ((NDS.GPU.GPU2D_A.DispCnt >> 16) & 3) != 3;
             HiddenSkipDSGeom = rc_top_hidden_skip_3d && !InReplay && noCapOrMain;

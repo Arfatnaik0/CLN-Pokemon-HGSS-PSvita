@@ -211,9 +211,20 @@ bool AnyBlockChanged(const u64* blocks, u32 words, u32 from, u32 to)
     return false;
 }
 
+static inline u32 RgbaFrom555(u32 color, u32 alpha5) noexcept
+{
+    const u32 r5 = color & 0x1Fu;
+    const u32 g5 = (color >> 5) & 0x1Fu;
+    const u32 b5 = (color >> 10) & 0x1Fu;
+    const u32 r8 = (r5 << 3) | (r5 >> 2);
+    const u32 g8 = (g5 << 3) | (g5 >> 2);
+    const u32 b8 = (b5 << 3) | (b5 >> 2);
+    const u32 a8 = (alpha5 << 3) | (alpha5 >> 2);
+    return r8 | (g8 << 8) | (b8 << 16) | (a8 << 24);
+}
+
 void DecodeTextureRGBA8(const u8* texMem, const u8* palMem, u32 texParam, u32 texPal, PendingTexUpload& up)
 {
-    u32 alphaAnd = 31, partial = 0;
     u32* out = up.rgba.data();
     auto tex8 = [&](u32 a) -> u32 { return texMem[a & 0x7FFFFu]; };
     auto tex16 = [&](u32 a) -> u32 { a &= 0x7FFFEu; return (u32)texMem[a] | ((u32)texMem[a + 1] << 8); };
@@ -221,119 +232,192 @@ void DecodeTextureRGBA8(const u8* texMem, const u8* palMem, u32 texParam, u32 te
     const u32 vramaddr = (texParam & 0xFFFFu) << 3;
     const int width = 8 << ((texParam >> 20) & 7u);
     const int height = 8 << ((texParam >> 23) & 7u);
+    const u32 texels = (u32)(width * height);
     const u32 alpha0 = (texParam & (1u << 29)) ? 0u : 31u;
     const u32 format = (texParam >> 26) & 7u;
 
-    for (int t = 0; t < height; t++)
+    switch (format)
     {
-        for (int s = 0; s < width; s++)
+    case 3: // 16-color (dominant battle sprites & overworld textures)
+    {
+        u32 palLut[16];
+        const u32 pbase = texPal << 4;
+        palLut[0] = RgbaFrom555(pal16(pbase), alpha0);
+        for (u32 i = 1; i < 16u; i++)
+            palLut[i] = RgbaFrom555(pal16(pbase + (i << 1)), 31u);
+        bool anyZero = false;
+        const u32 bytes = texels >> 1;
+        for (u32 bi = 0; bi < bytes; bi++)
         {
-            const u32 pos = (u32)(t * width + s);
-            u32 color = 0, alpha = 31;
-            switch (format)
-            {
-            case 1: // A3I5
-            {
-                const u32 pixel = tex8(vramaddr + pos);
-                color = pal16((texPal << 4) + ((pixel & 0x1Fu) << 1));
-                alpha = ((pixel >> 3) & 0x1Cu) + (pixel >> 6);
-                break;
-            }
-            case 2: // 4-color
-            {
-                const u32 pixel = (tex8(vramaddr + (pos >> 2)) >> ((s & 3) << 1)) & 3u;
-                color = pal16((texPal << 3) + (pixel << 1));
-                alpha = pixel == 0 ? alpha0 : 31u;
-                break;
-            }
-            case 3: // 16-color
-            {
-                u32 pixel = tex8(vramaddr + (pos >> 1));
-                pixel = (s & 1) ? (pixel >> 4) : (pixel & 0xFu);
-                color = pal16((texPal << 4) + (pixel << 1));
-                alpha = pixel == 0 ? alpha0 : 31u;
-                break;
-            }
-            case 4: // 256-color
-            {
-                const u32 pixel = tex8(vramaddr + pos);
-                color = pal16((texPal << 4) + (pixel << 1));
-                alpha = pixel == 0 ? alpha0 : 31u;
-                break;
-            }
-            case 5: // 4x4 texel compressed
-            {
-                u32 addr = vramaddr + (u32)(t & 0x3FC) * (u32)(width >> 2) + (u32)(s & 0x3FC) + (u32)(t & 3);
-                addr &= 0x7FFFFu;
-                u32 slot1addr = 0x20000u + ((addr & 0x1FFFCu) >> 1);
-                if (addr >= 0x40000u) slot1addr += 0x10000u;
-                const u32 val = (addr >= 0x20000u && addr < 0x40000u) ? 0u : (tex8(addr) >> (2 * (s & 3)));
-                const u32 palinfo = tex16(slot1addr);
-                const u32 paloffset = (palinfo & 0x3FFFu) << 2;
-                const u32 base = texPal << 4;
-                const u32 mode = palinfo >> 14;
-                const u32 c0 = pal16(base + paloffset);
-                const u32 c1 = pal16(base + paloffset + 2);
-                switch (val & 3u)
-                {
-                case 0: color = c0; break;
-                case 1: color = c1; break;
-                case 2:
-                    if (mode == 1)
-                        color = (((c0 & 0x1Fu) + (c1 & 0x1Fu)) >> 1) |
-                                ((((c0 & 0x3E0u) + (c1 & 0x3E0u)) >> 1) & 0x3E0u) |
-                                ((((c0 & 0x7C00u) + (c1 & 0x7C00u)) >> 1) & 0x7C00u);
-                    else if (mode == 3)
-                        color = (((c0 & 0x1Fu) * 5u + (c1 & 0x1Fu) * 3u) >> 3) |
-                                ((((c0 & 0x3E0u) * 5u + (c1 & 0x3E0u) * 3u) >> 3) & 0x3E0u) |
-                                ((((c0 & 0x7C00u) * 5u + (c1 & 0x7C00u) * 3u) >> 3) & 0x7C00u);
-                    else
-                        color = pal16(base + paloffset + 4);
-                    break;
-                default:
-                    if (mode == 2)
-                        color = pal16(base + paloffset + 6);
-                    else if (mode == 3)
-                        color = (((c0 & 0x1Fu) * 3u + (c1 & 0x1Fu) * 5u) >> 3) |
-                                ((((c0 & 0x3E0u) * 3u + (c1 & 0x3E0u) * 5u) >> 3) & 0x3E0u) |
-                                ((((c0 & 0x7C00u) * 3u + (c1 & 0x7C00u) * 5u) >> 3) & 0x7C00u);
-                    else
-                    {
-                        color = 0;
-                        alpha = 0;
-                    }
-                    break;
-                }
-                break;
-            }
-            case 6: // A5I3
-            {
-                const u32 pixel = tex8(vramaddr + pos);
-                color = pal16((texPal << 4) + ((pixel & 7u) << 1));
-                alpha = pixel >> 3;
-                break;
-            }
-            case 7: // Direct 16-bit
-                color = tex16(vramaddr + (pos << 1));
-                alpha = (color & 0x8000u) ? 31u : 0u;
-                break;
-            default:
-                break;
-            }
-            const u32 r5 = color & 0x1Fu;
-            const u32 g5 = (color >> 5) & 0x1Fu;
-            const u32 b5 = (color >> 10) & 0x1Fu;
-            const u32 r8 = (r5 << 3) | (r5 >> 2);
-            const u32 g8 = (g5 << 3) | (g5 >> 2);
-            const u32 b8 = (b5 << 3) | (b5 >> 2);
+            const u32 b = texMem[(vramaddr + bi) & 0x7FFFFu];
+            const u32 p0 = b & 0xFu;
+            const u32 p1 = b >> 4;
+            if (p0 == 0u || p1 == 0u) anyZero = true;
+            out[bi * 2u] = palLut[p0];
+            out[bi * 2u + 1u] = palLut[p1];
+        }
+        up.allOpaque = (alpha0 == 31u) || !anyZero;
+        up.binaryAlpha = true;
+        return;
+    }
+    case 4: // 256-color
+    {
+        u32 palLut[256];
+        const u32 pbase = texPal << 4;
+        palLut[0] = RgbaFrom555(pal16(pbase), alpha0);
+        for (u32 i = 1; i < 256u; i++)
+            palLut[i] = RgbaFrom555(pal16(pbase + (i << 1)), 31u);
+        bool anyZero = false;
+        for (u32 pos = 0; pos < texels; pos++)
+        {
+            const u32 px = texMem[(vramaddr + pos) & 0x7FFFFu];
+            if (px == 0u) anyZero = true;
+            out[pos] = palLut[px];
+        }
+        up.allOpaque = (alpha0 == 31u) || !anyZero;
+        up.binaryAlpha = true;
+        return;
+    }
+    case 2: // 4-color
+    {
+        u32 palLut[4];
+        const u32 pbase = texPal << 3;
+        palLut[0] = RgbaFrom555(pal16(pbase), alpha0);
+        for (u32 i = 1; i < 4u; i++)
+            palLut[i] = RgbaFrom555(pal16(pbase + (i << 1)), 31u);
+        bool anyZero = false;
+        const u32 bytes = texels >> 2;
+        for (u32 bi = 0; bi < bytes; bi++)
+        {
+            const u32 b = texMem[(vramaddr + bi) & 0x7FFFFu];
+            const u32 p0 = b & 3u, p1 = (b >> 2) & 3u, p2 = (b >> 4) & 3u, p3 = (b >> 6) & 3u;
+            if (p0 == 0u || p1 == 0u || p2 == 0u || p3 == 0u) anyZero = true;
+            out[bi * 4u + 0u] = palLut[p0];
+            out[bi * 4u + 1u] = palLut[p1];
+            out[bi * 4u + 2u] = palLut[p2];
+            out[bi * 4u + 3u] = palLut[p3];
+        }
+        up.allOpaque = (alpha0 == 31u) || !anyZero;
+        up.binaryAlpha = true;
+        return;
+    }
+    case 1: // A3I5
+    {
+        u32 rgbLut[32];
+        const u32 pbase = texPal << 4;
+        for (u32 i = 0; i < 32u; i++)
+            rgbLut[i] = RgbaFrom555(pal16(pbase + (i << 1)), 0u);
+        u32 alphaAnd = 31u, partial = 0u;
+        for (u32 pos = 0; pos < texels; pos++)
+        {
+            const u32 pixel = texMem[(vramaddr + pos) & 0x7FFFFu];
+            const u32 alpha = ((pixel >> 3) & 0x1Cu) + (pixel >> 6);
             alphaAnd &= alpha;
             partial |= (alpha != 0u && alpha != 31u);
             const u32 a8 = (alpha << 3) | (alpha >> 2);
-            out[pos] = r8 | (g8 << 8) | (b8 << 16) | (a8 << 24);
+            out[pos] = rgbLut[pixel & 0x1Fu] | (a8 << 24);
         }
+        up.allOpaque = alphaAnd == 31u;
+        up.binaryAlpha = partial == 0u;
+        return;
     }
-    up.allOpaque = alphaAnd == 31u;
-    up.binaryAlpha = partial == 0;
+    case 6: // A5I3
+    {
+        u32 rgbLut[8];
+        const u32 pbase = texPal << 4;
+        for (u32 i = 0; i < 8u; i++)
+            rgbLut[i] = RgbaFrom555(pal16(pbase + (i << 1)), 0u);
+        u32 alphaAnd = 31u, partial = 0u;
+        for (u32 pos = 0; pos < texels; pos++)
+        {
+            const u32 pixel = texMem[(vramaddr + pos) & 0x7FFFFu];
+            const u32 alpha = pixel >> 3;
+            alphaAnd &= alpha;
+            partial |= (alpha != 0u && alpha != 31u);
+            const u32 a8 = (alpha << 3) | (alpha >> 2);
+            out[pos] = rgbLut[pixel & 7u] | (a8 << 24);
+        }
+        up.allOpaque = alphaAnd == 31u;
+        up.binaryAlpha = partial == 0u;
+        return;
+    }
+    case 7: // Direct 16-bit
+    {
+        u32 alphaAnd = 31u;
+        for (u32 pos = 0; pos < texels; pos++)
+        {
+            const u32 color = tex16(vramaddr + (pos << 1));
+            const u32 alpha = (color & 0x8000u) ? 31u : 0u;
+            alphaAnd &= alpha;
+            out[pos] = RgbaFrom555(color, alpha);
+        }
+        up.allOpaque = alphaAnd == 31u;
+        up.binaryAlpha = true;
+        return;
+    }
+    default: // Format 5 (4x4 compressed) or invalid
+    {
+        u32 alphaAnd = 31u, partial = 0u;
+        for (int t = 0; t < height; t++)
+        {
+            for (int s = 0; s < width; s++)
+            {
+                const u32 pos = (u32)(t * width + s);
+                u32 color = 0, alpha = 31u;
+                if (format == 5u)
+                {
+                    u32 addr = vramaddr + (u32)(t & 0x3FC) * (u32)(width >> 2) + (u32)(s & 0x3FC) + (u32)(t & 3);
+                    addr &= 0x7FFFFu;
+                    u32 slot1addr = 0x20000u + ((addr & 0x1FFFCu) >> 1);
+                    if (addr >= 0x40000u) slot1addr += 0x10000u;
+                    const u32 val = (addr >= 0x20000u && addr < 0x40000u) ? 0u : (tex8(addr) >> (2 * (s & 3)));
+                    const u32 palinfo = tex16(slot1addr);
+                    const u32 paloffset = (palinfo & 0x3FFFu) << 2;
+                    const u32 base = texPal << 4;
+                    const u32 mode = palinfo >> 14;
+                    const u32 c0 = pal16(base + paloffset);
+                    const u32 c1 = pal16(base + paloffset + 2);
+                    switch (val & 3u)
+                    {
+                    case 0: color = c0; break;
+                    case 1: color = c1; break;
+                    case 2:
+                        if (mode == 1)
+                            color = (((c0 & 0x1Fu) + (c1 & 0x1Fu)) >> 1) |
+                                    ((((c0 & 0x3E0u) + (c1 & 0x3E0u)) >> 1) & 0x3E0u) |
+                                    ((((c0 & 0x7C00u) + (c1 & 0x7C00u)) >> 1) & 0x7C00u);
+                        else if (mode == 3)
+                            color = (((c0 & 0x1Fu) * 5u + (c1 & 0x1Fu) * 3u) >> 3) |
+                                    ((((c0 & 0x3E0u) * 5u + (c1 & 0x3E0u) * 3u) >> 3) & 0x3E0u) |
+                                    ((((c0 & 0x7C00u) * 5u + (c1 & 0x7C00u) * 3u) >> 3) & 0x7C00u);
+                        else
+                            color = pal16(base + paloffset + 4);
+                        break;
+                    default:
+                        if (mode == 2)
+                            color = pal16(base + paloffset + 6);
+                        else if (mode == 3)
+                            color = (((c0 & 0x1Fu) * 3u + (c1 & 0x1Fu) * 5u) >> 3) |
+                                    ((((c0 & 0x3E0u) * 3u + (c1 & 0x3E0u) * 5u) >> 3) & 0x3E0u) |
+                                    ((((c0 & 0x7C00u) * 3u + (c1 & 0x7C00u) * 5u) >> 3) & 0x7C00u);
+                        else
+                        {
+                            color = 0;
+                            alpha = 0;
+                        }
+                        break;
+                    }
+                }
+                alphaAnd &= alpha;
+                partial |= (alpha != 0u && alpha != 31u);
+                out[pos] = RgbaFrom555(color, alpha);
+            }
+        }
+        up.allOpaque = alphaAnd == 31u;
+        up.binaryAlpha = partial == 0u;
+        return;
+    }
+    }
 }
 
 inline float EvalFogFactor(u32 z, u32 fogOffset, u32 fogShift, const u8* fogDensity)
@@ -1020,6 +1104,24 @@ bool BuildSceneRegs(const RenderRegs& g, Polygon* const* list, u32 count, int W,
             }
         }
 
+        // Clip-space frustum cull: reject polygons strictly outside [-pw, +pw] in X or Y
+        // (saves VBO upload & SGX543MP4+ TA vertex processing in dense forests/cities).
+        {
+            u32 outMask = 0xFu;
+            for (u32 i = 0; i < nv && outMask; i++)
+            {
+                const float w = v[i].pw;
+                if (w <= 0.0f) { outMask = 0; break; }
+                u32 m = 0;
+                if (v[i].px < -w) m |= 1u;
+                if (v[i].px >  w) m |= 2u;
+                if (v[i].py < -w) m |= 4u;
+                if (v[i].py >  w) m |= 8u;
+                outMask &= m;
+            }
+            if (outMask) return;
+        }
+
         // Pull textured UVs slightly inward toward polygon UV centroid (matching GPU3D_Wide's 0.0002
         // barycentric inset) so moving sub-pixel interpolation never wraps under GL_REPEAT or bleeds
         // into an adjacent atlas/transparent border texel.
@@ -1147,15 +1249,45 @@ bool BuildSceneRegs(const RenderRegs& g, Polygon* const* list, u32 count, int W,
         sc.batches.push_back(b);
     };
 
+    // Pass 1A: Solid opaque polygons (early == true, never discards) drawn FIRST so SGX543MP4+
+    // TBDR hardware HSR populates depth before any cutout/discard shader runs!
+    struct CutoutItem
+    {
+        u32 polyIdx;
+        u64 texKey;
+        u8 flags; // bit0=fullAlpha, bit1=decal, bit2=unfogged
+    };
+    static thread_local std::vector<CutoutItem> cutoutItems;
+    cutoutItems.clear();
     for (u32 i = 0; i < count; i++)
     {
         const Polygon* poly = list[i];
         if (!drawable(poly) || !frontFirst(poly)) continue;
         const u64 texKey = ensureTexture(poly->TexParam, poly->TexPalette);
-        const bool early = neverDiscards(poly);
+        if (neverDiscards(poly))
+        {
+            const u32 first = (u32)sc.verts.size();
+            appendPoly(poly, texKey, 0, true);
+            pushBatch(poly, first, (u32)sc.verts.size() - first, texKey, 0, true, false, true, 0);
+        }
+        else
+        {
+            const u32 alpha = (poly->Attr >> 16) & 31u;
+            const u8 fl = (u8)(((alpha == 0 || alpha == 31) ? 1u : 0u) |
+                               ((texKey && (poly->Attr & (1u << 4))) ? 2u : 0u) |
+                               (!(fogEnabled && fogColorOn && (poly->Attr & (1u << 15))) ? 4u : 0u));
+            cutoutItems.push_back({ i, texKey, fl });
+        }
+    }
+
+    // Pass 1B: Cutout opaque polygons (with alpha discard) in original submission order
+    // (preserves front-to-back overlapping canopy order in Ilex Forest while still drawing AFTER Pass 1A HSR!).
+    for (const CutoutItem& item : cutoutItems)
+    {
+        const Polygon* poly = list[item.polyIdx];
         const u32 first = (u32)sc.verts.size();
-        appendPoly(poly, texKey, 0, early);
-        pushBatch(poly, first, (u32)sc.verts.size() - first, texKey, 0, early, false, true, 0);
+        appendPoly(poly, item.texKey, 0, false);
+        pushBatch(poly, first, (u32)sc.verts.size() - first, item.texKey, 0, false, false, true, 0);
     }
 
     // Pass 2: Decals & Translucent polygons strictly in game order
@@ -1181,6 +1313,768 @@ bool BuildSceneRegs(const RenderRegs& g, Polygon* const* list, u32 count, int W,
             pushBatch(poly, first, vcnt, texKey, hasTrans ? 1u : 0u, false, lequal, true, 0);
         if (hasTrans)
             pushBatch(poly, first, vcnt, texKey, 2u, false, lequal, writeDepth, pid);
+    }
+
+    if (!newEvicts.empty() || !newUploads.empty())
+    {
+        std::lock_guard<std::mutex> ulock(g_uploadMutex);
+        for (u64 k : newEvicts) g_pendingEvictKeys.push_back(k);
+        for (auto& up : newUploads) g_pendingUploads.push_back(std::move(up));
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(g_sceneMutex);
+        sc.valid = true;
+        g_pendingIdx = slot;
+    }
+    return true;
+#endif
+}
+
+bool BuildSceneFromRaw(const RenderRegs& g,
+                       const void* rawCur, u32 curCount,
+                       const void* rawPrev, u32 prevCount,
+                       const RawPairingView* pairing, bool interpolate,
+                       s64 xnum, s64 xden, u32 flushAttrs, int W, int H)
+{
+#ifndef __vita__
+    (void)g; (void)rawCur; (void)curCount; (void)rawPrev; (void)prevCount;
+    (void)pairing; (void)interpolate; (void)xnum; (void)xden; (void)flushAttrs; (void)W; (void)H;
+    return false;
+#else
+    if (!g_enabled.load(std::memory_order_acquire)) return false;
+
+    int slot = -1;
+    {
+        std::lock_guard<std::mutex> lock(g_sceneMutex);
+        u64 oldestSerial = ~0ull;
+        for (int i = 0; i < kNumSceneSlots; i++)
+        {
+            if (i == g_pendingIdx || i == g_frontIdx || i == g_prevFrontIdx || i == g_renderIdx)
+                continue;
+            const u64 s = g_scenes[i].valid ? g_scenes[i].serial : 0ull;
+            if (s < oldestSerial)
+            {
+                oldestSerial = s;
+                slot = i;
+            }
+        }
+        if (slot < 0) return false;
+        g_scenes[slot].valid = false;
+        g_scenes[slot].serial = 0;
+    }
+
+    VitaGLScene& sc = g_scenes[slot];
+    sc.w = W;
+    sc.h = H;
+    sc.verts.clear();
+    sc.batches.clear();
+    sc.usesTranslucentIds = false;
+    std::vector<PendingTexUpload> newUploads;
+    std::vector<u64> newEvicts;
+    g_buildCounter++;
+
+    if (g_cpuTexCount > 512u)
+    {
+        bool evicted = false;
+        for (u32 i = 0; i < kCpuTexCap; i++)
+        {
+            CpuTexMeta& m = g_cpuTexTable[i];
+            if (m.occupied && (g_buildCounter - m.lastBuild) >= 16u)
+            {
+                newEvicts.push_back(m.key);
+                m.occupied = false;
+                m.valid = false;
+                evicted = true;
+            }
+        }
+        if (evicted) RebuildCpuTexTable();
+    }
+
+    if (g_anyTexDirty)
+    {
+        for (u32 i = 0; i < kCpuTexCap; i++)
+        {
+            CpuTexMeta& m = g_cpuTexTable[i];
+            if (m.occupied && m.valid &&
+                (AnyBlockChanged(g_dirtyTexBlocks, 16, m.tex0, m.tex1) ||
+                 AnyBlockChanged(g_dirtyPalBlocks, 4, m.pal0, m.pal1)))
+            {
+                m.valid = false;
+            }
+        }
+        memset(g_dirtyTexBlocks, 0, sizeof(g_dirtyTexBlocks));
+        memset(g_dirtyPalBlocks, 0, sizeof(g_dirtyPalBlocks));
+        g_anyTexDirty = false;
+    }
+
+    const u32 dispCnt = g.RenderDispCnt;
+    const bool texturing = (dispCnt & 1u) != 0;
+    const bool highlightMode = (dispCnt & 2u) != 0;
+    const bool alphaTest = (dispCnt & 4u) != 0;
+    const bool blendEnabled = (dispCnt & 8u) != 0;
+    const bool fogEnabled = (dispCnt & (1u << 7)) != 0;
+    const bool fogColorOn = !(dispCnt & (1u << 6));
+    sc.blendEnabled = blendEnabled;
+    sc.alphaRef = alphaTest ? ((float)g.RenderAlphaRef / 31.0f) : 0.0f;
+
+    const u32 a1 = g.RenderClearAttr1;
+    const u32 clearAlpha = (a1 >> 16) & 0x1Fu;
+    if (clearAlpha)
+    {
+        const u32 r = (a1 << 3) & 0xF8u;
+        const u32 gr = (a1 >> 2) & 0xF8u;
+        const u32 b = (a1 >> 7) & 0xF8u;
+        sc.clearColor[0] = (float)(r | (r >> 5)) * (1.0f / 255.0f);
+        sc.clearColor[1] = (float)(gr | (gr >> 5)) * (1.0f / 255.0f);
+        sc.clearColor[2] = (float)(b | (b >> 5)) * (1.0f / 255.0f);
+        sc.clearColor[3] = 1.0f;
+    }
+    else
+    {
+        sc.clearColor[0] = sc.clearColor[1] = sc.clearColor[2] = sc.clearColor[3] = 0.0f;
+    }
+
+    const u32 clearDepth = ((g.RenderClearAttr2 & 0x7FFFu) * 0x200u) + 0x1FFu;
+    sc.wDepth = (flushAttrs & 0x2u) != 0;
+    const bool autoSortTrans = (flushAttrs & 0x1u) == 0;
+
+    const u32 fc = g.RenderFogColor;
+    {
+        const u32 fr = (fc << 3) & 0xF8u;
+        const u32 fg = (fc >> 2) & 0xF8u;
+        const u32 fb = (fc >> 7) & 0xF8u;
+        sc.fogColor[0] = (float)(fr | (fr >> 5)) * (1.0f / 255.0f);
+        sc.fogColor[1] = (float)(fg | (fg >> 5)) * (1.0f / 255.0f);
+        sc.fogColor[2] = (float)(fb | (fb >> 5)) * (1.0f / 255.0f);
+    }
+
+    const GPU3D::RawPolygon* const curArr = static_cast<const GPU3D::RawPolygon*>(rawCur);
+    const GPU3D::RawPolygon* const prevArr = static_cast<const GPU3D::RawPolygon*>(rawPrev);
+    const bool canInterp = interpolate && prevArr && prevCount > 0 && pairing &&
+                           (pairing->Matched * 2u >= curCount);
+
+    struct PrepPoly
+    {
+        s32 pos[6][4];
+        u8 col[6][3];
+        s16 uv[6][2];
+        u32 attr, texParam, texPal;
+        u8 vp[4];
+        u8 nv;
+        bool translucent;
+        bool fullVp;
+        float sortYTop, sortYBot;
+    };
+    static thread_local std::vector<PrepPoly> prep;
+    prep.clear();
+    prep.reserve(curCount);
+
+    float minFrameW = (float)std::max<u32>(clearDepth, 1u);
+
+    for (u32 i = 0; i < curCount; i++)
+    {
+        const GPU3D::RawPolygon& cur = curArr[i];
+        const u32 attr = cur.PolygonAttr;
+        const u32 blendMode = (attr >> 4) & 3u;
+        if (blendMode == 3u) continue; // shadow mask/volume
+        const u32 nv = (cur.PolygonMode & 1u) ? 4u : 3u;
+
+        PrepPoly p;
+        p.attr = attr;
+        p.texParam = cur.TexParam;
+        p.texPal = cur.TexPalette;
+        p.vp[0] = cur.Viewport[0];
+        p.vp[1] = cur.Viewport[1];
+        p.vp[2] = cur.Viewport[2];
+        p.vp[3] = cur.Viewport[3];
+        p.nv = (u8)nv;
+
+        for (u32 k = 0; k < nv; k++)
+        {
+            for (int c = 0; c < 4; c++) p.pos[k][c] = cur.Vertices[k].Position[c];
+            for (int c = 0; c < 3; c++) p.col[k][c] = cur.Vertices[k].Color[c];
+            p.uv[k][0] = cur.Vertices[k].TexCoords[0];
+            p.uv[k][1] = cur.Vertices[k].TexCoords[1];
+        }
+
+        // Inline 60fps interpolation (identical to GPU3D_Wide::Replay including Pass 34 UV-flip guard)
+        if (canInterp && pairing->Partner)
+        {
+            const s32 mi = pairing->Partner[i];
+            if (mi >= 0 && (u32)mi < prevCount)
+            {
+                const GPU3D::RawPolygon& prev = prevArr[mi];
+                const u32 tp = cur.TexParam;
+                const s32 texSize[2] = { (8 << ((tp >> 20) & 7)) * 16, (8 << ((tp >> 23) & 7)) * 16 };
+                bool texStep[2] = { false, false };
+                for (int c = 0; c < 2; c++)
+                {
+                    const int d0 = cur.Vertices[0].TexCoords[c] - prev.Vertices[0].TexCoords[c];
+                    int minD = d0, maxD = d0;
+                    int lo = cur.Vertices[0].TexCoords[c], hi = lo;
+                    bool alike = d0 != 0;
+                    for (u32 k = 1; k < nv; k++)
+                    {
+                        const int t = cur.Vertices[k].TexCoords[c];
+                        const int di = t - prev.Vertices[k].TexCoords[c];
+                        if (di < minD) minD = di;
+                        if (di > maxD) maxD = di;
+                        lo = std::min(lo, t);
+                        hi = std::max(hi, t);
+                        if (di != d0) alike = false;
+                    }
+                    const bool repeatBit = (tp & (1u << (16 + c))) != 0;
+                    const bool repeats = repeatBit && (hi - lo > texSize[c] + 16);
+                    const bool uvFlipOrScale = (minD < 0 && maxD > 0) || (maxD - minD > 32);
+                    texStep[c] = !repeatBit || uvFlipOrScale || (alike && hi > lo && std::abs(d0) >= hi - lo && !repeats);
+                }
+                for (u32 k = 0; k < nv; k++)
+                {
+                    const GPU3D::RawVertex& pv = prev.Vertices[k];
+                    for (int c = 0; c < 4; c++)
+                        p.pos[k][c] = (s32)(((s64)p.pos[k][c] + pv.Position[c]) / 2);
+                    for (int c = 0; c < 3; c++)
+                        p.col[k][c] = (u8)(((u32)p.col[k][c] + (u32)pv.Color[c]) >> 1);
+                    for (int c = 0; c < 2; c++)
+                    {
+                        const int d = p.uv[k][c] - pv.TexCoords[c];
+                        if (!texStep[c] && d > -512 && d < 512)
+                            p.uv[k][c] = (s16)((p.uv[k][c] + pv.TexCoords[c]) / 2);
+                    }
+                }
+            }
+        }
+
+        // Widescreen X-squeeze (identical to GPU3D_Wide::Replay)
+        if (xnum != xden)
+        {
+            bool fillsView = (nv == 4u);
+            bool left = false, right = false, top = false, bottom = false;
+            for (u32 k = 0; fillsView && k < 4u; k++)
+            {
+                const s64 w = p.pos[k][3];
+                const s64 tol = std::max<s64>(16, std::abs(w) / 32);
+                if (w <= 0 || std::abs(std::abs((s64)p.pos[k][0]) - w) > tol ||
+                    std::abs(std::abs((s64)p.pos[k][1]) - w) > tol ||
+                    std::abs((s64)p.pos[0][3] - w) > tol)
+                    fillsView = false;
+                left |= p.pos[k][0] < 0;
+                right |= p.pos[k][0] > 0;
+                top |= p.pos[k][1] > 0;
+                bottom |= p.pos[k][1] < 0;
+            }
+            fillsView = fillsView && left && right && top && bottom;
+            if (fillsView)
+            {
+                if (cur.TexParam & (1u << 16))
+                {
+                    s32 centre = (p.uv[0][0] + p.uv[1][0] + p.uv[2][0] + p.uv[3][0]) / 4;
+                    for (u32 k = 0; k < 4u; k++)
+                        p.uv[k][0] = (s16)std::clamp<s64>(centre + (s64)(p.uv[k][0] - centre) * xden / xnum, -32768, 32767);
+                }
+            }
+            else if (xden == 4096)
+            {
+                for (u32 k = 0; k < nv; k++)
+                {
+                    const s64 prod = (s64)p.pos[k][0] * xnum;
+                    p.pos[k][0] = (s32)((prod < 0 ? prod + 4095 : prod) >> 12);
+                }
+            }
+            else
+            {
+                for (u32 k = 0; k < nv; k++)
+                    p.pos[k][0] = (s32)((s64)p.pos[k][0] * xnum / xden);
+            }
+        }
+
+        // Exact DS clip-space backface / frontface culling (matching GPU3D::SubmitPolygon)
+        {
+            const s32* v0 = p.pos[0];
+            const s32* v1 = p.pos[1];
+            const s32* v2 = p.pos[2];
+            s64 normalX = ((s64)(v0[1] - v1[1]) * (v2[3] - v1[3])) - ((s64)(v0[3] - v1[3]) * (v2[1] - v1[1]));
+            s64 normalY = ((s64)(v0[3] - v1[3]) * (v2[0] - v1[0])) - ((s64)(v0[0] - v1[0]) * (v2[3] - v1[3]));
+            s64 normalZ = ((s64)(v0[0] - v1[0]) * (v2[1] - v1[1])) - ((s64)(v0[1] - v1[1]) * (v2[0] - v1[0]));
+            const u64 normMag = (u64)((normalX >> 31) ^ (normalX >> 63)) |
+                                (u64)((normalY >> 31) ^ (normalY >> 63)) |
+                                (u64)((normalZ >> 31) ^ (normalZ >> 63));
+            if (normMag)
+            {
+                const u32 shift = (67u - (u32)__builtin_clzll(normMag)) & ~3u;
+                normalX >>= shift;
+                normalY >>= shift;
+                normalZ >>= shift;
+            }
+            const s64 dot = ((s64)v1[0] * normalX) + ((s64)v1[1] * normalY) + ((s64)v1[3] * normalZ);
+            if (dot < 0 && !(attr & (1u << 7))) continue;
+            if (dot > 0 && !(attr & (1u << 6))) continue;
+        }
+
+        // Clip-space frustum cull (6 planes: +/-W in X, Y, Z)
+        bool needZClip = false;
+        {
+            u32 outMask = 0x3Fu;
+            for (u32 k = 0; k < nv; k++)
+            {
+                const s32 x = p.pos[k][0], y = p.pos[k][1], z = p.pos[k][2], w = p.pos[k][3];
+                if (w <= 0 || z < -w || z > w) needZClip = true;
+                if (w <= 0) { outMask = 0; continue; }
+                u32 m = 0;
+                if (x < -w) m |= 1u;
+                if (x >  w) m |= 2u;
+                if (y < -w) m |= 4u;
+                if (y >  w) m |= 8u;
+                if (z < -w) m |= 16u;
+                if (z >  w) m |= 32u;
+                outMask &= m;
+            }
+            if (outMask) continue;
+        }
+
+        // Inline Sutherland-Hodgman Z-plane clip (z >= -w and z <= w) for the ~2-3% of polygons
+        // straddling the camera near/far planes so every vertex passed to VitaGL has w > 0 and -w <= z <= w.
+        if (needZClip)
+        {
+            auto clipZPlane = [](PrepPoly& poly, bool nearPlane) -> bool {
+                s32 outPos[6][4];
+                u8 outCol[6][3];
+                s16 outUv[6][2];
+                u32 outN = 0;
+                const u32 n = poly.nv;
+                for (u32 a = 0; a < n && outN < 6u; a++)
+                {
+                    const u32 b = (a + 1u == n) ? 0u : (a + 1u);
+                    const s64 da = nearPlane ? ((s64)poly.pos[a][2] + poly.pos[a][3]) : ((s64)poly.pos[a][3] - poly.pos[a][2]);
+                    const s64 db = nearPlane ? ((s64)poly.pos[b][2] + poly.pos[b][3]) : ((s64)poly.pos[b][3] - poly.pos[b][2]);
+                    const bool inA = (da >= 0);
+                    const bool inB = (db >= 0);
+                    if (inA && outN < 6u)
+                    {
+                        for (int c = 0; c < 4; c++) outPos[outN][c] = poly.pos[a][c];
+                        for (int c = 0; c < 3; c++) outCol[outN][c] = poly.col[a][c];
+                        outUv[outN][0] = poly.uv[a][0];
+                        outUv[outN][1] = poly.uv[a][1];
+                        outN++;
+                    }
+                    if (inA != inB && outN < 6u)
+                    {
+                        const double denom = (double)(da - db);
+                        const double t = (denom != 0.0) ? std::clamp((double)da / denom, 0.0, 1.0) : 0.0;
+                        for (int c = 0; c < 4; c++)
+                            outPos[outN][c] = (s32)std::llround((double)poly.pos[a][c] + t * (double)(poly.pos[b][c] - poly.pos[a][c]));
+                        for (int c = 0; c < 3; c++)
+                            outCol[outN][c] = (u8)std::clamp((int)std::lround((double)poly.col[a][c] + t * (double)(poly.col[b][c] - poly.col[a][c])), 0, 31);
+                        for (int c = 0; c < 2; c++)
+                            outUv[outN][c] = (s16)std::clamp((int)std::lround((double)poly.uv[a][c] + t * (double)(poly.uv[b][c] - poly.uv[a][c])), -32768, 32767);
+                        outN++;
+                    }
+                }
+                if (outN < 3u) return false;
+                poly.nv = (u8)outN;
+                for (u32 k = 0; k < outN; k++)
+                {
+                    for (int c = 0; c < 4; c++) poly.pos[k][c] = outPos[k][c];
+                    for (int c = 0; c < 3; c++) poly.col[k][c] = outCol[k][c];
+                    poly.uv[k][0] = outUv[k][0];
+                    poly.uv[k][1] = outUv[k][1];
+                }
+                return true;
+            };
+            if (!clipZPlane(p, true) || !clipZPlane(p, false)) continue;
+        }
+        const u32 pnv = p.nv;
+
+        const u32 polyAlpha = (attr >> 16) & 31u;
+        const u32 fmt = texturing ? ((cur.TexParam >> 26) & 7u) : 0u;
+        p.translucent = (polyAlpha > 0u && polyAlpha < 31u) || (fmt == 1u) || (fmt == 6u);
+        const u32 vpW = (cur.Viewport[2] - cur.Viewport[0] + 1u) & 0x1FFu;
+        const u32 vpH = (cur.Viewport[1] - cur.Viewport[3] + 1u) & 0xFFu;
+        p.fullVp = (cur.Viewport[0] == 0u && cur.Viewport[3] == 0u && vpW == 256u && vpH == 192u);
+
+        if (sc.wDepth)
+        {
+            for (u32 k = 0; k < pnv; k++)
+            {
+                const float wz = (float)p.pos[k][3];
+                if (wz >= 1.0f && wz < minFrameW) minFrameW = wz;
+            }
+        }
+        if (p.translucent && autoSortTrans)
+        {
+            float yMin = 1e9f, yMax = -1e9f;
+            for (u32 k = 0; k < pnv; k++)
+            {
+                const float w = p.pos[k][3] > 0 ? (float)p.pos[k][3] : 1.0f;
+                const float sy = (1.0f - (float)p.pos[k][1] / w) * 96.0f;
+                if (sy < yMin) yMin = sy;
+                if (sy > yMax) yMax = sy;
+            }
+            p.sortYTop = yMin;
+            p.sortYBot = yMax;
+        }
+        else
+        {
+            p.sortYTop = p.sortYBot = 0.0f;
+        }
+
+        prep.push_back(p);
+    }
+
+    const float wScale = sc.wDepth ? std::max(1.0f, 0.5f * minFrameW) : 1.0f;
+    sc.clearDepthVal = sc.wDepth
+        ? std::min(1.0f, wScale / (float)std::max<u32>(clearDepth, 1u))
+        : ((float)clearDepth * (1.0f / 16777216.0f));
+    sc.clearStencil = clearAlpha ? 0x80u : 0u;
+
+    const u8* const texMem = g.TexMem;
+    const u8* const palMem = g.PalMem;
+    u64 lastTexKey = ~0ull;
+    auto ensureTexture = [&](u32 texParam, u32 texPal) -> u64 {
+        const u32 fmt = (texParam >> 26) & 7u;
+        if (!texturing || fmt == 0u) return 0ull;
+        const u64 key = (u64)(texParam & 0x3FFFFFFFu) | ((u64)(fmt == 7u ? 0u : texPal) << 32);
+        if (key == lastTexKey) return key;
+        CpuTexMeta* meta = FindOrInsertCpuTex(key);
+        if (!meta) return 0ull;
+        meta->lastBuild = g_buildCounter;
+        if (!meta->valid)
+        {
+            const u16 tw = (u16)(8u << ((texParam >> 20) & 7u));
+            const u16 th = (u16)(8u << ((texParam >> 23) & 7u));
+            SourceRanges(texParam, texPal, meta->tex0, meta->tex1, meta->pal0, meta->pal1);
+            PendingTexUpload up;
+            up.key = key;
+            up.w = tw;
+            up.h = th;
+            up.wrapS = (texParam & (1u << 16)) ? ((texParam & (1u << 18)) ? 2u : 1u) : 0u;
+            up.wrapT = (texParam & (1u << 17)) ? ((texParam & (1u << 19)) ? 2u : 1u) : 0u;
+            up.rgba.resize((size_t)tw * th);
+            DecodeTextureRGBA8(texMem, palMem, texParam, texPal, up);
+            newUploads.push_back(std::move(up));
+            meta->valid = true;
+        }
+        lastTexKey = key;
+        return key;
+    };
+
+    auto frontFirst = [](const PrepPoly& p) -> bool {
+        return !p.translucent && !(p.attr & (1u << 14));
+    };
+    auto neverDiscards = [&](const PrepPoly& p) -> bool {
+        const u32 polyAlpha = (p.attr >> 16) & 31u;
+        if ((polyAlpha != 31u && polyAlpha != 0u) || g.RenderAlphaRef >= 31u) return false;
+        const u32 fmt = texturing ? ((p.texParam >> 26) & 7u) : 0u;
+        return fmt == 0u || ((fmt == 2u || fmt == 3u || fmt == 4u) && !(p.texParam & (1u << 29)));
+    };
+
+    const float invHalfW = 2.0f / (float)W;
+    const float invHalfH = 2.0f / (float)H;
+    auto appendPoly = [&](const PrepPoly& p, u64 texKey, s32 depthBias, bool dilateSeam) {
+        const u32 attr = p.attr;
+        const u32 polyAlphaRaw = (attr >> 16) & 31u;
+        const float polyAlpha = (polyAlphaRaw == 0u ? 31.0f : (float)polyAlphaRaw) * (1.0f / 31.0f);
+        const u32 blendMode = (attr >> 4) & 3u;
+        const bool isToon = (blendMode == 2u) && !highlightMode;
+        const bool isHighlight = (blendMode == 2u) && highlightMode;
+        const bool polyFog = fogEnabled && fogColorOn && ((attr & (1u << 15)) != 0);
+        const float modeVal = (texKey == 0ull) ? 2.0f : ((blendMode & 1u) ? 1.0f : 0.0f);
+        const float invTexW = texKey ? (1.0f / (float)((8u << ((p.texParam >> 20) & 7u)) * 16u)) : 0.0f;
+        const float invTexH = texKey ? (1.0f / (float)((8u << ((p.texParam >> 23) & 7u)) * 16u)) : 0.0f;
+
+        float vpScaleX = 1.0f, vpOffX = 0.0f, vpScaleY = 1.0f, vpOffY = 0.0f;
+        if (!p.fullVp)
+        {
+            const float vw = (float)((p.vp[2] - p.vp[0] + 1u) & 0x1FFu);
+            const float vh = (float)((p.vp[1] - p.vp[3] + 1u) & 0xFFu);
+            vpScaleX = vw * (1.0f / 256.0f);
+            vpOffX = ((float)p.vp[0] + 0.5f * vw) * (1.0f / 128.0f) - 1.0f;
+            vpScaleY = vh * (1.0f / 192.0f);
+            vpOffY = 1.0f - ((float)p.vp[3] + 0.5f * vh) * (1.0f / 96.0f);
+        }
+
+        VitaGLVert v[6];
+        const u32 nv = p.nv;
+        float maxPolyW = 0.0f;
+        for (u32 k = 0; k < nv; k++)
+        {
+            const float rx = (float)p.pos[k][0];
+            const float ry = (float)p.pos[k][1];
+            const float rz = (float)p.pos[k][2];
+            const float rw = (float)p.pos[k][3];
+
+            float z01;
+            u32 fogZ = 0u;
+            if (sc.wDepth)
+            {
+                const float effW = std::max(1.0f, rw - (float)depthBias);
+                z01 = std::min(1.0f, wScale / effW);
+                fogZ = rw > 0.0f ? (u32)rw : 0u;
+            }
+            else
+            {
+                const float rawZ = (rw > 0.0f) ? (rz / rw) : 0.0f;
+                const float dsZ = std::clamp((rawZ * 0.5f + 0.5f) * 16777216.0f - (float)depthBias, 0.0f, 16777215.0f);
+                z01 = dsZ * (1.0f / 16777216.0f);
+                fogZ = (u32)dsZ;
+            }
+            const float ndcZ = z01 * 2.0f - 1.0f;
+
+            u32 vr = p.col[k][0] ? (((u32)p.col[k][0] << 1) + 1u) : 0u;
+            u32 vg = p.col[k][1] ? (((u32)p.col[k][1] << 1) + 1u) : 0u;
+            u32 vb = p.col[k][2] ? (((u32)p.col[k][2] << 1) + 1u) : 0u;
+            if (isHighlight)
+            {
+                const u16 tc = g.RenderToonTable[vr >> 1];
+                u32 hr = (tc << 1) & 0x3Eu; if (hr) hr++;
+                u32 hg = (tc >> 4) & 0x3Eu; if (hg) hg++;
+                u32 hb = (tc >> 9) & 0x3Eu; if (hb) hb++;
+                vg = std::min<u32>(63u, vr + hg);
+                vb = std::min<u32>(63u, vr + hb);
+                vr = std::min<u32>(63u, vr + hr);
+            }
+            else if (isToon)
+            {
+                const u16 tc = g.RenderToonTable[vr >> 1];
+                vr = (tc << 1) & 0x3Eu; if (vr) vr++;
+                vg = (tc >> 4) & 0x3Eu; if (vg) vg++;
+                vb = (tc >> 9) & 0x3Eu; if (vb) vb++;
+            }
+
+            VitaGLVert& o = v[k];
+            if (p.fullVp)
+            {
+                o.px = rx;
+                o.py = ry;
+            }
+            else
+            {
+                o.px = rx * vpScaleX + rw * vpOffX;
+                o.py = ry * vpScaleY + rw * vpOffY;
+            }
+            o.pz = ndcZ * rw;
+            o.pw = rw;
+            if (o.pw > maxPolyW) maxPolyW = o.pw;
+            o.r = (float)vr * (1.0f / 63.0f);
+            o.g = (float)vg * (1.0f / 63.0f);
+            o.b = (float)vb * (1.0f / 63.0f);
+            o.a = polyAlpha;
+            o.u = (float)p.uv[k][0] * invTexW;
+            o.v = (float)p.uv[k][1] * invTexH;
+            o.fog = polyFog ? EvalFogFactor(fogZ, g.RenderFogOffset, g.RenderFogShift, g.RenderFogDensityTable) : 0.0f;
+            o.mode = modeVal;
+        }
+
+        if (maxPolyW > 1e-4f)
+        {
+            const float invMaxW = 1.0f / maxPolyW;
+            for (u32 k = 0; k < nv; k++)
+            {
+                v[k].px *= invMaxW;
+                v[k].py *= invMaxW;
+                v[k].pz *= invMaxW;
+                v[k].pw *= invMaxW;
+            }
+        }
+
+        if (texKey != 0ull && nv >= 3u)
+        {
+            float uCen = 0.0f, vCen = 0.0f;
+            const float invN = 1.0f / (float)nv;
+            for (u32 k = 0; k < nv; k++) { uCen += v[k].u; vCen += v[k].v; }
+            uCen *= invN;
+            vCen *= invN;
+            for (u32 k = 0; k < nv; k++)
+            {
+                const float du = uCen - v[k].u;
+                const float dv = vCen - v[k].v;
+                const float au = std::fabs(du);
+                const float av = std::fabs(dv);
+                if (au > 1e-6f) v[k].u += (du > 0.0f ? 1.0f : -1.0f) * std::min(au * 0.0005f, 0.0005f);
+                if (av > 1e-6f) v[k].v += (dv > 0.0f ? 1.0f : -1.0f) * std::min(av * 0.0005f, 0.0005f);
+            }
+        }
+
+        if (dilateSeam && nv >= 3u)
+        {
+            float sx[6], sy[6];
+            bool allPosW = true;
+            for (u32 k = 0; k < nv; k++)
+            {
+                if (v[k].pw <= 1e-4f) { allPosW = false; break; }
+                const float iw = 1.0f / v[k].pw;
+                sx[k] = (v[k].px * iw * 0.5f + 0.5f) * (float)W;
+                sy[k] = (0.5f - v[k].py * iw * 0.5f) * (float)H;
+            }
+            if (allPosW)
+            {
+                float area2 = 0.0f;
+                for (u32 k = 0; k < nv; k++)
+                {
+                    const u32 j = (k + 1u == nv) ? 0u : (k + 1u);
+                    area2 += sx[k] * sy[j] - sx[j] * sy[k];
+                }
+                if (std::fabs(area2) >= 8.0f)
+                {
+                    const float sign = (area2 > 0.0f) ? 1.0f : -1.0f;
+                    float nx[6], ny[6];
+                    for (u32 k = 0; k < nv; k++)
+                    {
+                        const u32 j = (k + 1u == nv) ? 0u : (k + 1u);
+                        const float dx = sx[j] - sx[k];
+                        const float dy = sy[j] - sy[k];
+                        const float len2 = dx * dx + dy * dy;
+                        if (len2 > 1e-4f)
+                        {
+                            const float invL = FastInvSqrt(len2);
+                            nx[k] = sign * dy * invL;
+                            ny[k] = -sign * dx * invL;
+                        }
+                        else
+                        {
+                            nx[k] = ny[k] = 0.0f;
+                        }
+                    }
+                    constexpr float kMarginPx = 0.35f;
+                    for (u32 k = 0; k < nv; k++)
+                    {
+                        const u32 prev = (k == 0u) ? (nv - 1u) : (k - 1u);
+                        const float bx = nx[prev] + nx[k];
+                        const float by = ny[prev] + ny[k];
+                        const float dot = nx[prev] * nx[k] + ny[prev] * ny[k];
+                        const float denom = std::max(0.75f, 1.0f + dot);
+                        const float scMiter = kMarginPx / denom;
+                        v[k].px += (bx * scMiter * invHalfW) * v[k].pw;
+                        v[k].py -= (by * scMiter * invHalfH) * v[k].pw;
+                    }
+                }
+            }
+        }
+
+        for (u32 k = 1; k + 1u < nv; k++)
+        {
+            sc.verts.push_back(v[0]);
+            sc.verts.push_back(v[k]);
+            sc.verts.push_back(v[k + 1]);
+        }
+    };
+
+    sc.verts.reserve(prep.size() * 6);
+    sc.batches.reserve(128);
+
+    auto pushBatch = [&](const PrepPoly& p, u32 first, u32 vcnt, u64 texKey, u8 pixels, bool early, bool lequal, bool dwrite, u8 pid) {
+        if (!vcnt) return;
+        const u32 alpha = (p.attr >> 16) & 31u;
+        const bool fullAlpha = alpha == 0u || alpha == 31u;
+        const bool decal = texKey && (p.attr & (1u << 4));
+        const bool unfogged = !(fogEnabled && fogColorOn && (p.attr & (1u << 15)));
+        sc.usesTranslucentIds |= (pixels == 2u);
+        if (!sc.batches.empty())
+        {
+            VitaGLBatch& prev = sc.batches.back();
+            if (prev.first + prev.count == first && prev.texKey == texKey && prev.pixels == pixels &&
+                prev.fullAlpha == fullAlpha && prev.decal == decal && prev.unfogged == unfogged &&
+                prev.early == early && prev.depthLequal == lequal && prev.depthWrite == dwrite && prev.polyId == pid)
+            {
+                prev.count += vcnt;
+                return;
+            }
+        }
+        VitaGLBatch b;
+        b.fullAlpha = fullAlpha;
+        b.decal = decal;
+        b.unfogged = unfogged;
+        b.first = first;
+        b.count = vcnt;
+        b.texKey = texKey;
+        b.pixels = pixels;
+        b.early = early;
+        b.depthLequal = lequal;
+        b.depthWrite = dwrite;
+        b.polyId = pid;
+        sc.batches.push_back(b);
+    };
+
+    struct CutoutItem { u32 idx; u64 texKey; };
+    static thread_local std::vector<CutoutItem> cutoutItems;
+    static thread_local std::vector<u32> pass2OpaqueDecals;
+    static thread_local std::vector<u32> pass2Translucent;
+    cutoutItems.clear();
+    pass2OpaqueDecals.clear();
+    pass2Translucent.clear();
+
+    const u32 prepCount = (u32)prep.size();
+    for (u32 i = 0; i < prepCount; i++)
+    {
+        const PrepPoly& p = prep[i];
+        if (!frontFirst(p))
+        {
+            if (p.translucent) pass2Translucent.push_back(i);
+            else pass2OpaqueDecals.push_back(i);
+            continue;
+        }
+        const u64 texKey = ensureTexture(p.texParam, p.texPal);
+        if (neverDiscards(p))
+        {
+            const u32 first = (u32)sc.verts.size();
+            appendPoly(p, texKey, 0, true);
+            pushBatch(p, first, (u32)sc.verts.size() - first, texKey, 0, true, false, true, 0);
+        }
+        else
+        {
+            cutoutItems.push_back({ i, texKey });
+        }
+    }
+
+    // Pass 1B: Cutout opaque polygons in submission order
+    for (const CutoutItem& item : cutoutItems)
+    {
+        const PrepPoly& p = prep[item.idx];
+        const u32 first = (u32)sc.verts.size();
+        appendPoly(p, item.texKey, 0, false);
+        pushBatch(p, first, (u32)sc.verts.size() - first, item.texKey, 0, false, false, true, 0);
+    }
+
+    // Pass 2A: Opaque decals (depth-equal)
+    for (u32 idx : pass2OpaqueDecals)
+    {
+        const PrepPoly& p = prep[idx];
+        const u64 texKey = ensureTexture(p.texParam, p.texPal);
+        const s32 bias = sc.wDepth ? 0xFF : 0x200;
+        const u32 first = (u32)sc.verts.size();
+        appendPoly(p, texKey, bias, false);
+        pushBatch(p, first, (u32)sc.verts.size() - first, texKey, 0, false, true, true, 0);
+    }
+
+    // Pass 2B: Translucent polygons (Y-sorted when autoSortTrans is set, else submission order)
+    if (autoSortTrans && pass2Translucent.size() > 1u)
+    {
+        std::stable_sort(pass2Translucent.begin(), pass2Translucent.end(), [&](u32 a, u32 b) {
+            if (prep[a].sortYBot != prep[b].sortYBot) return prep[a].sortYBot < prep[b].sortYBot;
+            return prep[a].sortYTop < prep[b].sortYTop;
+        });
+    }
+    for (u32 idx : pass2Translucent)
+    {
+        const PrepPoly& p = prep[idx];
+        const u32 attr = p.attr;
+        const u32 polyAlpha = (attr >> 16) & 0x1Fu;
+        const bool hasTrans = polyAlpha != 0u;
+        const bool hasOpaque = (polyAlpha == 31u || polyAlpha == 0u);
+        const bool lequal = (attr & (1u << 14)) != 0;
+        const s32 bias = lequal ? (sc.wDepth ? 0xFF : 0x200) : 0;
+        const bool writeDepth = !hasTrans || ((attr & (1u << 11)) != 0);
+        const u8 pid = hasTrans ? (u8)(((attr >> 24) & 0x3Fu) + 1u) : 0u;
+        const u64 texKey = ensureTexture(p.texParam, p.texPal);
+        const u32 first = (u32)sc.verts.size();
+        appendPoly(p, texKey, bias, false);
+        const u32 vcnt = (u32)sc.verts.size() - first;
+        if (!vcnt) continue;
+        if (hasOpaque)
+            pushBatch(p, first, vcnt, texKey, hasTrans ? 1u : 0u, false, lequal, true, 0);
+        if (hasTrans)
+            pushBatch(p, first, vcnt, texKey, 2u, false, lequal, writeDepth, pid);
     }
 
     if (!newEvicts.empty() || !newUploads.empty())
@@ -1306,15 +2200,24 @@ bool RenderScene(int vx, int vy, int vw, int vh, int outW, int outH, float fadeK
         UploadPendingTextures(uploads, evicts, clearGl);
     }
 
-    // Setup viewport & scissor (OpenGL origin is bottom-left); optional clip rect crops sub-screen regions.
+    // Setup viewport & scissor (OpenGL origin is bottom-left); keep GL_SCISSOR_TEST disabled
+    // on full-screen clears so SGX543MP4+ uses its 0-cost TBDR hardware tile clear!
     const int glY = outH - (vy + vh);
     glViewport(vx, glY, vw, vh);
     const int scX = clipW > 0 ? clipX : vx;
     const int scY = clipH > 0 ? (outH - (clipY + clipH)) : glY;
     const int scW = clipW > 0 ? clipW : vw;
     const int scH = clipH > 0 ? clipH : vh;
-    glScissor(scX, scY, scW, scH);
-    glEnable(GL_SCISSOR_TEST);
+    const bool fullScreenScissor = (scX == 0 && scY == 0 && scW == outW && scH == outH);
+    if (fullScreenScissor)
+    {
+        glDisable(GL_SCISSOR_TEST);
+    }
+    else
+    {
+        glScissor(scX, scY, scW, scH);
+        glEnable(GL_SCISSOR_TEST);
+    }
     glDisable(GL_CULL_FACE);
 
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
@@ -1370,6 +2273,8 @@ bool RenderScene(int vx, int vy, int vw, int vh, int outW, int outH, float fadeK
         GLuint curProg = 0;
         GLuint curTex = 0;
         bool curBlend = false;
+        GLenum curDepthFunc = 0;
+        int curDepthMask = -1;
         glDisable(GL_BLEND);
         glBlendEquation(GL_FUNC_ADD);
         glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
@@ -1426,8 +2331,9 @@ bool RenderScene(int vx, int vy, int vw, int vh, int outW, int outH, float fadeK
             const GLenum dfunc = sc.wDepth
                 ? (b.depthLequal ? GL_GEQUAL : GL_GREATER)
                 : (b.depthLequal ? GL_LEQUAL : GL_LESS);
-            glDepthFunc(dfunc);
-            glDepthMask(b.depthWrite ? GL_TRUE : GL_FALSE);
+            if (curDepthFunc != dfunc) { curDepthFunc = dfunc; glDepthFunc(dfunc); }
+            const int dmask = b.depthWrite ? 1 : 0;
+            if (curDepthMask != dmask) { curDepthMask = dmask; glDepthMask(b.depthWrite ? GL_TRUE : GL_FALSE); }
 
             if (b.early || (solid && passesOne))
             {

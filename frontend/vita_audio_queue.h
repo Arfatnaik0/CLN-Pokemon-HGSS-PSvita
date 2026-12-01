@@ -8,22 +8,28 @@
 class VitaAudioQueue
 {
 public:
-    static constexpr int Target = 7680;
-    static constexpr int Prime = 6144;
+    static constexpr int Target = 5760;
+    static constexpr int Prime = 4800;
+    static constexpr int Reprime = 1536;
+    static constexpr int SoftFloor = 4320;
     static constexpr int Capacity = 16384;
 
     int Queued() const { return size; }
     bool Playing() const { return playing; }
     bool Recovering() const { return recoverySamples > 0; }
-    int TargetFrames() const { return Target + (Recovering() ? 2048 : 0); }
-    // Spend the buffered audio on isolated long frames before stretching a
-    // song. Resume queue correction below the startup reserve or during recovery.
+    int TargetFrames() const { return Target + (Recovering() ? 1024 : 0); }
+    // Spend a small cushion on isolated long frames, then smoothly stretch before
+    // the queue runs dry. Never overfill past TargetFrames() + 960.
     double Slowdown(double frameRatio) const
     {
         if (!playing && !Recovering()) return 1.0;
-        if (!Recovering() && size >= Prime) return 1.0;
-        return std::max(1.0, frameRatio) *
-            (1.0 + 0.5 * (TargetFrames() - size) / TargetFrames());
+        const int target = TargetFrames();
+        if (size >= target + 960) return 1.0;
+        if (!Recovering() && size >= SoftFloor && frameRatio <= 1.06) return 1.0;
+        const double qBoost = size < target
+            ? (1.0 + 0.65 * double(target - size) / double(target))
+            : 1.0;
+        return std::min(3.5, std::max(1.0, frameRatio) * qBoost);
     }
     unsigned Underruns() const { return underruns; }
 
@@ -32,6 +38,7 @@ public:
         read = size = attack = release = recoverySamples = 0;
         last[0] = last[1] = 0;
         playing = false;
+        hasPlayed = false;
     }
 
     int Push(const int16_t* src, int frames)
@@ -47,9 +54,11 @@ public:
 
     void Pull(int16_t* dst, int frames)
     {
-        if (!playing && !release && size >= Prime)
+        const int startThresh = hasPlayed ? Reprime : Prime;
+        if (!playing && !release && size >= startThresh)
         {
             playing = true;
+            hasPlayed = true;
             attack = Fade;
         }
         const int count = playing ? std::min(frames, size) : 0;
@@ -75,9 +84,8 @@ public:
         {
             playing = false;
             release = Fade;
-            // Refill promptly after a stall and keep a little extra headroom
-            // for transitions close together. Count actual playback samples.
-            recoverySamples = 48000 * 3;
+            // Refill promptly after a stall with modest headroom (2s recovery window).
+            recoverySamples = 48000 * 2;
             ++underruns;
         }
         int i = count;
@@ -97,4 +105,5 @@ private:
     int read = 0, size = 0, attack = 0, release = 0, recoverySamples = 0;
     unsigned underruns = 0;
     bool playing = false;
+    bool hasPlayed = false;
 };

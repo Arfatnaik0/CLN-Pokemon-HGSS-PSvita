@@ -34,6 +34,7 @@
 #include <cstdio>
 #include <psp2/kernel/processmgr.h>
 extern bool rc_skip_sub2d;
+extern bool rc_wide_replaces_ds3d;
 #endif
 #if defined(__ARM_NEON) || defined(__ARM_NEON__)
 #include <arm_neon.h>
@@ -151,7 +152,13 @@ inline __attribute__((always_inline)) u32 SoftRenderer::ColorComposite(int i, u3
             u32 flag2 = val2 >> 24;
             u32 target2 = (flag2 & 0x80) ? 0x1000u : ((flag2 & 0x40) ? 0x0100u : (flag2 << 8));
             if (blendCnt & target2)
+            {
+#ifdef __vita__
+                if (CurUnit->Num == 0 && ::rc_wide_replaces_ds3d && (flag2 & 0x40u) && (blendCnt & 0x0100u) && CurUnit->EVB > 0)
+                    return val1;
+#endif
                 return ColorBlend4Fast(val1, val2, CurUnit->EVA, CurUnit->EVB);
+            }
             return val1;
         }
         if (coloreffect == 2) return ColorBrightnessUp(val1, CurUnit->EVY, 0x8);
@@ -213,7 +220,12 @@ inline __attribute__((always_inline)) u32 SoftRenderer::ColorComposite(int i, u3
     switch (coloreffect)
     {
     case 0: return val1;
-    case 1: return ColorBlend4Fast(val1, val2, eva, evb);
+    case 1:
+#ifdef __vita__
+        if (CurUnit->Num == 0 && ::rc_wide_replaces_ds3d && (flag2 & 0x40u) && (blendCnt & 0x0100u) && evb > 0)
+            return val1;
+#endif
+        return ColorBlend4Fast(val1, val2, eva, evb);
     case 2: return ColorBrightnessUp(val1, CurUnit->EVY, 0x8);
     case 3: return ColorBrightnessDown(val1, CurUnit->EVY, 0x7);
     case 4: return ColorBlend5(val1, val2);

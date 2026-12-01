@@ -26,9 +26,9 @@ In short: **zero runtime CPU interpretation or JIT**, **~99.8% native ARMv7-A ga
 
 Measured on physical PS Vita hardware (`444 MHz ARM / 222 MHz BUS / 222 MHz GPU / 166 MHz XBAR`, CapUnlocker Core 3 enabled, `0` audio underruns):
 
-- **Title Screen, Intro & Indoors:** Locked **60.0 FPS** (`~16.68–16.72 ms` frame interval).
-- **Overworld (`ws=1` Widescreen `vitaGL`):** **~59.8 FPS** locked (`16.71–16.72 ms`, `0/120` drops in New Bark Town and standard routes); dense 30 Hz-logic cities such as Goldenrod City run around **~48–57 FPS** on earlier builds and are the focus of the latest 2-slot VSync-native `ahead` and ARM9/Core 1 optimizations.
-- **Battles (`vitaGL` 3D + `BattleWide` + NEON):** **~58–60 FPS** (`16.75–17.70 ms`), with `BattleWide` side-strip rendering offloaded asynchronously to Core 1.
+- **Title Screen, Intro & Indoors:** Locked **60.0 FPS** (`~16.68–16.72 ms` frame interval, `0` drops).
+- **Overworld (`ws=1` Direct Raw-to-`vitaGL`):** **~59.8 FPS** locked (`16.71–16.72 ms`, `0/120` drops in New Bark Town, routes, Goldenrod City, and steady Ilex Forest at `60.1 FPS` with hardware 2D-over-3D canopy blending).
+- **Battles (Single & Double — `vitaGL` 3D + `BattleWide` + NEON):** **~58–60 FPS** (`16.71–17.4 ms`, 19+ consecutive double-battle windows at `59.8 FPS` locked, `0` audio underruns), with `BattleWide` side-strip rendering offloaded asynchronously off Core 2.
 
 ---
 

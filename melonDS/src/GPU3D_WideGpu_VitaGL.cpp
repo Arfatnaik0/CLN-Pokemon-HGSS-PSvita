@@ -88,6 +88,7 @@ struct CpuTexMeta
     u64 lastBuild = 0;
     bool occupied = false;
     bool valid = false;
+    bool allOpaque = false;
 };
 
 static inline u32 HashTexKey(u64 key) noexcept
@@ -946,13 +947,14 @@ bool BuildSceneRegs(const RenderRegs& g, Polygon* const* list, u32 count, int W,
 
     // 1-entry MRU cache + flat L2-resident table avoids unordered_map overhead on Core 3!
     u64 lastTexKey = ~0ull;
-    auto ensureTexture = [&](u32 texParam, u32 texPal) -> u64 {
+    bool lastTexOpaque = true;
+    auto ensureTexture = [&](u32 texParam, u32 texPal, bool* outAllOpaque = nullptr) -> u64 {
         const u32 fmt = (texParam >> 26) & 7u;
-        if (!texturing || fmt == 0) return 0ull;
+        if (!texturing || fmt == 0) { if (outAllOpaque) *outAllOpaque = true; return 0ull; }
         const u64 key = (u64)(texParam & 0x3FFFFFFFu) | ((u64)(fmt == 7u ? 0u : texPal) << 32);
-        if (key == lastTexKey) return key;
+        if (key == lastTexKey) { if (outAllOpaque) *outAllOpaque = lastTexOpaque; return key; }
         CpuTexMeta* meta = FindOrInsertCpuTex(key);
-        if (!meta) return 0ull;
+        if (!meta) { if (outAllOpaque) *outAllOpaque = false; return 0ull; }
         meta->lastBuild = g_buildCounter;
         if (!meta->valid)
         {
@@ -967,10 +969,13 @@ bool BuildSceneRegs(const RenderRegs& g, Polygon* const* list, u32 count, int W,
             up.wrapT = (texParam & (1u << 17)) ? ((texParam & (1u << 19)) ? 2u : 1u) : 0u;
             up.rgba.resize((size_t)tw * th);
             DecodeTextureRGBA8(texMem, palMem, texParam, texPal, up);
+            meta->allOpaque = up.allOpaque;
             newUploads.push_back(std::move(up));
             meta->valid = true;
         }
         lastTexKey = key;
+        lastTexOpaque = meta->allOpaque;
+        if (outAllOpaque) *outAllOpaque = meta->allOpaque;
         return key;
     };
 
@@ -981,11 +986,11 @@ bool BuildSceneRegs(const RenderRegs& g, Polygon* const* list, u32 count, int W,
     auto frontFirst = [](const Polygon* poly) -> bool {
         return !poly->Translucent && !(poly->Attr & (1u << 14));
     };
-    auto neverDiscards = [&](const Polygon* poly) -> bool {
+    auto neverDiscards = [&](const Polygon* poly, bool texAllOpaque) -> bool {
         const u32 polyAlpha = (poly->Attr >> 16) & 31u;
         if ((polyAlpha != 31u && polyAlpha != 0u) || g.RenderAlphaRef >= 31u) return false;
         const u32 fmt = texturing ? ((poly->TexParam >> 26) & 7u) : 0u;
-        return fmt == 0u || ((fmt == 2u || fmt == 3u || fmt == 4u) && !(poly->TexParam & (1u << 29)));
+        return fmt == 0u || texAllOpaque || ((fmt == 2u || fmt == 3u || fmt == 4u) && !(poly->TexParam & (1u << 29)));
     };
 
     const float invHalfW = 2.0f / (float)W;
@@ -1263,8 +1268,9 @@ bool BuildSceneRegs(const RenderRegs& g, Polygon* const* list, u32 count, int W,
     {
         const Polygon* poly = list[i];
         if (!drawable(poly) || !frontFirst(poly)) continue;
-        const u64 texKey = ensureTexture(poly->TexParam, poly->TexPalette);
-        if (neverDiscards(poly))
+        bool texOpaque = false;
+        const u64 texKey = ensureTexture(poly->TexParam, poly->TexPalette, &texOpaque);
+        if (neverDiscards(poly, texOpaque))
         {
             const u32 first = (u32)sc.verts.size();
             appendPoly(poly, texKey, 0, true);
@@ -1731,13 +1737,14 @@ bool BuildSceneFromRaw(const RenderRegs& g,
     const u8* const texMem = g.TexMem;
     const u8* const palMem = g.PalMem;
     u64 lastTexKey = ~0ull;
-    auto ensureTexture = [&](u32 texParam, u32 texPal) -> u64 {
+    bool lastTexOpaque = true;
+    auto ensureTexture = [&](u32 texParam, u32 texPal, bool* outAllOpaque = nullptr) -> u64 {
         const u32 fmt = (texParam >> 26) & 7u;
-        if (!texturing || fmt == 0u) return 0ull;
+        if (!texturing || fmt == 0u) { if (outAllOpaque) *outAllOpaque = true; return 0ull; }
         const u64 key = (u64)(texParam & 0x3FFFFFFFu) | ((u64)(fmt == 7u ? 0u : texPal) << 32);
-        if (key == lastTexKey) return key;
+        if (key == lastTexKey) { if (outAllOpaque) *outAllOpaque = lastTexOpaque; return key; }
         CpuTexMeta* meta = FindOrInsertCpuTex(key);
-        if (!meta) return 0ull;
+        if (!meta) { if (outAllOpaque) *outAllOpaque = false; return 0ull; }
         meta->lastBuild = g_buildCounter;
         if (!meta->valid)
         {
@@ -1752,21 +1759,24 @@ bool BuildSceneFromRaw(const RenderRegs& g,
             up.wrapT = (texParam & (1u << 17)) ? ((texParam & (1u << 19)) ? 2u : 1u) : 0u;
             up.rgba.resize((size_t)tw * th);
             DecodeTextureRGBA8(texMem, palMem, texParam, texPal, up);
+            meta->allOpaque = up.allOpaque;
             newUploads.push_back(std::move(up));
             meta->valid = true;
         }
         lastTexKey = key;
+        lastTexOpaque = meta->allOpaque;
+        if (outAllOpaque) *outAllOpaque = meta->allOpaque;
         return key;
     };
 
     auto frontFirst = [](const PrepPoly& p) -> bool {
         return !p.translucent && !(p.attr & (1u << 14));
     };
-    auto neverDiscards = [&](const PrepPoly& p) -> bool {
+    auto neverDiscards = [&](const PrepPoly& p, bool texAllOpaque) -> bool {
         const u32 polyAlpha = (p.attr >> 16) & 31u;
         if ((polyAlpha != 31u && polyAlpha != 0u) || g.RenderAlphaRef >= 31u) return false;
         const u32 fmt = texturing ? ((p.texParam >> 26) & 7u) : 0u;
-        return fmt == 0u || ((fmt == 2u || fmt == 3u || fmt == 4u) && !(p.texParam & (1u << 29)));
+        return fmt == 0u || texAllOpaque || ((fmt == 2u || fmt == 3u || fmt == 4u) && !(p.texParam & (1u << 29)));
     };
 
     const float invHalfW = 2.0f / (float)W;
@@ -1996,10 +2006,13 @@ bool BuildSceneFromRaw(const RenderRegs& g,
         sc.batches.push_back(b);
     };
 
+    struct SolidItem { u32 idx; u64 texKey; u8 flags; };
     struct CutoutItem { u32 idx; u64 texKey; };
+    static thread_local std::vector<SolidItem> solidItems;
     static thread_local std::vector<CutoutItem> cutoutItems;
     static thread_local std::vector<u32> pass2OpaqueDecals;
     static thread_local std::vector<u32> pass2Translucent;
+    solidItems.clear();
     cutoutItems.clear();
     pass2OpaqueDecals.clear();
     pass2Translucent.clear();
@@ -2014,17 +2027,37 @@ bool BuildSceneFromRaw(const RenderRegs& g,
             else pass2OpaqueDecals.push_back(i);
             continue;
         }
-        const u64 texKey = ensureTexture(p.texParam, p.texPal);
-        if (neverDiscards(p))
+        bool texOpaque = false;
+        const u64 texKey = ensureTexture(p.texParam, p.texPal, &texOpaque);
+        if (neverDiscards(p, texOpaque))
         {
-            const u32 first = (u32)sc.verts.size();
-            appendPoly(p, texKey, 0, true);
-            pushBatch(p, first, (u32)sc.verts.size() - first, texKey, 0, true, false, true, 0);
+            const u32 alpha = (p.attr >> 16) & 31u;
+            const u8 fl = (u8)(((alpha == 0u || alpha == 31u) ? 1u : 0u) |
+                               ((texKey && (p.attr & (1u << 4))) ? 2u : 0u) |
+                               (!(fogEnabled && fogColorOn && (p.attr & (1u << 15))) ? 4u : 0u));
+            solidItems.push_back({ i, texKey, fl });
         }
         else
         {
             cutoutItems.push_back({ i, texKey });
         }
+    }
+
+    // Pass 1A: Solid opaque polygons (early == true, never discards) sorted by (flags, texKey)
+    // to coalesce SGX543MP4+ draw calls & texture binds while populating TBDR HSR depth first!
+    if (solidItems.size() > 1u)
+    {
+        std::stable_sort(solidItems.begin(), solidItems.end(), [](const SolidItem& a, const SolidItem& b) {
+            if (a.flags != b.flags) return a.flags < b.flags;
+            return a.texKey < b.texKey;
+        });
+    }
+    for (const SolidItem& item : solidItems)
+    {
+        const PrepPoly& p = prep[item.idx];
+        const u32 first = (u32)sc.verts.size();
+        appendPoly(p, item.texKey, 0, true);
+        pushBatch(p, first, (u32)sc.verts.size() - first, item.texKey, 0, true, false, true, 0);
     }
 
     // Pass 1B: Cutout opaque polygons in submission order

@@ -223,11 +223,11 @@ void PinHelperThread(int role)
     }
     if (role == 9)
     {
-        // Pass 36: Run BattleWide on workerMask (Cores 1|2|3) at prio 94 — below 3D geom=87,
-        // 2D A/B=90, and wide lists=91 (preventing BattleWide from preempting 2D/3D workers and
-        // causing o=14ms / v215=13ms stalls), while above UI=100 so idle Core 2 or free worker
-        // cores execute it immediately!
-        configure_thread("battle wide", self, workerMask, 94);
+        // Pass 37: Keep BattleWide STRICTLY OFF Core 2 (Core 1 | Core 3 when Core 3 is unlocked)
+        // at prio 93 — below 3D geom=87, 3D=89, 2D A/B=90, and wide lists=91 so it never preempts
+        // 2D/3D workers, and off Core 2 so UI compose (prio 100) is 100% uncontended!
+        const int mask = SCE_KERNEL_CPU_MASK_USER_1 | (c3 ? SCE_KERNEL_CPU_MASK_SYSTEM : SCE_KERNEL_CPU_MASK_USER_2);
+        configure_thread("battle wide", self, mask, 93);
         return;
     }
     if (role == 5)

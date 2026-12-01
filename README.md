@@ -15,10 +15,10 @@ Native-speed single-screen **16:9 widescreen (`960×544`)** PlayStation Vita por
 ## Features
 
 - Dedicated PS Vita LiveArea builds for **Pokémon HeartGold (`PKMNHG001`)** and **Pokémon SoulSilver (`PKMNSS001`)**.
-- Single-screen **`960×544` (16:9 widescreen)** rendering with hardware `vitaGL` 3D overworld, title screen, intro, battle, and bag scenes plus single-pass widened battle strips and smart HUD overlays.
+- Single-screen **`960×544` (16:9 widescreen)** rendering with a direct raw-to-`vitaGL` hardware 3D pipeline (overworld, title screen, intro, battles, bag), hardware 2D-over-3D alpha blending (Ilex Forest canopy, fog, gyms), single-pass widened battle strips, and smart HUD overlays.
 - Static AOT ARMv7-A game execution (**~99.8% native ARM9**, zero runtime JIT/interpreter) paired with 100% native ARM7 HLE and Nitro Sound playback (`444 MHz` default, optional `333 MHz` build).
 - Full **4-core PS Vita threading** with **CapUnlocker Core 3** support for parallel 3D geometry, widescreen scene lists, 2D PPU scanlines, and async battle widening.
-- Dynamic in-memory **PlayStation button prompts** (`×`, `○`, `△`, `□`) overlaid without modifying your `.nds` ROM on disk.
+- Dynamic in-memory **PlayStation button prompts** (`×`, `○`, `△`, `□`) across Menus, Battles, **Pokédex**, and **Pokégear Town Map** — overlaid at runtime without modifying your `.nds` ROM on disk.
 - **`96 MB` demand-paged ROM cache** (`64 KB` pages with speculative read-ahead) to eliminate mid-gameplay SD card stutters.
 - Independent saves, config, and logs stored in `ux0:data/PKMNHG/` and `ux0:data/PKMNSS/`.
 
@@ -38,8 +38,8 @@ Native-speed single-screen **16:9 widescreen (`960×544`)** PlayStation Vita por
 
 - Install `libshacccg.suprx`, if you don't have it already, by following [this guide](https://samilops2.gitbook.io/vita-troubleshooting-guide/shader-compiler/extract-libshacccg.suprx).
 - Install [CapUnlocker](https://github.com/GrapheneCt/CapUnlocker) *(recommended to unlock Core 3 for parallel 2D/3D workers)*.
-- Build the `.vpk` locally using your own legally dumped **Pokémon HeartGold (Europe)** and/or **Pokémon SoulSilver (Europe)** `.nds` ROM by following [DETAILS.md](DETAILS.md), then install it via **VitaShell**.
-- Copy your legal `.nds` ROM onto your PS Vita:
+- Download the latest **`v0.9.0`** `.vpk` (`Pokemon-HeartGold-v0.9.0-444MHz.vpk` and/or `Pokemon-SoulSilver-v0.9.0-444MHz.vpk`) from [GitHub Releases](https://github.com/Arfatnaik0/CLN-Pokemon-HGSS-PSvita/releases) — or build locally from source by following [DETAILS.md](DETAILS.md) — and install it via **VitaShell**.
+- Copy your legal `.nds` ROM onto your PS Vita (no ROMs are included in the `.vpk` or repository):
   - **HeartGold:** `ux0:data/PKMNHG/heartgold.nds` (or `ux0:data/PKMNHG/roms/heartgold.nds`)
   - **SoulSilver:** `ux0:data/PKMNSS/soulsilver.nds` (or `ux0:data/PKMNSS/roms/soulsilver.nds`)
 

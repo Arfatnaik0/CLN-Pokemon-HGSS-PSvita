@@ -1,6 +1,6 @@
-Pokémon HeartGold & SoulSilver PS Vita Port (`PKMNHGSS1`) — Attribution & Third-Party Notice
+Pokémon HeartGold & SoulSilver PS Vita Port (`PKMNHG001` / `PKMNSS001`) — Attribution & Third-Party Notice
 
-This repository contains the PS Vita single-screen widescreen port (`PKMNHGSS1`), derived from FullDex and built on top of the upstream open-source projects listed below. It was initialized from a port snapshot; full upstream development commit histories reside in their respective upstream repositories.
+This repository contains the PS Vita single-screen widescreen ports (`PKMNHG001` & `PKMNSS001`), derived from FullDex and built on top of the upstream open-source projects listed below. It was initialized from a port snapshot; full upstream development commit histories reside in their respective upstream repositories.
 
 DIRECT UPSTREAM BASE — FULLDEX
 Derived from FullDex by mamesj:

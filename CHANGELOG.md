@@ -1,11 +1,13 @@
 # Changelog
 
-## PS Vita Port (`PKMNHGSS1`)
+## v0.9.0 (2026-12-01) — PS Vita Single-Screen Widescreen Port (`PKMNHG001` & `PKMNSS001`)
 
-- **Track A Direct AOT ARMv5→ARMv7-A Static Recompiler (`tools/recomp_arm7.py`, `runtime/rc_arm7_rt.S`):** Compiles ARM9 game sections directly to native Cortex-A9 ARMv7-A `.arm` assembly with dedicated guest register allocation (`r0–r7`), live `APSR` NZCV flags, 5-cycle inline MainRAM fastmem, direct chunk chaining, and pure-ASM SDK/IRQ/DMA3/`SWP`/`MI_Cpu*` HLE fast paths.
-- **ARM7 High-Level Emulation + Nitro Sound (`melonDS/src/ARM7HLE.{h,cpp}`):** Eliminates ARM7 CPU interpretation via DSVita-derived HLE and async SPU mixing across Vita worker cores.
-- **SGX543MP4+ `vitaGL` Hardware 3D & Multi-Core Pipeline (`melonDS/src/GPU3D_WideGpu_VitaGL.{h,cpp}`, `GPU3D.cpp`, `GPU2D_Soft.cpp`, `vita/vita_threads.cpp`):** Offloads widescreen overworld, title screen, and intro 3D onto `vitaGL` OpenGL ES 2.0, runs `GPU3D` GX geometry asynchronously on Core 1, uses Core 3 via CapUnlocker (`0x80000`) for 2D/3D strip workers, and adds a `96 MB` demand-paged ROM cache + async ring-buffered logger (`vita/vita_main.cpp`).
-- **PS Vita Native Input & In-Memory PlayStation Prompts (`vita/vita_input.cpp`, `frontend/vita_button_prompts.h`):** Front capacitive touch mapping (`sceTouch`), L1/SELECT drawer & R1 touch-hold triggers, and runtime in-memory `×`/`○`/`△`/`□` glyph overlays without modifying `.nds` ROM files on disk.
+- **Dedicated HeartGold & SoulSilver Vita Builds (`PKMNHG001` / `PKMNSS001`):** Independent LiveArea bubbles, saves, configs, and logs under `ux0:data/PKMNHG/` and `ux0:data/PKMNSS/`.
+- **Track A Direct AOT ARMv5→ARMv7-A Static Recompiler (`tools/recomp_arm7.py`, `runtime/rc_arm7_rt.S`):** Compiles ARM9 game sections (~99.8% native ARMv7-A, `HOT_VENEERS=0`) with dedicated register allocation (`r0–r7`), live `APSR` NZCV flags, 5-cycle inline MainRAM fastmem, 4-way 128 KB indirect-branch cache, Thumb leaf inlining, and pure-ASM SDK/IRQ/DMA3/`SWP`/`MI_Cpu*` HLE fast paths.
+- **ARM7 High-Level Emulation + Nitro Sound (`melonDS/src/ARM7HLE.{h,cpp}`, `frontend/vita_audio_queue.h`, `audiostretch.h`):** Eliminates ARM7 CPU interpretation via DSVita-derived HLE, async SPU mixing across worker cores, and WSOLA time-stretch / low-latency underrun recovery (`0` underruns).
+- **Direct Raw-to-`vitaGL` Hardware 3D & Hardware 2D-over-3D Blending (`melonDS/src/GPU3D_WideGpu_VitaGL.{h,cpp}`, `GPU3D_Wide.cpp`, `frontend/gpucompose.h`):** Bypasses DS software `SubmitPolygon`/`Replay` directly from `RawPolygon` to SGX543MP4+ with LUT texture decoding, Pass 1A TBDR HSR batch coalescing, hardware 2D-over-3D alpha blending (Ilex Forest canopy, fog, gyms), and rigid billboard interpolation.
+- **Non-Preempting 4-Core PS Vita Scheduling (`vita/vita_threads.cpp`, `frontend/main.cpp`):** CapUnlocker Core 3 (`0x80000`) support with prioritized `SPU (86) > 3D geom Core 1 (87) > 3D (89) > 2D A/B (90) > wide lists Core 3 (91) > battle wide Core 1|3 (93) > UI Core 2 (100)`, plus `96 MB` demand-paged ROM cache + speculative read-ahead.
+- **PS Vita Native Input & In-Memory PlayStation Prompts (`vita/vita_input.cpp`, `frontend/vita_button_prompts.h`):** Front capacitive touch mapping (`sceTouch`), L1/SELECT drawer & R1 touch-hold triggers, and runtime in-memory `×`/`○`/`△`/`□` overlays across Menus, Battles, Pokédex, and Pokégear Town Map without modifying `.nds` ROMs on disk.
 
 ---
 

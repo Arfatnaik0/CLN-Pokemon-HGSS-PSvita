@@ -38,7 +38,7 @@ Native-speed single-screen **16:9 widescreen (`960×544`)** PlayStation Vita por
 
 - Install `libshacccg.suprx`, if you don't have it already, by following [this guide](https://samilops2.gitbook.io/vita-troubleshooting-guide/shader-compiler/extract-libshacccg.suprx).
 - Install [CapUnlocker](https://github.com/GrapheneCt/CapUnlocker) *(recommended to unlock Core 3 for parallel 2D/3D workers)*.
-- Download the latest **`v0.9.0`** `.vpk` (`Pokemon-HeartGold-v0.9.0-444MHz.vpk` and/or `Pokemon-SoulSilver-v0.9.0-444MHz.vpk`) from [GitHub Releases](https://github.com/Arfatnaik0/CLN-Pokemon-HGSS-PSvita/releases) — or build locally from source by following [DETAILS.md](DETAILS.md) — and install it via **VitaShell**.
+- Download the latest **`v0.9.0`** `.vpk` (`Pokemon-HeartGold-v0.9.0.vpk` and/or `Pokemon-SoulSilver-v0.9.0.vpk`) from [GitHub Releases](https://github.com/Arfatnaik0/CLN-Pokemon-HGSS-PSvita/releases) — or build locally from source by following [DETAILS.md](DETAILS.md) — and install it via **VitaShell**.
 - Copy your legal `.nds` ROM onto your PS Vita (no ROMs are included in the `.vpk` or repository):
   - **HeartGold:** `ux0:data/PKMNHG/heartgold.nds` (or `ux0:data/PKMNHG/roms/heartgold.nds`)
   - **SoulSilver:** `ux0:data/PKMNSS/soulsilver.nds` (or `ux0:data/PKMNSS/roms/soulsilver.nds`)

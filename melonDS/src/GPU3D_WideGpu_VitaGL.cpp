@@ -72,6 +72,10 @@ struct VitaGLScene
     bool wDepth = false;
     bool blendEnabled = false;
     bool usesTranslucentIds = false;
+    bool hasFogClearer = false;
+    bool clearFogged = false;
+    float clearFogFactor = 0.0f;
+    u32 clearFogQuadFirst = ~0u;
     float alphaRef = 0.0f;
     float clearColor[4] = { 0.f, 0.f, 0.f, 0.f };
     float clearDepthVal = 1.0f;
@@ -134,6 +138,7 @@ constexpr u32 kCpuTexMask = kCpuTexCap - 1u;
 CpuTexMeta g_cpuTexTable[kCpuTexCap];
 u32 g_cpuTexCount = 0;
 u64 g_buildCounter = 0;
+std::mutex g_texDirtyMutex;
 u64 g_dirtyTexBlocks[16] = {};
 u64 g_dirtyPalBlocks[4] = {};
 bool g_anyTexDirty = true;
@@ -466,8 +471,12 @@ struct GlState
     GLuint progModulate = 0, progCutout = 0;
     GLuint progOpaque = 0;
     GLuint progAlpha = 0;
+    GLuint progFogOnly = 0;
+    GLuint progFogAlpha = 0;
     GLint locOpTex = -1, locOpFade = -1, locOpFog = -1;
     GLint locAlTex = -1, locAlFade = -1, locAlFog = -1, locAlRange = -1;
+    GLint locFgFade = -1, locFgFog = -1;
+    GLint locFaTex = -1, locFaFade = -1, locFaFog = -1, locFaRange = -1;
     GLuint whiteTex = 0;
     static constexpr int kVboRing = 6;
     GLuint vbos[kVboRing] = {};
@@ -503,7 +512,7 @@ static const char* kFragOpaqueCg =
     "  float4 tc = tex2D(u_tex, v_uv.xy);\n"
     "  float3 rgb = (v_uv.w > 1.5) ? v_color.rgb :\n"
     "               ((v_uv.w > 0.5) ? lerp(v_color.rgb, tc.rgb, tc.a) : (tc.rgb * v_color.rgb));\n"
-    "  rgb = lerp(rgb, u_fogColor.rgb, v_uv.z);\n"
+    "  rgb = lerp(rgb, u_fogColor.rgb, v_uv.z * u_fogColor.a);\n"
     "  return float4(rgb * u_fade.rgb + u_fade.aaa, 1.0);\n"
     "}\n";
 
@@ -523,8 +532,35 @@ static const char* kFragAlphaCg =
     "               ((isDecal > 0.5) ? lerp(v_color.rgb, tc.rgb, tc.a) : (tc.rgb * v_color.rgb));\n"
     "  float a = (isUntex > 0.5 || isDecal > 0.5) ? v_color.a : (tc.a * v_color.a);\n"
     "  if (a <= u_alphaRange.x || a > u_alphaRange.y) discard;\n"
-    "  rgb = lerp(rgb, u_fogColor.rgb, v_uv.z);\n"
+    "  rgb = lerp(rgb, u_fogColor.rgb, v_uv.z * u_fogColor.a);\n"
     "  return float4(rgb * u_fade.rgb + u_fade.aaa, a);\n"
+    "}\n";
+
+static const char* kFragFogOnlyCg =
+    "float4 main(\n"
+    "  uniform float4 u_fade,\n"
+    "  uniform float4 u_fogColor,\n"
+    "  float4 v_color : COLOR,\n"
+    "  float4 v_uv : TEXCOORD0\n"
+    ") : COLOR {\n"
+    "  return float4(u_fogColor.rgb * u_fade.rgb + u_fade.aaa, v_uv.z);\n"
+    "}\n";
+
+static const char* kFragFogAlphaCg =
+    "float4 main(\n"
+    "  uniform sampler2D u_tex,\n"
+    "  uniform float4 u_fade,\n"
+    "  uniform float4 u_fogColor,\n"
+    "  uniform float4 u_alphaRange,\n"
+    "  float4 v_color : COLOR,\n"
+    "  float4 v_uv : TEXCOORD0\n"
+    ") : COLOR {\n"
+    "  float4 tc = tex2D(u_tex, v_uv.xy);\n"
+    "  float isUntex = step(1.5, v_uv.w);\n"
+    "  float isDecal = step(0.5, v_uv.w) * (1.0 - isUntex);\n"
+    "  float a = (isUntex > 0.5 || isDecal > 0.5) ? v_color.a : (tc.a * v_color.a);\n"
+    "  if (a <= u_alphaRange.x || a > u_alphaRange.y) discard;\n"
+    "  return float4(u_fogColor.rgb * u_fade.rgb + u_fade.aaa, v_uv.z);\n"
     "}\n";
 
 GLuint CompileCgShader(GLenum type, const char* src, const char* tag)
@@ -610,6 +646,10 @@ bool InitGL()
     {
         g_gl.progModulate = linkModulate(false);
         g_gl.progCutout = linkModulate(true);
+        GLuint fsFg = CompileCgShader(GL_CG_FRAGMENT_SHADER_EXT, kFragFogOnlyCg, "wide_fs_fog");
+        if (fsFg) { g_gl.progFogOnly = LinkCgProgram(vs, fsFg, "wide_fog"); glDeleteShader(fsFg); }
+        GLuint fsFa = CompileCgShader(GL_CG_FRAGMENT_SHADER_EXT, kFragFogAlphaCg, "wide_fs_fog_alpha");
+        if (fsFa) { g_gl.progFogAlpha = LinkCgProgram(vs, fsFa, "wide_fog_alpha"); glDeleteShader(fsFa); }
     }
     glDeleteShader(vs);
     glDeleteShader(fsOp);
@@ -632,6 +672,19 @@ bool InitGL()
     g_gl.locAlFade = glGetUniformLocation(g_gl.progAlpha, "u_fade");
     g_gl.locAlFog = glGetUniformLocation(g_gl.progAlpha, "u_fogColor");
     g_gl.locAlRange = glGetUniformLocation(g_gl.progAlpha, "u_alphaRange");
+
+    if (g_gl.progFogOnly)
+    {
+        g_gl.locFgFade = glGetUniformLocation(g_gl.progFogOnly, "u_fade");
+        g_gl.locFgFog = glGetUniformLocation(g_gl.progFogOnly, "u_fogColor");
+    }
+    if (g_gl.progFogAlpha)
+    {
+        g_gl.locFaTex = glGetUniformLocation(g_gl.progFogAlpha, "u_tex");
+        g_gl.locFaFade = glGetUniformLocation(g_gl.progFogAlpha, "u_fade");
+        g_gl.locFaFog = glGetUniformLocation(g_gl.progFogAlpha, "u_fogColor");
+        g_gl.locFaRange = glGetUniformLocation(g_gl.progFogAlpha, "u_alphaRange");
+    }
 
     glGenTextures(1, &g_gl.whiteTex);
     glBindTexture(GL_TEXTURE_2D, g_gl.whiteTex);
@@ -751,6 +804,7 @@ void PrewarmGL()
 void NoteTexChanges(const u64* texBlocks16, const u64* palBlocks4)
 {
     if (!texBlocks16 || !palBlocks4) return;
+    std::lock_guard<std::mutex> lock(g_texDirtyMutex);
     bool any = false;
     for (int i = 0; i < 16; i++)
     {
@@ -828,6 +882,10 @@ bool BuildSceneRegs(const RenderRegs& g, Polygon* const* list, u32 count, int W,
     sc.w = W;
     sc.h = H;
     sc.usesTranslucentIds = false;
+    sc.hasFogClearer = false;
+    sc.clearFogged = false;
+    sc.clearFogFactor = 0.0f;
+    sc.clearFogQuadFirst = ~0u;
     sc.verts.clear();
     sc.batches.clear();
     std::vector<PendingTexUpload> newUploads;
@@ -853,21 +911,35 @@ bool BuildSceneRegs(const RenderRegs& g, Polygon* const* list, u32 count, int W,
     }
 
     // Invalidate any CPU texture metadata whose 512-byte VRAM source blocks changed
-    if (g_anyTexDirty)
     {
-        for (u32 i = 0; i < kCpuTexCap; i++)
+        u64 localTex[16];
+        u64 localPal[4];
+        bool anyDirty = false;
         {
-            CpuTexMeta& m = g_cpuTexTable[i];
-            if (m.occupied && m.valid &&
-                (AnyBlockChanged(g_dirtyTexBlocks, 16, m.tex0, m.tex1) ||
-                 AnyBlockChanged(g_dirtyPalBlocks, 4, m.pal0, m.pal1)))
+            std::lock_guard<std::mutex> dlock(g_texDirtyMutex);
+            anyDirty = g_anyTexDirty;
+            if (anyDirty)
             {
-                m.valid = false;
+                memcpy(localTex, g_dirtyTexBlocks, sizeof(localTex));
+                memcpy(localPal, g_dirtyPalBlocks, sizeof(localPal));
+                memset(g_dirtyTexBlocks, 0, sizeof(g_dirtyTexBlocks));
+                memset(g_dirtyPalBlocks, 0, sizeof(g_dirtyPalBlocks));
+                g_anyTexDirty = false;
             }
         }
-        memset(g_dirtyTexBlocks, 0, sizeof(g_dirtyTexBlocks));
-        memset(g_dirtyPalBlocks, 0, sizeof(g_dirtyPalBlocks));
-        g_anyTexDirty = false;
+        if (anyDirty)
+        {
+            for (u32 i = 0; i < kCpuTexCap; i++)
+            {
+                CpuTexMeta& m = g_cpuTexTable[i];
+                if (m.occupied && m.valid &&
+                    (AnyBlockChanged(localTex, 16, m.tex0, m.tex1) ||
+                     AnyBlockChanged(localPal, 4, m.pal0, m.pal1)))
+                {
+                    m.valid = false;
+                }
+            }
+        }
     }
 
     const u32 dispCnt = g.RenderDispCnt;
@@ -938,6 +1010,31 @@ bool BuildSceneRegs(const RenderRegs& g, Polygon* const* list, u32 count, int W,
         sc.fogColor[0] = (float)(fr | (fr >> 5)) * (1.0f / 255.0f);
         sc.fogColor[1] = (float)(fg | (fg >> 5)) * (1.0f / 255.0f);
         sc.fogColor[2] = (float)(fb | (fb >> 5)) * (1.0f / 255.0f);
+    }
+    sc.clearFogged = fogEnabled && fogColorOn && clearAlpha && ((a1 & (1u << 15)) != 0);
+    sc.clearFogFactor = sc.clearFogged
+        ? EvalFogFactor(clearDepth, g.RenderFogOffset, g.RenderFogShift, g.RenderFogDensityTable)
+        : 0.0f;
+    if (fogEnabled && fogColorOn)
+    {
+        bool anyFogged = sc.clearFogged;
+        bool anyTransUnfogged = false;
+        for (u32 i = 0; i < count; i++)
+        {
+            const Polygon* poly = list[i];
+            if (!poly || poly->Degenerate || poly->IsShadowMask || poly->IsShadow ||
+                poly->Type != 0 || poly->NumVertices < 3)
+                continue;
+            if (poly->Attr & (1u << 15)) anyFogged = true;
+            else if (poly->Translucent) anyTransUnfogged = true;
+        }
+        sc.hasFogClearer = anyFogged && anyTransUnfogged;
+        if (!sc.hasFogClearer && sc.clearFogged && sc.clearFogFactor > 0.0f)
+        {
+            const float fk = sc.clearFogFactor;
+            for (int c = 0; c < 3; c++)
+                sc.clearColor[c] = sc.clearColor[c] * (1.0f - fk) + sc.fogColor[c] * fk;
+        }
     }
 
     const float invX = 2.0f / (256.0f * 16.0f);
@@ -1273,7 +1370,8 @@ bool BuildSceneRegs(const RenderRegs& g, Polygon* const* list, u32 count, int W,
         if (neverDiscards(poly, texOpaque))
         {
             const u32 first = (u32)sc.verts.size();
-            appendPoly(poly, texKey, 0, true);
+            const bool dilate = sc.wDepth && !(poly->TexParam & (1u << 29));
+            appendPoly(poly, texKey, 0, dilate);
             pushBatch(poly, first, (u32)sc.verts.size() - first, texKey, 0, true, false, true, 0);
         }
         else
@@ -1319,6 +1417,24 @@ bool BuildSceneRegs(const RenderRegs& g, Polygon* const* list, u32 count, int W,
             pushBatch(poly, first, vcnt, texKey, hasTrans ? 1u : 0u, false, lequal, true, 0);
         if (hasTrans)
             pushBatch(poly, first, vcnt, texKey, 2u, false, lequal, writeDepth, pid);
+    }
+
+    if (sc.hasFogClearer && sc.clearFogged && sc.clearFogFactor > 0.0f)
+    {
+        sc.clearFogQuadFirst = (u32)sc.verts.size();
+        const float zNdc = sc.clearDepthVal * 2.0f - 1.0f;
+        VitaGLVert q[4] = {};
+        const float xs[4] = { -1.f, 1.f, 1.f, -1.f };
+        const float ys[4] = { -1.f, -1.f, 1.f, 1.f };
+        for (int k = 0; k < 4; k++)
+        {
+            q[k].px = xs[k]; q[k].py = ys[k]; q[k].pz = zNdc; q[k].pw = 1.0f;
+            q[k].r = q[k].g = q[k].b = q[k].a = 1.0f;
+            q[k].fog = sc.clearFogFactor;
+            q[k].mode = 2.0f;
+        }
+        sc.verts.push_back(q[0]); sc.verts.push_back(q[1]); sc.verts.push_back(q[2]);
+        sc.verts.push_back(q[0]); sc.verts.push_back(q[2]); sc.verts.push_back(q[3]);
     }
 
     if (!newEvicts.empty() || !newUploads.empty())
@@ -1376,6 +1492,10 @@ bool BuildSceneFromRaw(const RenderRegs& g,
     sc.verts.clear();
     sc.batches.clear();
     sc.usesTranslucentIds = false;
+    sc.hasFogClearer = false;
+    sc.clearFogged = false;
+    sc.clearFogFactor = 0.0f;
+    sc.clearFogQuadFirst = ~0u;
     std::vector<PendingTexUpload> newUploads;
     std::vector<u64> newEvicts;
     g_buildCounter++;
@@ -1397,21 +1517,35 @@ bool BuildSceneFromRaw(const RenderRegs& g,
         if (evicted) RebuildCpuTexTable();
     }
 
-    if (g_anyTexDirty)
     {
-        for (u32 i = 0; i < kCpuTexCap; i++)
+        u64 localTex[16];
+        u64 localPal[4];
+        bool anyDirty = false;
         {
-            CpuTexMeta& m = g_cpuTexTable[i];
-            if (m.occupied && m.valid &&
-                (AnyBlockChanged(g_dirtyTexBlocks, 16, m.tex0, m.tex1) ||
-                 AnyBlockChanged(g_dirtyPalBlocks, 4, m.pal0, m.pal1)))
+            std::lock_guard<std::mutex> dlock(g_texDirtyMutex);
+            anyDirty = g_anyTexDirty;
+            if (anyDirty)
             {
-                m.valid = false;
+                memcpy(localTex, g_dirtyTexBlocks, sizeof(localTex));
+                memcpy(localPal, g_dirtyPalBlocks, sizeof(localPal));
+                memset(g_dirtyTexBlocks, 0, sizeof(g_dirtyTexBlocks));
+                memset(g_dirtyPalBlocks, 0, sizeof(g_dirtyPalBlocks));
+                g_anyTexDirty = false;
             }
         }
-        memset(g_dirtyTexBlocks, 0, sizeof(g_dirtyTexBlocks));
-        memset(g_dirtyPalBlocks, 0, sizeof(g_dirtyPalBlocks));
-        g_anyTexDirty = false;
+        if (anyDirty)
+        {
+            for (u32 i = 0; i < kCpuTexCap; i++)
+            {
+                CpuTexMeta& m = g_cpuTexTable[i];
+                if (m.occupied && m.valid &&
+                    (AnyBlockChanged(localTex, 16, m.tex0, m.tex1) ||
+                     AnyBlockChanged(localPal, 4, m.pal0, m.pal1)))
+                {
+                    m.valid = false;
+                }
+            }
+        }
     }
 
     const u32 dispCnt = g.RenderDispCnt;
@@ -1454,6 +1588,10 @@ bool BuildSceneFromRaw(const RenderRegs& g,
         sc.fogColor[1] = (float)(fg | (fg >> 5)) * (1.0f / 255.0f);
         sc.fogColor[2] = (float)(fb | (fb >> 5)) * (1.0f / 255.0f);
     }
+    sc.clearFogged = fogEnabled && fogColorOn && clearAlpha && ((a1 & (1u << 15)) != 0);
+    sc.clearFogFactor = sc.clearFogged
+        ? EvalFogFactor(clearDepth, g.RenderFogOffset, g.RenderFogShift, g.RenderFogDensityTable)
+        : 0.0f;
 
     const GPU3D::RawPolygon* const curArr = static_cast<const GPU3D::RawPolygon*>(rawCur);
     const GPU3D::RawPolygon* const prevArr = static_cast<const GPU3D::RawPolygon*>(rawPrev);
@@ -1618,13 +1756,15 @@ bool BuildSceneFromRaw(const RenderRegs& g,
             if (dot > 0 && !(attr & (1u << 6))) continue;
         }
 
-        // Clip-space frustum cull (6 planes: +/-W in X, Y, Z)
+        // Clip-space frustum cull (6 planes: +/-W in X, Y, Z) + DS far-plane cull (bit 12 == 0)
         bool needZClip = false;
+        bool farCulled = false;
         {
             u32 outMask = 0x3Fu;
             for (u32 k = 0; k < nv; k++)
             {
                 const s32 x = p.pos[k][0], y = p.pos[k][1], z = p.pos[k][2], w = p.pos[k][3];
+                if (z > w && !(attr & (1u << 12))) { farCulled = true; break; }
                 if (w <= 0 || z < -w || z > w) needZClip = true;
                 if (w <= 0) { outMask = 0; continue; }
                 u32 m = 0;
@@ -1636,7 +1776,7 @@ bool BuildSceneFromRaw(const RenderRegs& g,
                 if (z >  w) m |= 32u;
                 outMask &= m;
             }
-            if (outMask) continue;
+            if (farCulled || outMask) continue;
         }
 
         // Inline Sutherland-Hodgman Z-plane clip (z >= -w and z <= w) for the ~2-3% of polygons
@@ -1733,6 +1873,23 @@ bool BuildSceneFromRaw(const RenderRegs& g,
         ? std::min(1.0f, wScale / (float)std::max<u32>(clearDepth, 1u))
         : ((float)clearDepth * (1.0f / 16777216.0f));
     sc.clearStencil = clearAlpha ? 0x80u : 0u;
+    if (fogEnabled && fogColorOn)
+    {
+        bool anyFogged = sc.clearFogged;
+        bool anyTransUnfogged = false;
+        for (const PrepPoly& pp : prep)
+        {
+            if (pp.attr & (1u << 15)) anyFogged = true;
+            else if (pp.translucent) anyTransUnfogged = true;
+        }
+        sc.hasFogClearer = anyFogged && anyTransUnfogged;
+        if (!sc.hasFogClearer && sc.clearFogged && sc.clearFogFactor > 0.0f)
+        {
+            const float fk = sc.clearFogFactor;
+            for (int c = 0; c < 3; c++)
+                sc.clearColor[c] = sc.clearColor[c] * (1.0f - fk) + sc.fogColor[c] * fk;
+        }
+    }
 
     const u8* const texMem = g.TexMem;
     const u8* const palMem = g.PalMem;
@@ -2043,20 +2200,15 @@ bool BuildSceneFromRaw(const RenderRegs& g,
         }
     }
 
-    // Pass 1A: Solid opaque polygons (early == true, never discards) sorted by (flags, texKey)
-    // to coalesce SGX543MP4+ draw calls & texture binds while populating TBDR HSR depth first!
-    if (solidItems.size() > 1u)
-    {
-        std::stable_sort(solidItems.begin(), solidItems.end(), [](const SolidItem& a, const SolidItem& b) {
-            if (a.flags != b.flags) return a.flags < b.flags;
-            return a.texKey < b.texKey;
-        });
-    }
+    // Pass 1A: Solid opaque polygons (early == true, never discards) in strict DS submission order
+    // so coplanar GL_LESS/GL_GREATER polygons (roads, doors, signs, walls) tie-break accurately
+    // while still populating SGX543MP4+ TBDR HSR depth before Pass 1B cutouts!
     for (const SolidItem& item : solidItems)
     {
         const PrepPoly& p = prep[item.idx];
         const u32 first = (u32)sc.verts.size();
-        appendPoly(p, item.texKey, 0, true);
+        const bool dilate = sc.wDepth && !(p.texParam & (1u << 29));
+        appendPoly(p, item.texKey, 0, dilate);
         pushBatch(p, first, (u32)sc.verts.size() - first, item.texKey, 0, true, false, true, 0);
     }
 
@@ -2108,6 +2260,24 @@ bool BuildSceneFromRaw(const RenderRegs& g,
             pushBatch(p, first, vcnt, texKey, hasTrans ? 1u : 0u, false, lequal, true, 0);
         if (hasTrans)
             pushBatch(p, first, vcnt, texKey, 2u, false, lequal, writeDepth, pid);
+    }
+
+    if (sc.hasFogClearer && sc.clearFogged && sc.clearFogFactor > 0.0f)
+    {
+        sc.clearFogQuadFirst = (u32)sc.verts.size();
+        const float zNdc = sc.clearDepthVal * 2.0f - 1.0f;
+        VitaGLVert q[4] = {};
+        const float xs[4] = { -1.f, 1.f, 1.f, -1.f };
+        const float ys[4] = { -1.f, -1.f, 1.f, 1.f };
+        for (int k = 0; k < 4; k++)
+        {
+            q[k].px = xs[k]; q[k].py = ys[k]; q[k].pz = zNdc; q[k].pw = 1.0f;
+            q[k].r = q[k].g = q[k].b = q[k].a = 1.0f;
+            q[k].fog = sc.clearFogFactor;
+            q[k].mode = 2.0f;
+        }
+        sc.verts.push_back(q[0]); sc.verts.push_back(q[1]); sc.verts.push_back(q[2]);
+        sc.verts.push_back(q[0]); sc.verts.push_back(q[2]); sc.verts.push_back(q[3]);
     }
 
     if (!newEvicts.empty() || !newUploads.empty())
@@ -2312,6 +2482,8 @@ bool RenderScene(int vx, int vy, int vw, int vh, int outW, int outH, float fadeK
         glBlendEquation(GL_FUNC_ADD);
         glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
 
+        const bool deferFog = sc.hasFogClearer && g_gl.progFogOnly && g_gl.progFogAlpha;
+        const float inlineFogScale = deferFog ? 0.0f : 1.0f;
         auto bindProg = [&](GLuint prog) {
             if (curProg == prog) return;
             curProg = prog;
@@ -2320,13 +2492,24 @@ bool RenderScene(int vx, int vy, int vw, int vh, int outW, int outH, float fadeK
             {
                 glUniform1i(g_gl.locOpTex, 0);
                 glUniform4f(g_gl.locOpFade, fadeScale, fadeScale, fadeScale, fadeAdd);
-                glUniform4f(g_gl.locOpFog, sc.fogColor[0], sc.fogColor[1], sc.fogColor[2], 1.0f);
+                glUniform4f(g_gl.locOpFog, sc.fogColor[0], sc.fogColor[1], sc.fogColor[2], inlineFogScale);
             }
             else if (prog == g_gl.progAlpha)
             {
                 glUniform1i(g_gl.locAlTex, 0);
                 glUniform4f(g_gl.locAlFade, fadeScale, fadeScale, fadeScale, fadeAdd);
-                glUniform4f(g_gl.locAlFog, sc.fogColor[0], sc.fogColor[1], sc.fogColor[2], 1.0f);
+                glUniform4f(g_gl.locAlFog, sc.fogColor[0], sc.fogColor[1], sc.fogColor[2], inlineFogScale);
+            }
+            else if (prog == g_gl.progFogOnly)
+            {
+                glUniform4f(g_gl.locFgFade, fadeScale, fadeScale, fadeScale, fadeAdd);
+                glUniform4f(g_gl.locFgFog, sc.fogColor[0], sc.fogColor[1], sc.fogColor[2], 1.0f);
+            }
+            else if (prog == g_gl.progFogAlpha)
+            {
+                glUniform1i(g_gl.locFaTex, 0);
+                glUniform4f(g_gl.locFaFade, fadeScale, fadeScale, fadeScale, fadeAdd);
+                glUniform4f(g_gl.locFaFog, sc.fogColor[0], sc.fogColor[1], sc.fogColor[2], 1.0f);
             }
         };
 
@@ -2416,6 +2599,97 @@ bool RenderScene(int vx, int vy, int vw, int vh, int outW, int outH, float fadeK
                 }
             }
         }
+
+        // Deferred DS post-process fog for caves with unfogged light-circle polygons (Dark Cave):
+        // Step A writes per-pixel fog mask (1=fogged, 0=cleared by unfogged translucent polygons) into stencil;
+        // Step B blends fogColor once per fogged pixel (stencil 1 -> 0 prevents double-fogging).
+        if (deferFog)
+        {
+            glEnable(GL_STENCIL_TEST);
+            glStencilMask(0xFF);
+            glClearStencil(sc.clearFogged ? 1 : 0);
+            glClear(GL_STENCIL_BUFFER_BIT);
+            glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+            glDepthMask(GL_FALSE);
+            curDepthMask = 0;
+            if (curBlend) { glDisable(GL_BLEND); curBlend = false; }
+            glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
+            const GLenum transMaskFunc = sc.wDepth ? GL_GEQUAL : GL_LEQUAL;
+            for (const VitaGLBatch& b : sc.batches)
+            {
+                const GlTexEntry* texture = bindTex(b.texKey);
+                const bool solid = b.fullAlpha && (b.decal || !texture || texture->allOpaque);
+                const bool binary = solid || (b.fullAlpha && texture && texture->binaryAlpha);
+                if (b.pixels == 2 && binary) continue;
+                const bool passesOne = b.pixels == 1 || sc.alphaRef < 1.0f;
+                const GLenum dfunc = (b.pixels == 2) ? transMaskFunc : GL_EQUAL;
+                if (curDepthFunc != dfunc) { curDepthFunc = dfunc; glDepthFunc(dfunc); }
+                glStencilFunc(GL_ALWAYS, b.unfogged ? 0 : 1, 0xFF);
+                if (b.early || (solid && passesOne))
+                {
+                    bindProg(g_gl.progModulate ? g_gl.progModulate : g_gl.progOpaque);
+                }
+                else if (b.pixels != 2)
+                {
+                    if (binary && passesOne && g_gl.progCutout)
+                        bindProg(g_gl.progCutout);
+                    else
+                    {
+                        bindProg(g_gl.progAlpha);
+                        const float minA = (b.pixels == 1) ? 0.967f : sc.alphaRef;
+                        glUniform4f(g_gl.locAlRange, minA, 1.01f, 0.0f, 0.0f);
+                    }
+                }
+                else
+                {
+                    bindProg(g_gl.progAlpha);
+                    glUniform4f(g_gl.locAlRange, sc.alphaRef, 0.967f, 0.0f, 0.0f);
+                }
+                glDrawArrays(GL_TRIANGLES, (GLint)b.first, (GLsizei)b.count);
+            }
+
+            glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+            glEnable(GL_BLEND);
+            curBlend = true;
+            glBlendEquation(GL_FUNC_ADD);
+            glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
+            glStencilFunc(GL_EQUAL, 1, 0xFF);
+            glStencilOp(GL_KEEP, GL_KEEP, GL_ZERO);
+
+            if (sc.clearFogQuadFirst != ~0u && !keepUnderlyingBg)
+            {
+                if (curDepthFunc != GL_EQUAL) { curDepthFunc = GL_EQUAL; glDepthFunc(GL_EQUAL); }
+                bindProg(g_gl.progFogOnly);
+                glDrawArrays(GL_TRIANGLES, (GLint)sc.clearFogQuadFirst, 6);
+            }
+            for (const VitaGLBatch& b : sc.batches)
+            {
+                if (b.unfogged) continue;
+                const GlTexEntry* texture = bindTex(b.texKey);
+                const bool solid = b.fullAlpha && (b.decal || !texture || texture->allOpaque);
+                const bool binary = solid || (b.fullAlpha && texture && texture->binaryAlpha);
+                if (b.pixels == 2 && binary) continue;
+                const bool passesOne = b.pixels == 1 || sc.alphaRef < 1.0f;
+                const GLenum dfunc = (b.pixels == 2) ? transMaskFunc : GL_EQUAL;
+                if (curDepthFunc != dfunc) { curDepthFunc = dfunc; glDepthFunc(dfunc); }
+                if (b.early || (solid && passesOne))
+                {
+                    bindProg(g_gl.progFogOnly);
+                }
+                else if (b.pixels != 2)
+                {
+                    bindProg(g_gl.progFogAlpha);
+                    const float minA = (b.pixels == 1) ? 0.967f : sc.alphaRef;
+                    glUniform4f(g_gl.locFaRange, minA, 1.01f, 0.0f, 0.0f);
+                }
+                else
+                {
+                    bindProg(g_gl.progFogAlpha);
+                    glUniform4f(g_gl.locFaRange, sc.alphaRef, 0.967f, 0.0f, 0.0f);
+                }
+                glDrawArrays(GL_TRIANGLES, (GLint)b.first, (GLsizei)b.count);
+            }
+        }
     }
 
     // Restore exact GL state for SDL2 opengles2 2D renderer
@@ -2467,6 +2741,8 @@ void ShutdownGL()
     }
     if (g_gl.progModulate) { glDeleteProgram(g_gl.progModulate); g_gl.progModulate = 0; }
     if (g_gl.progCutout) { glDeleteProgram(g_gl.progCutout); g_gl.progCutout = 0; }
+    if (g_gl.progFogOnly) { glDeleteProgram(g_gl.progFogOnly); g_gl.progFogOnly = 0; }
+    if (g_gl.progFogAlpha) { glDeleteProgram(g_gl.progFogAlpha); g_gl.progFogAlpha = 0; }
     if (g_gl.progOpaque) { glDeleteProgram(g_gl.progOpaque); g_gl.progOpaque = 0; }
     if (g_gl.progAlpha) { glDeleteProgram(g_gl.progAlpha); g_gl.progAlpha = 0; }
     g_gl.initialized = false;
@@ -2499,8 +2775,11 @@ void Reset()
     g_buildCounter = 0;
     g_hintAllFullViewport = false;
     g_hintAnyExtended = true;
-    memset(g_dirtyTexBlocks, 0xFF, sizeof(g_dirtyTexBlocks));
-    memset(g_dirtyPalBlocks, 0xFF, sizeof(g_dirtyPalBlocks));
-    g_anyTexDirty = true;
+    {
+        std::lock_guard<std::mutex> dlock(g_texDirtyMutex);
+        memset(g_dirtyTexBlocks, 0xFF, sizeof(g_dirtyTexBlocks));
+        memset(g_dirtyPalBlocks, 0xFF, sizeof(g_dirtyPalBlocks));
+        g_anyTexDirty = true;
+    }
 }
 } // namespace melonDS::VitaGLWide

@@ -4912,10 +4912,29 @@ void GPU3D::VBlank() noexcept
             const u16 blendCnt = NDS.GPU.GPU2D_A.BlendCnt;
 #ifdef __vita__
             // Pass 35: Hardware 2D-over-3D alpha blending in GpuCompositor handles 2D layers (BG1-3/OBJ)
-            // alpha-blended over 3D (e.g. Ilex Forest canopy BLDCNT=0x2144), keeping WideSkipDSGeom=true!
-            // Only fall back to DS SoftRenderer when 3D itself is the 1st target blended over a 2D BG.
-            const bool blendWith3D = (((blendCnt >> 6) & 3u) == 1u) &&
-                (((blendCnt & 0x0001u) != 0u) && ((blendCnt & 0x3E00u) != 0u) && (NDS.GPU.GPU2D_A.EVB > 0) && (NDS.GPU.GPU2D_A.EVA < 16));
+            // alpha-blended over 3D in overworld (e.g. Ilex Forest canopy BLDCNT=0x2144).
+            // In layered scenes (rc_wide_3d_transparent: Battles & Bag), match sceneGpuAllowed(true)
+            // so complex 2D/3D attack blends, BG0 windows, or partial clear alpha fall back cleanly
+            // to pixel-accurate DS SoftRenderer instead of dropping out 3D sprites.
+            bool blendWith3D = (((blendCnt >> 6) & 3u) == 1u) && (
+                (((blendCnt & 0x0001u) != 0u) && ((blendCnt & 0x3E00u) != 0u) && (NDS.GPU.GPU2D_A.EVB > 0) && (NDS.GPU.GPU2D_A.EVA < 16)) ||
+                (rc_wide_3d_transparent && ((blendCnt & 0x0100u) != 0u) && ((blendCnt & 0x001Eu) != 0u) && (NDS.GPU.GPU2D_A.EVB > 0)));
+            if (!blendWith3D && rc_wide_3d_transparent)
+            {
+                const auto& engA = NDS.GPU.GPU2D_A;
+                const u32 dispA = engA.DispCnt;
+                const u32 clearAlpha = (RenderClearAttr1 >> 16) & 0x1Fu;
+                if ((RenderDispCnt & (1u << 14)) || (clearAlpha != 0u && clearAlpha != 31u))
+                    blendWith3D = true;
+                else if (dispA & 0xE000u)
+                {
+                    if (((dispA & (1u << 13)) && !(engA.WinCnt[0] & 1u)) ||
+                        ((dispA & (1u << 14)) && !(engA.WinCnt[1] & 1u)) ||
+                        ((dispA & (1u << 15)) && !(engA.WinCnt[3] & 1u)) ||
+                        !(engA.WinCnt[2] & 1u))
+                        blendWith3D = true;
+                }
+            }
 #else
             const bool blendWith3D = (((blendCnt >> 6) & 3u) == 1u) && (
                 (((blendCnt & 0x0100u) != 0u) && ((blendCnt & 0x001Eu) != 0u) && (NDS.GPU.GPU2D_A.EVB > 0)) ||

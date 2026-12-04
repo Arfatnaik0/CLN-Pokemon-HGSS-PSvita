@@ -91,6 +91,7 @@
 #include "merged.h"
 #include "audiostretch.h"
 #ifdef __vita__
+#include <psp2/kernel/threadmgr.h>
 #include "vita_audio_queue.h"
 #endif
 #include "../gba/frontend/fast_forward_audio.h"
@@ -160,6 +161,11 @@ static unsigned PortableOverlaySize(int) { return 0; }
 static void SleepPrecise(double seconds)
 {
     if (seconds <= 0) return;
+#ifdef __vita__
+    const SceUInt us = (SceUInt)(seconds * 1e6);
+    if (us > 0) sceKernelDelayThread(us);
+    return;
+#endif
 #ifdef _WIN32
     static const bool coarse = getenv("FULLDEX_COARSE_WAIT") != nullptr;
     thread_local HANDLE timer = coarse ? nullptr
@@ -11379,7 +11385,7 @@ int main(int argc, char** argv)
                 if ((mode != 1 && mode != 2) || !f)
                 {
                     int effect = (unit.BlendCnt >> 6) & 3;
-                    if ((unit.BlendCnt & 1) && effect >= 2)
+                    if ((unit.BlendCnt & 1) && effect >= 2 && !(unit.DispCnt & 0xE000u))
                     {
                         mode = effect == 2 ? 1 : 2;
                         f = std::min<int>(16, unit.EVY);
@@ -11431,7 +11437,8 @@ int main(int argc, char** argv)
                         // Kick Core 1 async BattleWide worker immediately so widening overlaps
                         // Core 2 scene finish + VSync presentation (0.00 ms Core 2 battle render!).
                         battleWide.KickAsync();
-                        if (battleGpu3d && tu == 0 && wideFrames >= 1 && melonDS::Wide.FrontVitaGL && sceneGpuAllowed(true))
+                        if (battleGpu3d && tu == 0 && wideFrames >= 1 && melonDS::Wide.FrontVitaGL &&
+                            (sceneGpuAllowed(true) || nds->GPU.GPU3D.WideSkippedLastFrame))
                             attachLayeredVitaGL(wideImage, -1);
 #endif
                         return;
@@ -11441,7 +11448,8 @@ int main(int argc, char** argv)
                 {
                     scene.wide = true;
 #ifdef __vita__
-                    if (battleGpu3d && tu == 0 && wideFrames >= 1 && melonDS::Wide.FrontVitaGL && sceneGpuAllowed(true))
+                    if (battleGpu3d && tu == 0 && wideFrames >= 1 && melonDS::Wide.FrontVitaGL &&
+                        (sceneGpuAllowed(true) || nds->GPU.GPU3D.WideSkippedLastFrame))
                     {
                         attachLayeredVitaGL(wideImage, -1);
                         wideImage.vitaGLShiftedHp = battleWide.CenterHpMaskPtr();
@@ -11490,7 +11498,7 @@ int main(int argc, char** argv)
                 if ((mode != 1 && mode != 2) || !f)
                 {
                     int effect = (unit.BlendCnt >> 6) & 3;
-                    if ((unit.BlendCnt & 1) && effect >= 2)
+                    if ((unit.BlendCnt & 1) && effect >= 2 && !(unit.DispCnt & 0xE000u))
                     {
                         mode = effect == 2 ? 1 : 2;
                         f = std::min<int>(16, unit.EVY);
@@ -11503,14 +11511,14 @@ int main(int argc, char** argv)
 #ifdef __vita__
                 if (bagGpu3d || battleGpu3d)
                 {
-                    if (wideImage.vitaGL && sceneGpuAllowed(true))
+                    if (wideImage.vitaGL && (sceneGpuAllowed(true) || nds->GPU.GPU3D.WideSkippedLastFrame))
                         attachLayeredVitaGL(wideImage, topUnitOf() == 0 ? 0 : 1);
                     else
                         wideImage = WideImage();
                 }
                 else if (sceneGpu3d)
                 {
-                    if (wideImage.vitaGL && sceneGpuAllowed(false))
+                    if (wideImage.vitaGL && (sceneGpuAllowed(false) || nds->GPU.GPU3D.WideSkippedLastFrame))
                         wideImage.vitaGLScreen = topUnitOf() == 0 ? 0 : 1;
                     else
                         wideImage = WideImage();
@@ -11599,30 +11607,67 @@ int main(int argc, char** argv)
             static std::string stripKind;
             static uint32_t prevStripKeys = 0;
             static int stripTouch = 0, stripTouchX = 0, stripTouchY = 0;
+            static int lastMove = 0;
+            static uint32_t lastStripFrame = 0;
+            static uint64_t lastMoveListSig = 0;
+            if (!funcWatchOn && !sectionActive("OVY_12"))
+            {
+                lastMove = 0;
+                lastMoveListSig = 0;
+            }
             const bool cmd = merged && !strcmp(scene.name, "battle-cmd"), moves = merged && !strcmp(scene.name, "battle-moves");
             if (!paused && (cmd || moves))
             {
-                // The move list starts on the move chosen last in this battle, as the game's own
-                // cursor does (it forgot it: a player who used Flamethrower had to find it again).
-                // A new battle (no strip for 30 seconds) starts on the first move again.
-                static int lastMove = 0;
-                static uint32_t lastStripFrame = 0;
-                if (frame - lastStripFrame > 1800) lastMove = 0;
+                // The move list starts on the move chosen last for the active Pokemon in this
+                // battle, and resets to slot 1 on a new battle or whenever the active Pokemon
+                // switches (voluntary POKeMON switch, faint switch, U-turn, Roar, or double slot).
+                if (frame - lastStripFrame > 1800)
+                {
+                    lastMove = 0;
+                    lastMoveListSig = 0;
+                }
                 lastStripFrame = frame;
+                static const int cmdX[4] = { 128, 39, 216, 128 }, cmdY[4] = { 84, 168, 168, 172 };
+                static const int movX[4] = { 64, 192, 64, 192 }, movY[4] = { 52, 52, 116, 116 };
+                const u32* screenImagesPrev = nds->GPU.Framebuffer[nds->GPU.FrontBuffer][1].get();
+                auto moveListSignature = [&]() -> uint64_t {
+                    uint64_t h = 0xcbf29ce484222325ull;
+                    for (int i = 0; i < 4; i++)
+                    {
+                        for (int y = movY[i] - 18; y <= movY[i] - 10; y += 2)
+                        {
+                            uint32_t bits = 0;
+                            for (int x = movX[i] - 44, b = 0; x <= movX[i] + 44; x += 3, b++)
+                            {
+                                const uint32_t c = screenImagesPrev[y * 256 + x];
+                                const bool bright = ((c >> 16) & 0xFF) > 200 && ((c >> 8) & 0xFF) > 200 &&
+                                                    (c & 0xFF) > (pt.on ? 140 : 200);
+                                if (bright) bits |= (1u << (b & 31));
+                            }
+                            h ^= bits;
+                            h *= 0x100000001b3ull;
+                        }
+                    }
+                    return h;
+                };
                 bool checkSel = false;
                 if (stripKind != scene.name)
                 {
                     stripKind = scene.name;
+                    if (moves)
+                    {
+                        const uint64_t sig = moveListSignature();
+                        if (lastMoveListSig != 0 && sig != lastMoveListSig)
+                            lastMove = 0;
+                        lastMoveListSig = sig;
+                    }
                     battleSel = moves ? lastMove : 0;
                     checkSel = moves;
                     prevStripKeys = keys; // a key still held from before does not count
                 }
                 const uint32_t edge = keys & ~prevStripKeys;
                 prevStripKeys = keys;
-                static const int cmdX[4] = { 128, 39, 216, 128 }, cmdY[4] = { 84, 168, 168, 172 };
-                static const int movX[4] = { 64, 192, 64, 192 }, movY[4] = { 52, 52, 116, 116 };
                 // Empty move slots are skipped: theirs is a plain grey where a move's name is white.
-                const u32* screenImagesPrev = nds->GPU.Framebuffer[nds->GPU.FrontBuffer][1].get();
                 auto usable = [&](int i) {
                     if (cmd) return !battleFightOnly || i == 0;
                     // One pixel at the name's centre can fall between two letters (a move whose
@@ -11677,6 +11722,7 @@ int main(int argc, char** argv)
                     // (Taking stripSel for the panel too pressed FIGHT whatever was chosen.)
                     const int pick = cmd && singleView() ? stripSel : battleSel;
                     if (moves) lastMove = battleSel;
+                    else if (cmd && pick == 2) { lastMove = 0; lastMoveListSig = 0; }
                     stripTouchX = cmd ? cmdX[pick] : movX[pick];
                     stripTouchY = cmd ? cmdY[pick] : movY[pick];
                 }
@@ -12282,6 +12328,7 @@ int main(int argc, char** argv)
                 vitaSplash.ReleaseSplashTexture();
                 audioStretch.Reset();
                 if (audio) clearAudio();
+                nextTick = SDL_GetPerformanceCounter();
             }
         }
 #endif
@@ -12519,7 +12566,9 @@ int main(int argc, char** argv)
             {
                 if (pendingName != picked.name) pending = 0;
                 pendingName = picked.name;
-                int need = shownName == "bottom" && fieldNow ? 1 :
+                int need = (shownName == "bottom" && fieldNow) ||
+                    pendingName == "battle-submenu" ||
+                    (shownName == "battle-submenu" && pendingName.compare(0, 6, "battle") == 0) ? 1 :
                     shownName == "battle-menu" && (pendingName == "top" || pendingName == "battle") ? 40 :
                     (shownName == "starter" || shownName == "intro") && pendingName == "top" ? 16 : 4;
                 if (++pending >= need)

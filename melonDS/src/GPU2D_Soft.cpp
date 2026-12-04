@@ -154,7 +154,8 @@ inline __attribute__((always_inline)) u32 SoftRenderer::ColorComposite(int i, u3
             if (blendCnt & target2)
             {
 #ifdef __vita__
-                if (CurUnit->Num == 0 && ::rc_wide_replaces_ds3d && (flag2 & 0x40u) && (blendCnt & 0x0100u) && CurUnit->EVB > 0)
+                if (CurUnit->Num == 0 && ::rc_wide_replaces_ds3d && !rc_wide_3d_transparent &&
+                    (flag2 & 0x40u) && (blendCnt & 0x0100u) && (blendCnt & 0x001Eu) && CurUnit->EVB > 0)
                     return val1;
 #endif
                 return ColorBlend4Fast(val1, val2, CurUnit->EVA, CurUnit->EVB);
@@ -222,7 +223,10 @@ inline __attribute__((always_inline)) u32 SoftRenderer::ColorComposite(int i, u3
     case 0: return val1;
     case 1:
 #ifdef __vita__
-        if (CurUnit->Num == 0 && ::rc_wide_replaces_ds3d && (flag2 & 0x40u) && (blendCnt & 0x0100u) && evb > 0)
+        if (CurUnit->Num == 0 && ::rc_wide_replaces_ds3d && !rc_wide_3d_transparent &&
+            (((blendCnt >> 6) & 3u) == 1u) && (flag2 & 0x40u) && (blendCnt & 0x0100u) &&
+            (blendCnt & 0x001Eu) && !(flag1 & 0x40u) &&
+            (((flag1 & 0x80u) ? 0x10u : (flag1 & 0x0Eu)) & blendCnt) && evb > 0)
             return val1;
 #endif
         return ColorBlend4Fast(val1, val2, eva, evb);

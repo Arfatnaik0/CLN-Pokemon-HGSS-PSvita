@@ -262,7 +262,7 @@ bool Start(int& argc, char**& argv)
             scePowerGetArmClockFrequency(),
             scePowerGetBusClockFrequency(),
             scePowerGetGpuClockFrequency());
-    fprintf(stderr, "[vita] build=vita-perf-pass-37 (v0.9.0) requestedARM=%dMHz result=0x%08x\n",
+    fprintf(stderr, "[vita] build=vita-perf-pass-38 (v0.9.1) requestedARM=%dMHz result=0x%08x\n",
             VITA_CPU_MHZ, (unsigned)clockResult);
 
     // Move main thread off Core 0 BEFORE SDL_Init / audio / splash so child OS threads inherit Core 2,

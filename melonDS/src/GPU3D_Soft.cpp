@@ -3459,8 +3459,25 @@ void SoftRenderer::RenderFrame(GPU& gpu)
         {
             const u16 blendCnt = gpu.GPU2D_A.BlendCnt;
 #ifdef __vita__
-            const bool blendWith3D = (((blendCnt >> 6) & 3u) == 1u) &&
-                (((blendCnt & 0x0001u) != 0u) && ((blendCnt & 0x3E00u) != 0u) && (gpu.GPU2D_A.EVB > 0) && (gpu.GPU2D_A.EVA < 16));
+            bool blendWith3D = (((blendCnt >> 6) & 3u) == 1u) && (
+                (((blendCnt & 0x0001u) != 0u) && ((blendCnt & 0x3E00u) != 0u) && (gpu.GPU2D_A.EVB > 0) && (gpu.GPU2D_A.EVA < 16)) ||
+                (rc_wide_3d_transparent && ((blendCnt & 0x0100u) != 0u) && ((blendCnt & 0x001Eu) != 0u) && (gpu.GPU2D_A.EVB > 0)));
+            if (!blendWith3D && rc_wide_3d_transparent)
+            {
+                const auto& engA = gpu.GPU2D_A;
+                const u32 dispA = engA.DispCnt;
+                const u32 clearAlpha = (gpu.GPU3D.RenderClearAttr1 >> 16) & 0x1Fu;
+                if ((gpu.GPU3D.RenderDispCnt & (1u << 14)) || (clearAlpha != 0u && clearAlpha != 31u))
+                    blendWith3D = true;
+                else if (dispA & 0xE000u)
+                {
+                    if (((dispA & (1u << 13)) && !(engA.WinCnt[0] & 1u)) ||
+                        ((dispA & (1u << 14)) && !(engA.WinCnt[1] & 1u)) ||
+                        ((dispA & (1u << 15)) && !(engA.WinCnt[3] & 1u)) ||
+                        !(engA.WinCnt[2] & 1u))
+                        blendWith3D = true;
+                }
+            }
 #else
             const bool blendWith3D = (((blendCnt >> 6) & 3u) == 1u) && (
                 (((blendCnt & 0x0100u) != 0u) && ((blendCnt & 0x001Eu) != 0u) && (gpu.GPU2D_A.EVB > 0)) ||
@@ -3509,7 +3526,7 @@ void SoftRenderer::RenderFrame(GPU& gpu)
                     rc_3d_const_fill_mode.store(2, std::memory_order_release);
                 }
             }
-            else if (!wideSkip)
+            else if (!wideSkip || (!gpu.GPU3D.RenderNumPolygons && !gpu.GPU3D.WideSkippedLastFrame))
             {
                 rc_3d_const_fill_mode.store(0, std::memory_order_release);
             }

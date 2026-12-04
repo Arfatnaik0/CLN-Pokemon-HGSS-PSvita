@@ -1177,7 +1177,7 @@ struct WideAccess
         static inline float View = 256;
         static inline std::thread Thread;
 #ifdef __vita__
-        static inline SceUID WakeSema = -1;
+        static inline SceUID WakeFlag = -1;
         static inline SceUID DoneSema[4] = { -1, -1, -1, -1 };
         static inline std::atomic<u32> PendingBits{0};
         static inline bool Queued[4] = { false, false, false, false };
@@ -1190,7 +1190,7 @@ struct WideAccess
 
         static void CheckSema(const char* op, int rc)
         {
-            if (rc < 0) { fprintf(stderr, "[wide-lists] semaphore %s failed: %08x\n", op, (unsigned)rc); std::abort(); }
+            if (rc < 0) { fprintf(stderr, "[wide-lists] sync %s failed: %08x\n", op, (unsigned)rc); std::abort(); }
         }
         static SceUID CreateSema(const char* name, int maxCount = 1)
         {
@@ -1204,7 +1204,7 @@ struct WideAccess
             VitaDiag::wideState[3].store(1, std::memory_order_relaxed);
             for (;;)
             {
-                CheckSema("wait-wake", sceKernelWaitSema(WakeSema, 1, nullptr));
+                CheckSema("wait-wake", sceKernelWaitEventFlag(WakeFlag, 1u, SCE_EVENT_WAITOR | SCE_EVENT_WAITCLEAR, nullptr, nullptr));
                 if (Quit.load(std::memory_order_acquire)) return;
                 for (;;)
                 {
@@ -1268,7 +1268,7 @@ struct WideAccess
             VitaGLInterp = showingInterp;
             Queued[3] = true;
             PendingBits.fetch_or(1u << 3, std::memory_order_release);
-            CheckSema("signal-wake-vgl", sceKernelSignalSema(WakeSema, 1));
+            CheckSema("signal-wake-vgl", sceKernelSetEventFlag(WakeFlag, 1u));
             return true;
         }
 #else
@@ -1380,7 +1380,8 @@ struct WideAccess
             {
                 for (Job& j : Jobs) j.Engine = std::make_unique<GPU3D>(g.GetNDS(), std::make_unique<NoRenderer>());
 #ifdef __vita__
-                WakeSema = CreateSema("wlist-wake", 64);
+                WakeFlag = sceKernelCreateEventFlag("wlist-wake", 0, 0, nullptr);
+                CheckSema("create-wake", WakeFlag);
                 DoneSema[0] = CreateSema("wlist-d0");
                 DoneSema[1] = CreateSema("wlist-d1");
                 DoneSema[2] = CreateSema("wlist-d2");
@@ -1426,7 +1427,7 @@ struct WideAccess
             if (mask)
             {
                 PendingBits.fetch_or(mask, std::memory_order_release);
-                CheckSema("signal-wake", sceKernelSignalSema(WakeSema, 1));
+                CheckSema("signal-wake", sceKernelSetEventFlag(WakeFlag, 1u));
             }
             VitaDiag::stage.store(4, std::memory_order_relaxed);
 #else
@@ -1453,10 +1454,10 @@ struct WideAccess
 #ifdef __vita__
             Join(3);
             Quit.store(true, std::memory_order_release);
-            CheckSema("signal-quit", sceKernelSignalSema(WakeSema, 1));
+            CheckSema("signal-quit", sceKernelSetEventFlag(WakeFlag, 1u));
             Thread.join();
-            CheckSema("del-wake", sceKernelDeleteSema(WakeSema));
-            WakeSema = -1;
+            CheckSema("del-wake", sceKernelDeleteEventFlag(WakeFlag));
+            WakeFlag = -1;
             for (int i = 0; i < 4; i++)
             {
                 CheckSema("del-done", sceKernelDeleteSema(DoneSema[i]));
@@ -2111,15 +2112,16 @@ struct WideAccess
         // giving Core 1 an entire 16.7 ms frame to finish in parallel with zero Core 0 stall.
         if (VitaGLWide::IsEnabled() && ListsOnHelper() && ListHelper::Thread.joinable())
         {
-            const bool wantDraw = showingInterp || Dirty || NeedReal || Wide.FrontW != Wide.Width || Wide.FrontH != Wide.Height;
+            auto textureDirty = gpu.VRAMDirty_Texture.DeriveState(gpu.VRAMMap_Texture, gpu);
+            auto texPalDirty = gpu.VRAMDirty_TexPal.DeriveState(gpu.VRAMMap_TexPal, gpu);
+            const bool texChanged = gpu.MakeVRAMFlat_TextureCoherent(textureDirty);
+            const bool palChanged = gpu.MakeVRAMFlat_TexPalCoherent(texPalDirty);
+            if (texChanged || palChanged)
+                VitaGLWide::NoteTexChanges(textureDirty.Data, texPalDirty.Data);
+            const bool wantDraw = showingInterp || Dirty || NeedReal || texChanged || palChanged ||
+                                  Wide.FrontW != Wide.Width || Wide.FrontH != Wide.Height;
             if (wantDraw)
             {
-                auto textureDirty = gpu.VRAMDirty_Texture.DeriveState(gpu.VRAMMap_Texture, gpu);
-                auto texPalDirty = gpu.VRAMDirty_TexPal.DeriveState(gpu.VRAMMap_TexPal, gpu);
-                const bool texChanged = gpu.MakeVRAMFlat_TextureCoherent(textureDirty);
-                const bool palChanged = gpu.MakeVRAMFlat_TexPalCoherent(texPalDirty);
-                if (texChanged || palChanged)
-                    VitaGLWide::NoteTexChanges(textureDirty.Data, texPalDirty.Data);
                 if (ListHelper::StartVitaGL(gpu, showingInterp, Wide.Width, Wide.Height))
                 {
                     WideBuffer& b = Bufs[Next];

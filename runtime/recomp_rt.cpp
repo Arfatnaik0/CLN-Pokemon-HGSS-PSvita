@@ -1208,9 +1208,10 @@ bool RecompRun(ARMv5* cpu)
             RcFastCacheEntry& ce = rc_fast_cache[slotIdx];
             ce.key = 0x80000000u | (c << 29) | (jcyc << 26) | targetThumb;
             ce.fn = chunk.fn;
-            // Keep main (sec 0), ITCM (sec 1), and already-seen overlay chunks cached across frames;
-            // clear probe-only entries and ONLY the first-hit canary chunk per overlay section on frame rollover.
-            if (probeKind == 1u || (chunk.section > 1u && firstInSec))
+            // Keep main (sec 0) and ITCM (sec 1) cached across frames; mark probe-only entries
+            // and all overlay section slots ephemeral so rc_section_last_frame stays 100% accurate
+            // even when an overlay (e.g. OVY_8 battle bag/switch) is entered via a non-first chunk.
+            if (probeKind == 1u || chunk.section > 1u)
                 RecordEphemeralSlot(slotIdx);
         }
         else if (chainOk && m.kind == 2u && chunk.start == 0xFFFF06DCu && rc_bios_irq_fn == nullptr)
@@ -1218,7 +1219,7 @@ bool RecompRun(ARMv5* cpu)
             rc_bios_irq_fn = chunk.fn;
         }
         rc_asm_allow_cache = (chainOk && m.kind <= 2u && probeKind < 2u)
-            ? ((probeKind == 1u || (m.kind != 2u && chunk.section > 1u && firstInSec)) ? 2u : 1u) : 0u;
+            ? ((probeKind == 1u || (m.kind != 2u && chunk.section > 1u)) ? 2u : 1u) : 0u;
         const s64 rem = (s64)cpu->NDS.ARM9Target - (s64)cpu->NDS.ARM9Timestamp;
         const s32 budget = (rem > 0x3FFFFFFF) ? 0x3FFFFFFF : (s32)rem;
         cpu->RcBudget = budget;
@@ -1525,7 +1526,7 @@ extern "C" void* rc_asm_resolve_pc(ARMv5* cpu, u32 target_thumb)
     set.pc0 = host_pc;
     if (probeKind == 0 && m.kind <= 1u)
         rc_direct_fn[id - 1] = (void*)chunk.fn;
-    if (probeKind == 1u || (m.kind != 2u && chunk.section > 1u && firstInSec))
+    if (probeKind == 1u || (m.kind != 2u && chunk.section > 1u))
         rc_asm_c_record_ephemeral(slot);
     // Keep any existing ephemeral mark for the set if the demoted Way 1 entry was ephemeral!
 

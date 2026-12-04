@@ -21,6 +21,7 @@ void PrewarmGL();
 
 // Track dirty 512-byte VRAM texture/palette blocks (called from WideAccess::Draw on emulator thread).
 void NoteTexChanges(const u64* texBlocks16, const u64* palBlocks4);
+bool HasDirtyTex();
 
 // Snapshot of GPU3D render registers + flat VRAM pointers for async Core 1 BuildSceneRegs().
 struct RenderRegs

@@ -11437,8 +11437,10 @@ int main(int argc, char** argv)
                         // Kick Core 1 async BattleWide worker immediately so widening overlaps
                         // Core 2 scene finish + VSync presentation (0.00 ms Core 2 battle render!).
                         battleWide.KickAsync();
+                        const bool battle3dOn = (((nds->GPU.GPU2D_A.DispCnt >> 16) & 3u) == 1u) &&
+                                                ((nds->GPU.GPU2D_A.DispCnt & 0x108u) == 0x108u);
                         if (battleGpu3d && tu == 0 && wideFrames >= 1 && melonDS::Wide.FrontVitaGL &&
-                            (sceneGpuAllowed(true) || nds->GPU.GPU3D.WideSkippedLastFrame))
+                            (sceneGpuAllowed(true) || (nds->GPU.GPU3D.WideSkippedLastFrame && battle3dOn)))
                             attachLayeredVitaGL(wideImage, -1);
 #endif
                         return;
@@ -11448,8 +11450,10 @@ int main(int argc, char** argv)
                 {
                     scene.wide = true;
 #ifdef __vita__
+                    const bool battle3dOn = (((nds->GPU.GPU2D_A.DispCnt >> 16) & 3u) == 1u) &&
+                                            ((nds->GPU.GPU2D_A.DispCnt & 0x108u) == 0x108u);
                     if (battleGpu3d && tu == 0 && wideFrames >= 1 && melonDS::Wide.FrontVitaGL &&
-                        (sceneGpuAllowed(true) || nds->GPU.GPU3D.WideSkippedLastFrame))
+                        (sceneGpuAllowed(true) || (nds->GPU.GPU3D.WideSkippedLastFrame && battle3dOn)))
                     {
                         attachLayeredVitaGL(wideImage, -1);
                         wideImage.vitaGLShiftedHp = battleWide.CenterHpMaskPtr();

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright 2026 ssrecomp / FullDex / PS Vita port contributors.
+// Modified 2026 for the PS Vita single-screen port.
 // ssrecomp: widescreen, full-resolution rendering of the 3D scene. See GPU3D_Wide.h.
 #include "GPU3D_Wide.h"
 
@@ -2119,7 +2120,7 @@ struct WideAccess
             if (texChanged || palChanged)
                 VitaGLWide::NoteTexChanges(textureDirty.Data, texPalDirty.Data);
             const bool wantDraw = showingInterp || Dirty || NeedReal || texChanged || palChanged ||
-                                  Wide.FrontW != Wide.Width || Wide.FrontH != Wide.Height;
+                                  VitaGLWide::HasDirtyTex() || Wide.FrontW != Wide.Width || Wide.FrontH != Wide.Height;
             if (wantDraw)
             {
                 if (ListHelper::StartVitaGL(gpu, showingInterp, Wide.Width, Wide.Height))

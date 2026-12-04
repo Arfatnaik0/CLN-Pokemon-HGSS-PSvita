@@ -817,6 +817,12 @@ void NoteTexChanges(const u64* texBlocks16, const u64* palBlocks4)
     if (any) g_anyTexDirty = true;
 }
 
+bool HasDirtyTex()
+{
+    std::lock_guard<std::mutex> lock(g_texDirtyMutex);
+    return g_anyTexDirty;
+}
+
 void CaptureRenderRegs(const GPU& gpu, RenderRegs& out)
 {
     const GPU3D& g = gpu.GPU3D;
@@ -2617,6 +2623,9 @@ bool RenderScene(int vx, int vy, int vw, int vh, int outW, int outH, float fadeK
             const GLenum transMaskFunc = sc.wDepth ? GL_GEQUAL : GL_LEQUAL;
             for (const VitaGLBatch& b : sc.batches)
             {
+                // DS hardware ANDs translucent polygon fog bit with destination (GPU3D_Soft.cpp:1563),
+                // so fogged translucent batches never overwrite stencil 0 -> 1.
+                if (b.pixels == 2 && !b.unfogged) continue;
                 const GlTexEntry* texture = bindTex(b.texKey);
                 const bool solid = b.fullAlpha && (b.decal || !texture || texture->allOpaque);
                 const bool binary = solid || (b.fullAlpha && texture && texture->binaryAlpha);
@@ -2656,12 +2665,6 @@ bool RenderScene(int vx, int vy, int vw, int vh, int outW, int outH, float fadeK
             glStencilFunc(GL_EQUAL, 1, 0xFF);
             glStencilOp(GL_KEEP, GL_KEEP, GL_ZERO);
 
-            if (sc.clearFogQuadFirst != ~0u && !keepUnderlyingBg)
-            {
-                if (curDepthFunc != GL_EQUAL) { curDepthFunc = GL_EQUAL; glDepthFunc(GL_EQUAL); }
-                bindProg(g_gl.progFogOnly);
-                glDrawArrays(GL_TRIANGLES, (GLint)sc.clearFogQuadFirst, 6);
-            }
             for (const VitaGLBatch& b : sc.batches)
             {
                 if (b.unfogged) continue;
@@ -2688,6 +2691,14 @@ bool RenderScene(int vx, int vy, int vw, int vh, int outW, int outH, float fadeK
                     glUniform4f(g_gl.locFaRange, sc.alphaRef, 0.967f, 0.0f, 0.0f);
                 }
                 glDrawArrays(GL_TRIANGLES, (GLint)b.first, (GLsizei)b.count);
+            }
+            // Apply rear clear-plane fog after all fogged geometry has cleared its stencil (1 -> 0),
+            // using GL_ALWAYS to avoid W-buffer float precision loss on GL_EQUAL.
+            if (sc.clearFogQuadFirst != ~0u && !keepUnderlyingBg)
+            {
+                if (curDepthFunc != GL_ALWAYS) { curDepthFunc = GL_ALWAYS; glDepthFunc(GL_ALWAYS); }
+                bindProg(g_gl.progFogOnly);
+                glDrawArrays(GL_TRIANGLES, (GLint)sc.clearFogQuadFirst, 6);
             }
         }
     }

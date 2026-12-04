@@ -11610,7 +11610,8 @@ int main(int argc, char** argv)
             static int lastMove = 0;
             static uint32_t lastStripFrame = 0;
             static uint64_t lastMoveListSig = 0;
-            if (!funcWatchOn && !sectionActive("OVY_12"))
+            if (!funcWatchOn && !sectionActive("OVY_12") && !sectionActive("OVY_8") &&
+                !(battleSubmenuLast && battleSubmenuLast + 12 >= rc_current_frame()))
             {
                 lastMove = 0;
                 lastMoveListSig = 0;

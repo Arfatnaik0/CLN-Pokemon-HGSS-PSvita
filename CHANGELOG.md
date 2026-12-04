@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.9.1 (2026-12-04) — Gameplay Stability & Visual Bugfix Release (`PKMNHG001` & `PKMNSS001`)
+
+- **Evolution Crash Fix (`melonDS/src/GPU3D_Wide.cpp`):** Replaced bounded `ListHelper::WakeSema` (`maxCount = 64`) with an idempotent Vita `EventFlag`, eliminating `SCE_KERNEL_ERROR_SEMA_OVF` aborts during evolution/scene transitions.
+- **Dark Cave / Unlit Cave Fog Fix (#1) (`melonDS/src/GPU3D_WideGpu_VitaGL.{h,cpp}`, `frontend/main.cpp`, `melonDS/src/GPU2D_Soft.cpp`):** Added deferred stencil-masked post-process fog (`hasFogClearer`) so unfogged translucent light-circle polygons clear cave fog around the player accurately, plus rear clear-plane fog and windowed `BlendCnt` brightness guards.
+- **Battle Bag & Switch Menu Responsiveness (`runtime/recomp_rt.cpp`, `frontend/main.cpp`):** Marked all overlay fast-cache slots ephemeral so `OVY_8` remains frame-accurate and reduced `"battle-submenu"` enter/exit hysteresis to 1 frame.
+- **Battle Attack Animations & Overworld / Intro 3D Fixes (`frontend/main.cpp`, `melonDS/src/GPU3D*.cpp`):** Prevented 1–2 frame 3D Pokémon dropouts on attack blend/window transitions, fixed Core 0/1 VRAM texture-dirty race (`VitaGLWide::HasDirtyTex()`), restored Pass 1A DS submission order, restricted seam dilation to non-`color0Trans` W-buffer geometry, added DS far-plane culling, and tightened Vita frame pacing (`sceKernelDelayThread` + post-splash `nextTick` reset).
+- **Battle Move Cursor Reset (`frontend/main.cpp`):** Resets the battle move-slot cursor to slot 1 on voluntary/faint/forced Pokémon switches while preserving the cursor after using an item in the Battle Bag.
+
 ## v0.9.0 (2026-12-01) — PS Vita Single-Screen Widescreen Port (`PKMNHG001` & `PKMNSS001`)
 
 - **Dedicated HeartGold & SoulSilver Vita Builds (`PKMNHG001` / `PKMNSS001`):** Independent LiveArea bubbles, saves, configs, and logs under `ux0:data/PKMNHG/` and `ux0:data/PKMNSS/`.

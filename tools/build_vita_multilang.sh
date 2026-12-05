@@ -6,8 +6,8 @@ set -euo pipefail
 export VITASDK="${VITASDK:-/home/arfat00/vitasdk}"
 export PATH="$VITASDK/bin:$PATH"
 
-VERSION="${VITA_RELEASE_VERSION:-v0.9.3}"
-VITA_SFO_VER="${VITA_SFO_VER:-00.93}"
+VERSION="${VITA_RELEASE_VERSION:-v0.9.5}"
+VITA_SFO_VER="${VITA_SFO_VER:-00.95}"
 JOBS="${JOBS:-$(nproc)}"
 
 build_lang_self() {

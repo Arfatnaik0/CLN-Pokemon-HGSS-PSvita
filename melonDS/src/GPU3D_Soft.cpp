@@ -19,6 +19,7 @@
 */
 
 #include "GPU3D_Soft.h"
+#include "GPU3D_Wide.h"
 #include "GPU3D_WideGpu_VitaGL.h"
 #include "SsrThreads.h"
 
@@ -3455,7 +3456,11 @@ void SoftRenderer::RenderFrame(GPU& gpu)
         {
             wideSkip = true;
         }
+#ifdef __vita__
+        else if (rc_wide_replaces_ds3d && (!VitaGLWide::IsEnabled() || Wide.FrontVitaGL) && gpu.GPU3D.RenderNumPolygons > 0)
+#else
         else if (rc_wide_replaces_ds3d && gpu.GPU3D.RenderNumPolygons > 0)
+#endif
         {
             const u16 blendCnt = gpu.GPU2D_A.BlendCnt;
 #ifdef __vita__

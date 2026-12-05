@@ -2122,8 +2122,12 @@ struct WideAccess
             // When DS SoftRenderer is actively rendering 3D (ws=0, e.g. evolution or complex
             // 2D/3D battle blends), skip building an unused VitaGL scene on Core 1/3 so
             // SoftRenderer gets full CPU and pending texture uploads don't pile up.
+            // Clear FrontVitaGL so resuming ws=1 never flashes a stale pre-ws=0 scene.
             if (!gpu.GPU3D.WideSkipDSGeom && !gpu.GPU3D.WideSkippedLastFrame)
+            {
+                Wide.FrontVitaGL = false;
                 return;
+            }
             const bool wantDraw = showingInterp || Dirty || NeedReal || texChanged || palChanged ||
                                   VitaGLWide::HasDirtyTex() || Wide.FrontW != Wide.Width || Wide.FrontH != Wide.Height;
             if (wantDraw)

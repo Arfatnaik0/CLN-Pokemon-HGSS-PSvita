@@ -2344,7 +2344,11 @@ struct Settings : OptionalFeatures
     bool ffLowRes = true;
     int fastSpeed = 4, slowDivisor = 1, rewindMb = 0;
     bool smartFast = false, turboA = false;
+#ifdef __vita__
+    bool fastButtonToggle = true;
+#else
     bool fastButtonToggle = false;
+#endif
     bool fastLock = false; // pause-menu FAST FORWARD, retained for the next launch
     int screenFilter=0;
     bool companionOverlay=false,partyHud=false;
@@ -11010,7 +11014,12 @@ int main(int argc, char** argv)
                 {liveTab=i;liveTabBeforeBattle=-1;}
         }
         companionFingerDown=panelDown;
+#ifdef __vita__
+        const bool vitaFastCombo = ps.btn[PAD_LB] && ps.btn[PAD_RB];
+        const bool fastDown = kbFast || ps.rt > 0.5f || vitaFastCombo;
+#else
         const bool fastDown = kbFast || ps.rt > 0.5f;
+#endif
         if (fastButton.Update(cfg.fastButtonToggle, fastDown, fastInputFocused && !menu.open && !swallowMenuButtons, fastLock))
         {
             cfg.fastLock = fastLock;
@@ -11025,6 +11034,9 @@ int main(int argc, char** argv)
             if (saveEdge) saveQuick();
             if (loadEdge) loadQuick();
             PadState toGame = ps;
+#ifdef __vita__
+            if (vitaFastCombo) { toGame.btn[PAD_LB] = false; toGame.btn[PAD_RB] = false; }
+#endif
             if (cfg.startMenu && ctrlStart) toGame.btn[PAD_START] = touchStart; // (START is the menu's)
             keys |= PadKeys(toGame, cfg.byLabel);
             // Only presses made while the command strip is up count; anything done in the bag or
@@ -11614,11 +11626,12 @@ int main(int argc, char** argv)
             static int lastMove = 0;
             static uint32_t lastStripFrame = 0;
             static uint64_t lastMoveListSig = 0;
-            if (!funcWatchOn && !sectionActive("OVY_12") && !sectionActive("OVY_8") &&
-                !(battleSubmenuLast && battleSubmenuLast + 12 >= rc_current_frame()))
+            static bool pendingMoveSigCheck = false;
+            if (sectionActive("field"))
             {
                 lastMove = 0;
                 lastMoveListSig = 0;
+                pendingMoveSigCheck = false;
             }
             const bool cmd = merged && !strcmp(scene.name, "battle-cmd"), moves = merged && !strcmp(scene.name, "battle-moves");
             if (!paused && (cmd || moves))
@@ -11626,10 +11639,11 @@ int main(int argc, char** argv)
                 // The move list starts on the move chosen last for the active Pokemon in this
                 // battle, and resets to slot 1 on a new battle or whenever the active Pokemon
                 // switches (voluntary POKeMON switch, faint switch, U-turn, Roar, or double slot).
-                if (frame - lastStripFrame > 1800)
+                if (frame - lastStripFrame > 3600)
                 {
                     lastMove = 0;
                     lastMoveListSig = 0;
+                    pendingMoveSigCheck = false;
                 }
                 lastStripFrame = frame;
                 static const int cmdX[4] = { 128, 39, 216, 128 }, cmdY[4] = { 84, 168, 168, 172 };
@@ -11655,23 +11669,6 @@ int main(int argc, char** argv)
                     }
                     return h;
                 };
-                bool checkSel = false;
-                if (stripKind != scene.name)
-                {
-                    stripKind = scene.name;
-                    if (moves)
-                    {
-                        const uint64_t sig = moveListSignature();
-                        if (lastMoveListSig != 0 && sig != lastMoveListSig)
-                            lastMove = 0;
-                        lastMoveListSig = sig;
-                    }
-                    battleSel = moves ? lastMove : 0;
-                    checkSel = moves;
-                    prevStripKeys = keys; // a key still held from before does not count
-                }
-                const uint32_t edge = keys & ~prevStripKeys;
-                prevStripKeys = keys;
                 // Empty move slots are skipped: theirs is a plain grey where a move's name is white.
                 auto usable = [&](int i) {
                     if (cmd) return !battleFightOnly || i == 0;
@@ -11687,7 +11684,35 @@ int main(int argc, char** argv)
                         }
                     return false;
                 };
-                if (checkSel && !usable(battleSel)) battleSel = 0;
+                bool checkSel = false;
+                if (stripKind != scene.name)
+                {
+                    stripKind = scene.name;
+                    pendingMoveSigCheck = moves;
+                    battleSel = moves ? lastMove : 0;
+                    checkSel = moves;
+                    prevStripKeys = keys; // a key still held from before does not count
+                }
+                if (moves && pendingMoveSigCheck && usable(0))
+                {
+                    // Wait until the move names are actually drawn (not fading/sliding in)
+                    // before hashing the move list to detect a Pokemon switch.
+                    const uint64_t sig = moveListSignature();
+                    if (lastMoveListSig != 0 && sig != lastMoveListSig)
+                    {
+                        lastMove = 0;
+                        battleSel = 0;
+                    }
+                    else
+                    {
+                        battleSel = usable(lastMove) ? lastMove : 0;
+                    }
+                    lastMoveListSig = sig;
+                    pendingMoveSigCheck = false;
+                }
+                const uint32_t edge = keys & ~prevStripKeys;
+                prevStripKeys = keys;
+                if (checkSel && usable(0) && !usable(battleSel)) battleSel = 0;
                 if (singleView())
                 {
                     // (The single-screen build's strip: one row.)

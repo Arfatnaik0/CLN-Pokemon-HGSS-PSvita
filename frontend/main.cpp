@@ -2344,7 +2344,11 @@ struct Settings : OptionalFeatures
     bool ffLowRes = true;
     int fastSpeed = 4, slowDivisor = 1, rewindMb = 0;
     bool smartFast = false, turboA = false;
+#ifdef __vita__
+    bool fastButtonToggle = true;
+#else
     bool fastButtonToggle = false;
+#endif
     bool fastLock = false; // pause-menu FAST FORWARD, retained for the next launch
     int screenFilter=0;
     bool companionOverlay=false,partyHud=false;
@@ -11010,7 +11014,12 @@ int main(int argc, char** argv)
                 {liveTab=i;liveTabBeforeBattle=-1;}
         }
         companionFingerDown=panelDown;
+#ifdef __vita__
+        const bool vitaFastCombo = ps.btn[PAD_LB] && ps.btn[PAD_RB];
+        const bool fastDown = kbFast || ps.rt > 0.5f || vitaFastCombo;
+#else
         const bool fastDown = kbFast || ps.rt > 0.5f;
+#endif
         if (fastButton.Update(cfg.fastButtonToggle, fastDown, fastInputFocused && !menu.open && !swallowMenuButtons, fastLock))
         {
             cfg.fastLock = fastLock;
@@ -11025,6 +11034,9 @@ int main(int argc, char** argv)
             if (saveEdge) saveQuick();
             if (loadEdge) loadQuick();
             PadState toGame = ps;
+#ifdef __vita__
+            if (vitaFastCombo) { toGame.btn[PAD_LB] = false; toGame.btn[PAD_RB] = false; }
+#endif
             if (cfg.startMenu && ctrlStart) toGame.btn[PAD_START] = touchStart; // (START is the menu's)
             keys |= PadKeys(toGame, cfg.byLabel);
             // Only presses made while the command strip is up count; anything done in the bag or
@@ -11611,27 +11623,38 @@ int main(int argc, char** argv)
             static std::string stripKind;
             static uint32_t prevStripKeys = 0;
             static int stripTouch = 0, stripTouchX = 0, stripTouchY = 0;
-            static int lastMove = 0;
-            static uint32_t lastStripFrame = 0;
-            static uint64_t lastMoveListSig = 0;
-            if (!funcWatchOn && !sectionActive("OVY_12") && !sectionActive("OVY_8") &&
-                !(battleSubmenuLast && battleSubmenuLast + 12 >= rc_current_frame()))
+            struct MoveCursorMemory
             {
-                lastMove = 0;
-                lastMoveListSig = 0;
-            }
+                int lastMove = 0;
+                uint32_t lastStripFrame = 0;
+                uint64_t lastMoveListSig = 0;
+                uint64_t candidateSig = 0;
+                int stableSigFrames = 0;
+                bool pendingSigCheck = false;
+                bool userMoved = false;
+
+                void reset()
+                {
+                    lastMove = 0;
+                    lastMoveListSig = 0;
+                    candidateSig = 0;
+                    stableSigFrames = 0;
+                    pendingSigCheck = false;
+                    userMoved = false;
+                }
+            };
+            static MoveCursorMemory moveMem;
+            if (sectionActive("field"))
+                moveMem.reset();
             const bool cmd = merged && !strcmp(scene.name, "battle-cmd"), moves = merged && !strcmp(scene.name, "battle-moves");
             if (!paused && (cmd || moves))
             {
                 // The move list starts on the move chosen last for the active Pokemon in this
                 // battle, and resets to slot 1 on a new battle or whenever the active Pokemon
                 // switches (voluntary POKeMON switch, faint switch, U-turn, Roar, or double slot).
-                if (frame - lastStripFrame > 1800)
-                {
-                    lastMove = 0;
-                    lastMoveListSig = 0;
-                }
-                lastStripFrame = frame;
+                if (frame - moveMem.lastStripFrame > 3600)
+                    moveMem.reset();
+                moveMem.lastStripFrame = frame;
                 static const int cmdX[4] = { 128, 39, 216, 128 }, cmdY[4] = { 84, 168, 168, 172 };
                 static const int movX[4] = { 64, 192, 64, 192 }, movY[4] = { 52, 52, 116, 116 };
                 const u32* screenImagesPrev = nds->GPU.Framebuffer[nds->GPU.FrontBuffer][1].get();
@@ -11655,23 +11678,6 @@ int main(int argc, char** argv)
                     }
                     return h;
                 };
-                bool checkSel = false;
-                if (stripKind != scene.name)
-                {
-                    stripKind = scene.name;
-                    if (moves)
-                    {
-                        const uint64_t sig = moveListSignature();
-                        if (lastMoveListSig != 0 && sig != lastMoveListSig)
-                            lastMove = 0;
-                        lastMoveListSig = sig;
-                    }
-                    battleSel = moves ? lastMove : 0;
-                    checkSel = moves;
-                    prevStripKeys = keys; // a key still held from before does not count
-                }
-                const uint32_t edge = keys & ~prevStripKeys;
-                prevStripKeys = keys;
                 // Empty move slots are skipped: theirs is a plain grey where a move's name is white.
                 auto usable = [&](int i) {
                     if (cmd) return !battleFightOnly || i == 0;
@@ -11687,14 +11693,60 @@ int main(int argc, char** argv)
                         }
                     return false;
                 };
-                if (checkSel && !usable(battleSel)) battleSel = 0;
+                bool checkSel = false;
+                if (stripKind != scene.name)
+                {
+                    stripKind = scene.name;
+                    moveMem.pendingSigCheck = moves;
+                    moveMem.candidateSig = 0;
+                    moveMem.stableSigFrames = 0;
+                    moveMem.userMoved = false;
+                    battleSel = moves ? moveMem.lastMove : 0;
+                    checkSel = moves;
+                    prevStripKeys = keys; // a key still held from before does not count
+                }
+                if (moves && moveMem.pendingSigCheck && usable(0))
+                {
+                    // Wait until the move names finish fading/sliding in (3 identical frames)
+                    // before hashing the move list to detect a Pokemon switch.
+                    const uint64_t sig = moveListSignature();
+                    if (sig == moveMem.candidateSig)
+                        moveMem.stableSigFrames++;
+                    else
+                    {
+                        moveMem.candidateSig = sig;
+                        moveMem.stableSigFrames = 1;
+                    }
+                    if (moveMem.stableSigFrames >= 3)
+                    {
+                        if (moveMem.lastMoveListSig != 0 && sig != moveMem.lastMoveListSig)
+                        {
+                            moveMem.lastMove = 0;
+                            if (!moveMem.userMoved) battleSel = 0;
+                        }
+                        else if (!moveMem.userMoved)
+                        {
+                            battleSel = usable(moveMem.lastMove) ? moveMem.lastMove : 0;
+                        }
+                        moveMem.lastMoveListSig = sig;
+                        moveMem.pendingSigCheck = false;
+                    }
+                }
+                const uint32_t edge = keys & ~prevStripKeys;
+                prevStripKeys = keys;
+                if (checkSel && !moveMem.pendingSigCheck && usable(0) && !usable(battleSel)) battleSel = 0;
                 if (singleView())
                 {
                     // (The single-screen build's strip: one row.)
                     for (int dir : { (edge & (1 << KEY_RIGHT)) ? 1 : 0, (edge & (1 << KEY_LEFT)) ? -1 : 0 })
                         if (dir)
                             for (int i = battleSel + dir; i >= 0 && i < 4; i += dir)
-                                if (usable(i)) { battleSel = i; break; }
+                                if (usable(i))
+                                {
+                                    battleSel = i;
+                                    if (moves) moveMem.userMoved = true;
+                                    break;
+                                }
                 }
                 else
                 {
@@ -11708,7 +11760,11 @@ int main(int argc, char** argv)
                         if (edge & (1 << keyOf[k]))
                         {
                             const int to = (cmd ? cmdTo : movTo)[battleSel][k];
-                            if (usable(to)) battleSel = to;
+                            if (usable(to))
+                            {
+                                if (moves && to != battleSel) moveMem.userMoved = true;
+                                battleSel = to;
+                            }
                         }
                 }
                 if (cmd)
@@ -11719,15 +11775,15 @@ int main(int argc, char** argv)
                     if (edge & (1 << KEY_DOWN)) stripNav += 'D';
                 }
                 if (opt.logSections && edge) fprintf(stderr, "[strip] frame %u: keys %03x, chosen %d\n", frame, edge, battleSel);
-                if (edge & (1 << KEY_A))
+                if ((edge & (1 << KEY_A)) && !(moves && moveMem.pendingSigCheck && !moveMem.userMoved))
                 {
                     stripTouch = 4;
                     // The chosen button is the one outlined: battleSel, except on the command
                     // strip of the single-screen build, which has its own cursor (stripSel).
                     // (Taking stripSel for the panel too pressed FIGHT whatever was chosen.)
                     const int pick = cmd && singleView() ? stripSel : battleSel;
-                    if (moves) lastMove = battleSel;
-                    else if (cmd && pick == 2) { lastMove = 0; lastMoveListSig = 0; }
+                    if (moves) moveMem.lastMove = battleSel;
+                    else if (cmd && pick == 2) moveMem.reset();
                     stripTouchX = cmd ? cmdX[pick] : movX[pick];
                     stripTouchY = cmd ? cmdY[pick] : movY[pick];
                 }
@@ -12725,12 +12781,13 @@ int main(int argc, char** argv)
                 melonDS::Wide.FrontVitaGL && topUnit == 0;
             const bool bagReplacesNow = bagGpu3d && sceneGpuAllowed(true) && wideFrames >= 1 &&
                 melonDS::Wide.FrontVitaGL && engAVisible;
-            // Pre-arm VitaGL replacement immediately on known 3D VitaGL scenes (Title / Field / Battle)
+            // Pre-arm VitaGL replacement immediately on known 3D VitaGL scenes (Title / Field / Battle / Bag)
             // even on Frame 0 before wideFrames >= 1 latches, eliminating the 1-2 frame CPU SoftRenderer
-            // wakeup spike (126.8 ms Intro->Title transition in SS #5).
+            // wakeup spike (126.8 ms Intro->Title transition in SS #5) and cold Bag entry stalls.
             const bool preArmVitaGl = vitaGlActive && show3D &&
                 ((!scene.edgeFill && (fieldWideLayout || (sceneGpu3d && sceneGpuAllowed(false) && engAVisible))) ||
-                 (battleGpu3d && sceneGpuAllowed(true) && topUnit == 0));
+                 (battleGpu3d && sceneGpuAllowed(true) && topUnit == 0) ||
+                 (bagGpu3d && sceneGpuAllowed(true) && engAVisible));
             const bool softKeepWide = !opt.headless && !opt.lockstep && merged && !singleView() &&
                 !menu.open && !appBottomNow && std::strncmp(scene.name, "battle", 6) != 0 && !scene.edgeFill && !bagGpu3d;
             if (wideReplacesNow || sceneReplacesNow || battleReplacesNow || bagReplacesNow || preArmVitaGl)

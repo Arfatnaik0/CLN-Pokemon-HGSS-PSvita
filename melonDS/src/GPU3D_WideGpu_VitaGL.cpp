@@ -145,6 +145,21 @@ bool g_anyTexDirty = true;
 bool g_hintAllFullViewport = false;
 bool g_hintAnyExtended = true;
 
+CpuTexMeta* FindCpuTex(u64 key) noexcept
+{
+    u32 idx = HashTexKey(key) & kCpuTexMask;
+    for (u32 step = 0; step < kCpuTexCap; step++)
+    {
+        CpuTexMeta& e = g_cpuTexTable[idx];
+        if (!e.occupied)
+            return nullptr;
+        if (e.key == key)
+            return &e;
+        idx = (idx + 1u) & kCpuTexMask;
+    }
+    return nullptr;
+}
+
 CpuTexMeta* FindOrInsertCpuTex(u64 key) noexcept
 {
     u32 idx = HashTexKey(key) & kCpuTexMask;
@@ -777,6 +792,81 @@ void UploadPendingTextures(const std::vector<PendingTexUpload>& uploads, const s
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, WrapModeGL(up.wrapS));
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, WrapModeGL(up.wrapT));
             glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, up.w, up.h, 0, GL_RGBA, GL_UNSIGNED_BYTE, up.rgba.data());
+        }
+    }
+}
+void MergePendingUploads(std::vector<u64>& newEvicts, std::vector<PendingTexUpload>& newUploads)
+{
+    if (newEvicts.empty() && newUploads.empty())
+        return;
+    std::lock_guard<std::mutex> ulock(g_uploadMutex);
+    bool overflowEvicts = false;
+    for (u64 k : newEvicts)
+    {
+        if (g_pendingEvictKeys.size() < 512u)
+            g_pendingEvictKeys.push_back(k);
+        else
+        {
+            overflowEvicts = true;
+            break;
+        }
+    }
+    if (overflowEvicts)
+    {
+        // Eviction queue overflowed while RenderScene() was idle: request a full GL texture
+        // cache clear on resume so dropped evict keys can never leak GLuints in g_gl.texCache.
+        g_pendingEvictKeys.clear();
+        g_pendingClearGlCache = true;
+        for (u32 i = 0; i < kCpuTexCap; i++)
+        {
+            if (g_cpuTexTable[i].occupied)
+                g_cpuTexTable[i].valid = false;
+        }
+    }
+    // Move replaced entries to the back so g_pendingUploads stays oldest->newest and the
+    // current frame's textures are never evicted ahead of stale queued frames.
+    const size_t curFrameCount = newUploads.size();
+    for (auto& up : newUploads)
+    {
+        for (auto it = g_pendingUploads.begin(); it != g_pendingUploads.end(); ++it)
+        {
+            if (it->key == up.key)
+            {
+                g_pendingUploads.erase(it);
+                break;
+            }
+        }
+        g_pendingUploads.push_back(std::move(up));
+    }
+    // Bound queued RGBA texture uploads so scenes where RenderScene() is skipped
+    // (e.g. ws=0 DS SoftRenderer fallback during evolution or cutscenes) can never
+    // accumulate unbounded uploads and exhaust the Vita's Newlib heap (std::bad_alloc).
+    constexpr size_t kMaxPendingUploadCount = 64u;
+    constexpr size_t kMaxPendingUploadBytes = 4u * 1024u * 1024u;
+    size_t totalBytes = 0;
+    for (const auto& up : g_pendingUploads)
+        totalBytes += up.rgba.size() * sizeof(u32);
+    const size_t oldFloor = g_pendingUploads.size() > curFrameCount ? (g_pendingUploads.size() - curFrameCount) : 0u;
+    size_t drop = 0;
+    while ((drop < oldFloor && (g_pendingUploads.size() - drop) > kMaxPendingUploadCount) ||
+           (totalBytes > kMaxPendingUploadBytes && (g_pendingUploads.size() - drop) > 1u))
+    {
+        const auto& stale = g_pendingUploads[drop];
+        totalBytes -= stale.rgba.size() * sizeof(u32);
+        // Mark CPU meta invalid so the texture is cleanly re-decoded when RenderScene resumes.
+        if (CpuTexMeta* e = FindCpuTex(stale.key))
+            e->valid = false;
+        drop++;
+    }
+    if (drop > 0)
+        g_pendingUploads.erase(g_pendingUploads.begin(), g_pendingUploads.begin() + (ptrdiff_t)drop);
+    if (overflowEvicts)
+    {
+        // Surviving queued uploads will be uploaded right after the GL cache clear.
+        for (const auto& up : g_pendingUploads)
+        {
+            if (CpuTexMeta* e = FindCpuTex(up.key))
+                e->valid = true;
         }
     }
 }
@@ -1443,12 +1533,7 @@ bool BuildSceneRegs(const RenderRegs& g, Polygon* const* list, u32 count, int W,
         sc.verts.push_back(q[0]); sc.verts.push_back(q[2]); sc.verts.push_back(q[3]);
     }
 
-    if (!newEvicts.empty() || !newUploads.empty())
-    {
-        std::lock_guard<std::mutex> ulock(g_uploadMutex);
-        for (u64 k : newEvicts) g_pendingEvictKeys.push_back(k);
-        for (auto& up : newUploads) g_pendingUploads.push_back(std::move(up));
-    }
+    MergePendingUploads(newEvicts, newUploads);
 
     {
         std::lock_guard<std::mutex> lock(g_sceneMutex);
@@ -2286,12 +2371,7 @@ bool BuildSceneFromRaw(const RenderRegs& g,
         sc.verts.push_back(q[0]); sc.verts.push_back(q[2]); sc.verts.push_back(q[3]);
     }
 
-    if (!newEvicts.empty() || !newUploads.empty())
-    {
-        std::lock_guard<std::mutex> ulock(g_uploadMutex);
-        for (u64 k : newEvicts) g_pendingEvictKeys.push_back(k);
-        for (auto& up : newUploads) g_pendingUploads.push_back(std::move(up));
-    }
+    MergePendingUploads(newEvicts, newUploads);
 
     {
         std::lock_guard<std::mutex> lock(g_sceneMutex);

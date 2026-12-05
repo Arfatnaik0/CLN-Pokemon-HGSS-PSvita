@@ -265,7 +265,7 @@ bool Start(int& argc, char**& argv)
 #ifndef VITA_LANG_STR
 #define VITA_LANG_STR "EN"
 #endif
-    fprintf(stderr, "[vita] build=vita-perf-pass-39 (v0.9.2 lang=%s) requestedARM=%dMHz result=0x%08x\n",
+    fprintf(stderr, "[vita] build=vita-perf-pass-40 (v0.9.3 lang=%s) requestedARM=%dMHz result=0x%08x\n",
             VITA_LANG_STR, VITA_CPU_MHZ, (unsigned)clockResult);
 
     // Move main thread off Core 0 BEFORE SDL_Init / audio / splash so child OS threads inherit Core 2,

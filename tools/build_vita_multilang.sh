@@ -6,8 +6,8 @@ set -euo pipefail
 export VITASDK="${VITASDK:-/home/arfat00/vitasdk}"
 export PATH="$VITASDK/bin:$PATH"
 
-VERSION="${VITA_RELEASE_VERSION:-v0.9.2}"
-VITA_SFO_VER="${VITA_SFO_VER:-00.92}"
+VERSION="${VITA_RELEASE_VERSION:-v0.9.3}"
+VITA_SFO_VER="${VITA_SFO_VER:-00.93}"
 JOBS="${JOBS:-$(nproc)}"
 
 build_lang_self() {
@@ -46,7 +46,7 @@ build_lang_self() {
 
   if [[ ! -f "${gen_dir}/apps_table.cpp" ]]; then
     echo "[multilang] Running apps.py -> ${gen_dir}/apps_table.cpp"
-    python3 tools/apps.py --layout "${layout}" --out "${gen_dir}/apps_table.cpp"
+    python3 tools/apps.py --layout "${layout}" "${gen_dir}"
   fi
 
   if [[ ! -f "${arm7_dir}/sources_arm7.cmake" ]]; then
@@ -67,6 +67,9 @@ build_lang_self() {
   ninja -C "${build_dir}" -j"${JOBS}" eboot.bin
 
   local elf="${build_dir}/pokeheartgold_vita"
+  if [[ "$game" == "SS" ]]; then
+    elf="${build_dir}/pokesoulsilver_vita"
+  fi
   local veneers
   veneers=$(arm-vita-eabi-nm "${elf}" | grep __veneer | grep -E "rc_asm|rc_s[0-9]|rc_vita|rc_hle|rc_dr|rc_dw|rc_ldm|rc_stm|rc_chain" | wc -l || true)
   echo "[multilang] ${game}_${lang}: ELF size & HOT_VENEERS=${veneers}"
@@ -94,7 +97,7 @@ package_vpk() {
   if [[ "$game" == "HG" ]]; then
     titleid="PKMNHG001"
     appname="Pokemon HeartGold"
-    scesys="vita/sce_sys_hg"
+    scesys="vita/sce_sys"
     vpk_out="vpk/Pokemon-HeartGold-${VERSION}.vpk"
   else
     titleid="PKMNSS001"

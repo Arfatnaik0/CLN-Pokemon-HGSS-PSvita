@@ -80,11 +80,27 @@ def main():
             if s1 > s0:
                 new_ranges.append([s0, s1, thumb])
 
-        new_named = []
-        for a in sec.get("named", []):
-            sa = shifted(profile, name, a)
-            if sec_base <= sa < sec_end:
-                new_named.append(sa)
+        # Sort and merge/trim any overlaps caused by piecewise regional shift boundaries
+        new_ranges.sort(key=lambda r: (r[0], r[1]))
+        merged_ranges = []
+        for s0, s1, thumb in new_ranges:
+            if merged_ranges and s0 < merged_ranges[-1][1]:
+                if merged_ranges[-1][2] == thumb:
+                    if s1 > merged_ranges[-1][1]:
+                        merged_ranges[-1][1] = s1
+                    continue
+                else:
+                    s0 = merged_ranges[-1][1]
+                    if s0 >= s1:
+                        continue
+            merged_ranges.append([s0, s1, thumb])
+        new_ranges = merged_ranges
+
+        new_named = sorted(set(
+            sa for a in sec.get("named", [])
+            for sa in (shifted(profile, name, a),)
+            if sec_base <= sa < sec_end
+        ))
 
         out_sections.append({
             "name": name,

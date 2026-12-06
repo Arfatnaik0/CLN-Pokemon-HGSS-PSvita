@@ -87,7 +87,7 @@ build_launcher() {
   arm-vita-eabi-gcc -O2 -Wall -Wextra "-DVITA_GAME_${game}=1" vita/vita_launcher.c \
     -o "build-vita-launcher/launcher_${gl}.elf" -lSceAppMgr_stub
   vita-elf-create "build-vita-launcher/launcher_${gl}.elf" "build-vita-launcher/launcher_${gl}.velf"
-  vita-make-fself -a 0x2800000000000001 "build-vita-launcher/launcher_${gl}.velf" "build-vita-launcher/eboot_${gl}.bin"
+  vita-make-fself -c "build-vita-launcher/launcher_${gl}.velf" "build-vita-launcher/eboot_${gl}.bin"
 }
 
 package_vpk() {

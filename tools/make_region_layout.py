@@ -13,10 +13,10 @@ import argparse
 import hashlib
 import json
 import os
+import struct
 import sys
 
 TOOLS = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, os.path.join(TOOLS, "regions"))
 sys.path.insert(0, TOOLS)
 import recomp
 from ndsrom import read_rom
@@ -36,6 +36,7 @@ def main():
     ap.add_argument("--base", required=True, help="Canonical layout JSON (e.g. layouts/soulsilver-us.json)")
     ap.add_argument("--profile", required=True, help="Regional shift profile JSON (tools/soulsilver/*.json)")
     ap.add_argument("--rom", required=True, help="Target regional .nds ROM")
+    ap.add_argument("--base-rom", default=None, help="Optional base .nds ROM to verify/snap app & focus opcodes")
     ap.add_argument("--out", required=True, help="Output layout JSON path")
     args = ap.parse_args()
 
@@ -46,9 +47,20 @@ def main():
         rom_bytes = f.read()
     rom_sha1 = hashlib.sha1(rom_bytes).hexdigest()
 
-    # Load decompressed main + ITCM + overlays via recomp.py's own ROM loader so sha1/size match 100%.
-    rom_sections = recomp.load_rom_sections(args.rom) if hasattr(recomp, "load_rom_sections") else None
     main_info, overlays = read_rom(args.rom)
+    base_sec_map = None
+    if args.base_rom:
+        b_main, b_ovs = read_rom(args.base_rom)
+        base_sec_map = {}
+        for bsec in base_layout["sections"]:
+            bsrc = bsec["source"]
+            if bsrc == "main":
+                base_sec_map[bsec["name"]] = (bsec["base"], b_main)
+            elif bsrc == "itcm":
+                base_sec_map[bsec["name"]] = (bsec["base"], recomp.autoload_image(b_main, bsec["base"]))
+            else:
+                base_sec_map[bsec["name"]] = b_ovs[int(bsrc)]
+    target_sec_map = {}
 
     out_sections = []
     for sec in base_layout["sections"]:
@@ -111,24 +123,48 @@ def main():
             "ranges": new_ranges,
             "named": new_named,
         })
+        if sec_bytes is not None:
+            target_sec_map[name] = (sec_base, sec_bytes)
+
+    def verify_or_snap(label, sec_name, base_addr, cand_addr):
+        if not cand_addr or not base_addr or not base_sec_map or sec_name not in base_sec_map or sec_name not in target_sec_map:
+            return cand_addr
+        b_base, b_img = base_sec_map[sec_name]
+        t_base, t_img = target_sec_map[sec_name]
+        b_off = (base_addr & ~1) - b_base
+        t_off = (cand_addr & ~1) - t_base
+        if b_off < 0 or b_off + 4 > len(b_img) or t_off < 0 or t_off + 4 > len(t_img):
+            return cand_addr
+        bw = struct.unpack_from("<I", b_img, b_off)[0]
+        tw = struct.unpack_from("<I", t_img, t_off)[0]
+        if bw == tw:
+            return cand_addr
+        thumb_bit = cand_addr & 1
+        for delta in (4, -4, 2, -2, 8, -8, 12, -12, 16, -16):
+            no = t_off + delta
+            if 0 <= no and no + 4 <= len(t_img) and struct.unpack_from("<I", t_img, no)[0] == bw:
+                snapped = (t_base + no) | thumb_bit
+                print(f"[make_region_layout] snapped {label} ({sec_name}): {cand_addr:#x} -> {snapped:#x} (delta={delta:+d})")
+                return snapped
+        raise SystemExit(f"Opcode mismatch for {label} ({sec_name}) at {cand_addr:#x}: expected {bw:#010x}, got {tw:#010x}")
 
     out_apps = []
     for app in base_layout.get("apps", []):
-        # [name, initSec, initAddr, mainAddr, mainSec, exitAddr, exitSec]
-        aname, s_init, a_init, a_main, s_main, a_exit, s_exit = app
+        # [name, execSec, execAddr, initAddr, initSec, exitAddr, exitSec]
+        aname, s_exec, a_exec, a_init, s_init, a_exit, s_exit = app
         out_apps.append([
             aname,
+            s_exec,
+            verify_or_snap(f"{aname}.exec", s_exec, a_exec, shifted(profile, s_exec, a_exec)),
+            verify_or_snap(f"{aname}.init", s_init, a_init, shifted(profile, s_init, a_init)),
             s_init,
-            shifted(profile, s_init, a_init),
-            shifted(profile, s_main, a_main),
-            s_main,
-            shifted(profile, s_exit, a_exit),
+            verify_or_snap(f"{aname}.exit", s_exit, a_exit, shifted(profile, s_exit, a_exit)),
             s_exit,
         ])
 
     out_focus = []
     for fname, fsec, faddr in base_layout.get("focus", []):
-        out_focus.append([fname, fsec, shifted(profile, fsec, faddr)])
+        out_focus.append([fname, fsec, verify_or_snap(f"focus.{fname}", fsec, faddr, shifted(profile, fsec, faddr))])
 
     out = {
         "game": profile.get("game", base_layout["game"]),

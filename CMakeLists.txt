@@ -14,11 +14,12 @@ if(NOT VITA_GAME MATCHES "^(HG|SS)$")
   message(FATAL_ERROR "VITA_GAME must be HG or SS (got '${VITA_GAME}')")
 endif()
 
-set(VITA_LANG "EN" CACHE STRING "Target language: EN, ES, FR, IT, DE")
-set_property(CACHE VITA_LANG PROPERTY STRINGS EN ES FR IT DE)
+set(VITA_LANG "EN" CACHE STRING "Target language: EN, ES, FR")
+set_property(CACHE VITA_LANG PROPERTY STRINGS EN ES FR)
 string(TOLOWER "${VITA_LANG}" _vita_lang_lc)
 set(VITA_MAIN_SHIFT "0" CACHE STRING "ARM9 main SDK address delta vs EN")
 set(VITA_FIELD_SHIFT "0" CACHE STRING "ARM9 field overlay address delta vs EN")
+set(VITA_BSS_SHIFT "${VITA_FIELD_SHIFT}" CACHE STRING "ARM9 MainRAM BSS/global address delta vs EN")
 option(VITA_BUILD_SELF_ONLY "Build only the game .self (skip VPK packaging for multi-language bundling)" OFF)
 
 if(VITA_GAME STREQUAL "SS")
@@ -54,6 +55,7 @@ endif()
 add_compile_definitions(
   VITA_MAIN_SHIFT=${VITA_MAIN_SHIFT}
   VITA_FIELD_SHIFT=${VITA_FIELD_SHIFT}
+  VITA_BSS_SHIFT=${VITA_BSS_SHIFT}
   VITA_LANG_STR="${VITA_LANG}"
 )
 
@@ -70,7 +72,7 @@ set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-set(VITA_VERSION  "01.00")
+set(VITA_VERSION "00.95" CACHE STRING "Vita PARAM.SFO APP_VER")
 set(VITA_CPU_MHZ "444" CACHE STRING "Vita CPU clock in MHz")
 set_property(CACHE VITA_CPU_MHZ PROPERTY STRINGS 333 444)
 if(NOT VITA_CPU_MHZ MATCHES "^(333|444)$")

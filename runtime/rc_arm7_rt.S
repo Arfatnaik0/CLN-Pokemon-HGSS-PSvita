@@ -168,10 +168,26 @@
 #ifndef VITA_MAIN_SHIFT
 #define VITA_MAIN_SHIFT 0
 #endif
+#ifndef VITA_FIELD_SHIFT
+#define VITA_FIELD_SHIFT 0
+#endif
+#ifndef VITA_BSS_SHIFT
+#define VITA_BSS_SHIFT VITA_FIELD_SHIFT
+#endif
 
     .macro asm_mov_main_pc reg, addr
-    movw    \reg, #((\addr + VITA_MAIN_SHIFT) & 0xFFFF)
-    movt    \reg, #(((\addr + VITA_MAIN_SHIFT) >> 16) & 0xFFFF)
+    movw    \reg, #((\addr + (VITA_MAIN_SHIFT)) & 0xFFFF)
+    movt    \reg, #(((\addr + (VITA_MAIN_SHIFT)) >> 16) & 0xFFFF)
+    .endm
+
+    .macro asm_mov_bss reg, addr
+    movw    \reg, #((\addr + (VITA_BSS_SHIFT)) & 0xFFFF)
+    movt    \reg, #(((\addr + (VITA_BSS_SHIFT)) >> 16) & 0xFFFF)
+    .endm
+
+    .macro asm_mov_field_pc reg, addr
+    movw    \reg, #((\addr + (VITA_FIELD_SHIFT)) & 0xFFFF)
+    movt    \reg, #(((\addr + (VITA_FIELD_SHIFT)) >> 16) & 0xFFFF)
     .endm
 
     .macro asm_hle_check_stop_exit addr
@@ -1829,9 +1845,8 @@ rc_asm_hle_MI_CpuCopy8:
     .align 2
 rc_asm_hle_NNS_G3dGeBufferData_N:
     asm_hle_check_stop_exit 0x020C2528
-    movw    r11, #0xD404
-    movt    r11, #0x001D
-    add     r11, r10, r11           @ MainRAM + 0x1DD404 (NNS_G3dGeBuffer globals)
+    asm_mov_bss r11, 0x001DD404
+    add     r11, r10, r11           @ MainRAM + 0x1DD404 + VITA_BSS_SHIFT (NNS_G3dGeBuffer globals)
     ldr     r12, [r11, #0]          @ bufPtr
     ldr     r11, [r11, #4]          @ flag
     orr     r12, r12, #0
@@ -2165,9 +2180,8 @@ rc_asm_hle_OS_IrqHandler_ThreadSwitch:
     ldr     r11, [r12, #0x60]
     cmp     r11, #0
     bne     .L_irqts_fb
-    @ Check *(u16*)(MainRAM + 0x1E16A0) == 0 (no pending reschedule)
-    movw    r11, #0x16A0
-    movt    r11, #0x001E
+    @ Check *(u16*)(MainRAM + 0x1E16A0 + VITA_BSS_SHIFT) == 0 (no pending reschedule)
+    asm_mov_bss r11, 0x001E16A0
     ldrh    r11, [r10, r11]
     cmp     r11, #0
     bne     .L_irqts_fb
@@ -2185,8 +2199,7 @@ rc_asm_hle_OS_IrqHandler_ThreadSwitch:
     mov     r1, #0
     mov     r2, #1
     mov     r3, #0
-    movw    r11, #0x16A0
-    movt    r11, #0x021E
+    asm_mov_bss r11, 0x021E16A0
     str     r11, [r9, #OFF_R12]
     sub     r8, r8, #16
     cmp     r12, r12                @ NZCV = 0x60000000 (SetCPSR_CMP_Eq, 1 cycle!)
@@ -2779,7 +2792,7 @@ rc_asm_hle_OS_SetIrqFunction:
     bxle    lr
     movw    r12, #:lower16:rc_ram_page_active
     movt    r12, #:upper16:rc_ram_page_active
-    ldrb    r11, [r12, #0x1E1]
+    ldrb    r11, [r12, #((0x001E1618 + (VITA_BSS_SHIFT)) >> 12)]
     cmp     r11, #0
     bxne    lr
     push    {r4-r7, r11, lr}        @ 24B, 8B aligned
@@ -2788,9 +2801,8 @@ rc_asm_hle_OS_SetIrqFunction:
     and     r4, r0, r4              @ mask & 0x3FFFFF
     add     r5, r9, #0x8100
     ldr     r5, [r5, #0x24]         @ DTCM ptr (0x027E0000)
-    movw    r6, #0x1618
-    movt    r6, #0x001E
-    add     r6, r10, r6             @ MainRAM + 0x1E1618 (OSi_IrqCallbackInfo)
+    asm_mov_bss r6, 0x001E1618
+    add     r6, r10, r6             @ MainRAM + 0x1E1618 + VITA_BSS_SHIFT (OSi_IrqCallbackInfo)
     mov     r2, #1
     mov     r3, #0
 .L_sif_lp:
@@ -2845,8 +2857,7 @@ rc_asm_hle_OS_GetIrqFunction:
     add     r11, r12, #1            @ bits 3..6 -> idx = bit + 1
 .L_gif_cb:
     add     r11, r11, r11, lsl #1   @ idx * 3
-    movw    r12, #0x1618
-    movt    r12, #0x001E
+    asm_mov_bss r12, 0x001E1618
     add     r12, r10, r12
     ldr     r0, [r12, r11, lsl #2]
     sub     r8, r8, #40
@@ -2881,9 +2892,8 @@ rc_asm_hle_GXi_DmaCopy32Async_ISR:
     ldr     r11, [r11]
     tst     r11, #1
     bxeq    lr
-    movw    r11, #0x1A20
-    movt    r11, #0x001E
-    add     r11, r10, r11           @ MainRAM + 0x1E1A20 (GXi_DmaCopy32Async state)
+    asm_mov_bss r11, 0x001E1A20
+    add     r11, r10, r11           @ MainRAM + 0x1E1A20 + VITA_BSS_SHIFT (GXi_DmaCopy32Async state)
     ldr     r12, [r11, #12]         @ rem
     cmp     r12, #472
     bxls    lr                      @ <= 472 bytes: run final chunk normally
@@ -2965,8 +2975,7 @@ rc_asm_hle_MI_SendGXCommandAsync:
     orr     r11, r1, r2
     tst     r11, #3
     bxne    lr
-    movw    r11, #0x1A20
-    movt    r11, #0x001E
+    asm_mov_bss r11, 0x001E1A20
     ldr     r12, [r10, r11]         @ g[0] = GXi_DmaCopy32Async busy flag
     cmp     r12, #0
     bxne    lr
@@ -3164,8 +3173,7 @@ rc_asm_hle_OS_SaveContext:
     asm_spill_state
     mov     r1, r0                  @ ctxAddr
     mov     r0, r9                  @ cpu
-    movw    r2, #0x2320
-    movt    r2, #0x020D             @ resumePc = 0x020D2320
+    asm_mov_main_pc r2, 0x020D2320  @ resumePc = 0x020D2320 + VITA_MAIN_SHIFT
     blx     rc_hle_c_os_save_context
     cmp     r0, #0
     beq     .L_osc_fail_reload
@@ -3584,8 +3592,7 @@ rc_asm_field_empty_hblank:
     cmp     r11, #0x003E0000
     bhs     .L_hblank_fallback
     add     r12, r10, r12
-    movw    lr, #0xB5B1
-    movt    lr, #0x021F
+    asm_mov_field_pc lr, 0x021FB5B1
     ldr     r11, [r12, #12]
     cmp     r11, lr
     ldreq   r11, [r12, #24]
@@ -3612,8 +3619,7 @@ rc_asm_field_empty_hblank:
     stmia   r11!, {r4-r6}
     ldr     r12, [r9, #OFF_R14]
     str     r12, [r11]
-    movw    lr, #0xB5A5
-    movt    lr, #0x021F
+    asm_mov_field_pc lr, 0x021FB5A5
     str     lr, [r9, #OFF_R14]
     sub     r8, r8, #53
     add     sp, sp, #8

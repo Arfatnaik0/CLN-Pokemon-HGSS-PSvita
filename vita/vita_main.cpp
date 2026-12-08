@@ -111,8 +111,8 @@ std::string detect_save_name(const std::string& rom_path)
         fclose(f);
         if (got == sizeof(hdr))
         {
-            if (memcmp(hdr + 0x0C, "IPKE", 4) == 0) return "heartgold.sav";
-            if (memcmp(hdr + 0x0C, "IPGE", 4) == 0) return "soulsilver.sav";
+            if (memcmp(hdr + 0x0C, "IPK", 3) == 0) return "heartgold.sav";
+            if (memcmp(hdr + 0x0C, "IPG", 3) == 0) return "soulsilver.sav";
         }
     }
 #ifdef VITA_GAME_SS

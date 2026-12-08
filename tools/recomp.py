@@ -83,8 +83,9 @@ ARM_HLE = {
 }
 
 
-def hle_match(img, off, opc, a):
-    entry = ARM_HLE.get((a, opc))
+def hle_match(img, off, opc, a, main_shift=0):
+    key_a = (a - main_shift) if a >= 0x02000000 else a
+    entry = ARM_HLE.get((key_a, opc))
     if not entry:
         return None
     name, follow = entry

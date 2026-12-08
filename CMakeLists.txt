@@ -14,14 +14,27 @@ if(NOT VITA_GAME MATCHES "^(HG|SS)$")
   message(FATAL_ERROR "VITA_GAME must be HG or SS (got '${VITA_GAME}')")
 endif()
 
+set(VITA_LANG "EN" CACHE STRING "Target language: EN, ES, FR")
+set_property(CACHE VITA_LANG PROPERTY STRINGS EN ES FR)
+string(TOLOWER "${VITA_LANG}" _vita_lang_lc)
+set(VITA_MAIN_SHIFT "0" CACHE STRING "ARM9 main SDK address delta vs EN")
+set(VITA_FIELD_SHIFT "0" CACHE STRING "ARM9 field overlay address delta vs EN")
+set(VITA_BSS_SHIFT "${VITA_FIELD_SHIFT}" CACHE STRING "ARM9 MainRAM BSS/global address delta vs EN")
+option(VITA_BUILD_SELF_ONLY "Build only the game .self (skip VPK packaging for multi-language bundling)" OFF)
+
 if(VITA_GAME STREQUAL "SS")
   project(pokesoulsilver_vita C CXX ASM)
   set(VITA_APP_NAME "Pokemon SoulSilver")
   set(VITA_TITLEID  "PKMNSS001")
   set(VITA_DATA_DIR "PKMNSS")
   set(VITA_GAME_DEF "VITA_GAME_SS=1")
-  set(_default_gen_dir "${CMAKE_CURRENT_SOURCE_DIR}/gen_ss")
-  set(_default_arm7_dir "${CMAKE_CURRENT_SOURCE_DIR}/gen_vita_arm7_ss")
+  if(VITA_LANG STREQUAL "EN")
+    set(_default_gen_dir "${CMAKE_CURRENT_SOURCE_DIR}/gen_ss")
+    set(_default_arm7_dir "${CMAKE_CURRENT_SOURCE_DIR}/gen_vita_arm7_ss")
+  else()
+    set(_default_gen_dir "${CMAKE_CURRENT_SOURCE_DIR}/gen_ss_${_vita_lang_lc}")
+    set(_default_arm7_dir "${CMAKE_CURRENT_SOURCE_DIR}/gen_vita_arm7_ss_${_vita_lang_lc}")
+  endif()
   set(VITA_SCE_SYS_DIR "vita/sce_sys_ss")
 else()
   project(pokeheartgold_vita C CXX ASM)
@@ -29,10 +42,22 @@ else()
   set(VITA_TITLEID  "PKMNHG001")
   set(VITA_DATA_DIR "PKMNHG")
   set(VITA_GAME_DEF "VITA_GAME_HG=1")
-  set(_default_gen_dir "${CMAKE_CURRENT_SOURCE_DIR}/gen")
-  set(_default_arm7_dir "${CMAKE_CURRENT_SOURCE_DIR}/gen_vita_arm7")
+  if(VITA_LANG STREQUAL "EN")
+    set(_default_gen_dir "${CMAKE_CURRENT_SOURCE_DIR}/gen")
+    set(_default_arm7_dir "${CMAKE_CURRENT_SOURCE_DIR}/gen_vita_arm7")
+  else()
+    set(_default_gen_dir "${CMAKE_CURRENT_SOURCE_DIR}/gen_hg_${_vita_lang_lc}")
+    set(_default_arm7_dir "${CMAKE_CURRENT_SOURCE_DIR}/gen_vita_arm7_hg_${_vita_lang_lc}")
+  endif()
   set(VITA_SCE_SYS_DIR "vita/sce_sys")
 endif()
+
+add_compile_definitions(
+  VITA_MAIN_SHIFT=${VITA_MAIN_SHIFT}
+  VITA_FIELD_SHIFT=${VITA_FIELD_SHIFT}
+  VITA_BSS_SHIFT=${VITA_BSS_SHIFT}
+  VITA_LANG_STR="${VITA_LANG}"
+)
 
 if(DEFINED ENV{VITASDK})
   set(_vitasdk_dir "$ENV{VITASDK}")
@@ -47,7 +72,7 @@ set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-set(VITA_VERSION  "01.00")
+set(VITA_VERSION "00.95" CACHE STRING "Vita PARAM.SFO APP_VER")
 set(VITA_CPU_MHZ "444" CACHE STRING "Vita CPU clock in MHz")
 set_property(CACHE VITA_CPU_MHZ PROPERTY STRINGS 333 444)
 if(NOT VITA_CPU_MHZ MATCHES "^(333|444)$")
@@ -301,30 +326,32 @@ endif()
 target_link_options(${PROJECT_NAME} PRIVATE "LINKER:--defsym=__sce_headroom=0x10000")
 
 vita_create_self(eboot.bin ${PROJECT_NAME} UNSAFE)
-vita_create_vpk(${PROJECT_NAME}.vpk ${VITA_TITLEID} eboot.bin
-  VERSION ${VITA_VERSION}
-  NAME ${VITA_APP_NAME}
-  FILE
-    LICENSE LICENSE
-    NOTICE NOTICE
-    CREDITS_REPOS.md CREDITS_REPOS.md
-    frontend/thirdparty/rcheevos/LICENSE licenses/rcheevos.txt
-    frontend/LICENSE-Nunito.txt licenses/Nunito.txt
-    LICENSE-Noto.txt licenses/Noto.txt
-    frontend/fonts/FONT-LICENSES.txt licenses/fonts.txt
-    docs/DejaVu-font-copyright.txt licenses/DejaVu.txt
-    docs/FreeBIOS-license.txt licenses/FreeBIOS.txt
-    docs/xxHash-license.txt licenses/xxHash.txt
-    docs/stb-license.txt licenses/stb.txt
-    docs/SDL2-license.txt licenses/SDL2.txt
-    melonDS/src/fatfs/LICENSE.txt licenses/FatFs.txt
-    melonDS/src/blip-buf/license.txt licenses/blip-buf.txt
-    melonDS/src/teakra/LICENSE licenses/teakra.txt
-    melonDS/src/tiny-AES-c/unlicense.txt licenses/tiny-AES-c.txt
-    melonDS/src/net/libslirp/COPYRIGHT licenses/libslirp.txt
-    frontend/pokedaisy/NOTICE licenses/PokeDaisy.txt
-    ${VITA_SCE_SYS_DIR}/icon0.png sce_sys/icon0.png
-    ${VITA_SCE_SYS_DIR}/livearea/contents/bg.png sce_sys/livearea/contents/bg.png
-    ${VITA_SCE_SYS_DIR}/livearea/contents/startup.png sce_sys/livearea/contents/startup.png
-    ${VITA_SCE_SYS_DIR}/livearea/contents/template.xml sce_sys/livearea/contents/template.xml
-)
+if(NOT VITA_BUILD_SELF_ONLY)
+  vita_create_vpk(${PROJECT_NAME}.vpk ${VITA_TITLEID} eboot.bin
+    VERSION ${VITA_VERSION}
+    NAME ${VITA_APP_NAME}
+    FILE
+      LICENSE LICENSE
+      NOTICE NOTICE
+      CREDITS_REPOS.md CREDITS_REPOS.md
+      frontend/thirdparty/rcheevos/LICENSE licenses/rcheevos.txt
+      frontend/LICENSE-Nunito.txt licenses/Nunito.txt
+      LICENSE-Noto.txt licenses/Noto.txt
+      frontend/fonts/FONT-LICENSES.txt licenses/fonts.txt
+      docs/DejaVu-font-copyright.txt licenses/DejaVu.txt
+      docs/FreeBIOS-license.txt licenses/FreeBIOS.txt
+      docs/xxHash-license.txt licenses/xxHash.txt
+      docs/stb-license.txt licenses/stb.txt
+      docs/SDL2-license.txt licenses/SDL2.txt
+      melonDS/src/fatfs/LICENSE.txt licenses/FatFs.txt
+      melonDS/src/blip-buf/license.txt licenses/blip-buf.txt
+      melonDS/src/teakra/LICENSE licenses/teakra.txt
+      melonDS/src/tiny-AES-c/unlicense.txt licenses/tiny-AES-c.txt
+      melonDS/src/net/libslirp/COPYRIGHT licenses/libslirp.txt
+      frontend/pokedaisy/NOTICE licenses/PokeDaisy.txt
+      ${VITA_SCE_SYS_DIR}/icon0.png sce_sys/icon0.png
+      ${VITA_SCE_SYS_DIR}/livearea/contents/bg.png sce_sys/livearea/contents/bg.png
+      ${VITA_SCE_SYS_DIR}/livearea/contents/startup.png sce_sys/livearea/contents/startup.png
+      ${VITA_SCE_SYS_DIR}/livearea/contents/template.xml sce_sys/livearea/contents/template.xml
+  )
+endif()

@@ -6,6 +6,16 @@
 #include "GPU3D.h"
 #include <cstring>
 
+#ifndef VITA_MAIN_SHIFT
+#define VITA_MAIN_SHIFT 0
+#endif
+#ifndef VITA_FIELD_SHIFT
+#define VITA_FIELD_SHIFT 0
+#endif
+#ifndef VITA_BSS_SHIFT
+#define VITA_BSS_SHIFT VITA_FIELD_SHIFT
+#endif
+
 using namespace melonDS;
 
 namespace
@@ -591,7 +601,7 @@ u32 rc_hle_OS_IrqHandler_ThreadSwitch(ARMv5* cpu)
     if (!HleAllowed(cpu) || cpu->RcLeft <= 36)
         return 0;
     const u8* qRaw = FastReadPtr(cpu, 0x027E0060u, 8u);
-    const u8* reschedRaw = FastReadPtr(cpu, 0x021E16A0u, 4u);
+    const u8* reschedRaw = FastReadPtr(cpu, (u32)(0x021E16A0 + (VITA_BSS_SHIFT)), 4u);
     if (!qRaw || !reschedRaw)
         return 0;
     if (*reinterpret_cast<const u32*>(qRaw) != 0)
@@ -606,7 +616,7 @@ u32 rc_hle_OS_IrqHandler_ThreadSwitch(ARMv5* cpu)
     cpu->R[1] = 0;
     cpu->R[2] = 1;
     cpu->R[3] = 0;
-    cpu->R[12] = 0x021E16A0u;
+    cpu->R[12] = (u32)(0x021E16A0 + (VITA_BSS_SHIFT));
     SetCPSR_CMP_Eq(cpu);
     cpu->RcLeft -= 16;
     return retPc;
@@ -616,7 +626,7 @@ u32 rc_hle_NNS_G3dGeBufferData_N(ARMv5* cpu)
 {
     if (!HleAllowed(cpu))
         return 0;
-    const u8* gRaw = FastReadPtr(cpu, 0x021DD404u, 8u);
+    const u8* gRaw = FastReadPtr(cpu, (u32)(0x021DD404 + (VITA_BSS_SHIFT)), 8u);
     if (!gRaw) return 0;
     const u32 cmd = cpu->R[0];
     const u32 argsAddr = cpu->R[1];
@@ -702,7 +712,7 @@ void rc_hle_c_gxi_burst_prefix(ARMv5* cpu)
     u8* const ram = cpu->NDS.MainRAM;
     if (!ram || cpu->NDS.MainRAMMask != 0x3FFFFFu)
         return;
-    u32* const g = reinterpret_cast<u32*>(ram + 0x1E1A20u);
+    u32* const g = reinterpret_cast<u32*>(ram + (u32)(0x1E1A20 + (VITA_BSS_SHIFT)));
     const u32 busy = g[0];
     const u32 dmaCh = g[1];
     const u32 src = g[2];
@@ -770,7 +780,7 @@ u32 rc_hle_c_send_gx_async(ARMv5* cpu, u32 dmaNo, u32 src, u32 len)
     if (!ram || cpu->NDS.MainRAMMask != 0x3FFFFFu)
         return 0u;
     u32 busy = 0;
-    memcpy(&busy, ram + 0x1E1A20u, 4);
+    memcpy(&busy, ram + (u32)(0x1E1A20 + (VITA_BSS_SHIFT)), 4);
     if (busy != 0u)
         return 0u;
     const u32 srcOff = src - 0x02000000u;
@@ -981,7 +991,7 @@ u32 rc_hle_c_os_load_context(ARMv5* cpu, u32 ctxAddr)
     memcpy(cpu->R, ctx + 1, 15 * sizeof(u32));
 
     u32 targetPc = ctxPcPlus4 - 4u;
-    if (targetPc == 0x020D231Cu && (newCpsr & 0x20u) == 0u)
+    if (targetPc == (u32)(0x020D231C + (VITA_MAIN_SHIFT)) && (newCpsr & 0x20u) == 0u)
     {
         // Fast-forward through 0x020D231C (`bx lr`) directly to caller return address!
         const u32 lr = cpu->R[14];

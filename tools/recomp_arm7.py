@@ -131,12 +131,12 @@ THUMB_SIG_HLE = {
 }
 
 
-def arm7_extra_hle_match(img, off, opc, a):
+def arm7_extra_hle_match(img, off, opc, a, main_shift=0):
     # Never apply runtime ASM HLEs inside NitroStartUp / CRT0 bootstrap (< 0x02004000):
     # that code runs before decompression, and partial-slice MI_Cpu* HLEs exit to main SDK PCs.
     if 0x02000000 <= a < 0x02004000:
         return None
-    entry = ARM7_ADDR_HLE.get((a, opc))
+    entry = ARM7_ADDR_HLE.get((a - main_shift, opc))
     if entry:
         name, follow = entry
         need = (len(follow) + 1) * 4
@@ -240,7 +240,7 @@ def emit_store_reg(out, reg, src):
         out.append(f'    str     {src}, [r9, #{OFF_REGS + reg * 4}]')
 
 
-def compute_global_flag_liveness(sections, arm_tbl, thumb_tbl):
+def compute_global_flag_liveness(sections, arm_tbl, thumb_tbl, main_shift=0):
     """Exact global 4-bit (N,Z,C,V) inter-procedural flag liveness across all sections.
     Returns (entry_live, ret_live):
       - entry_live[(thumb, addr)] = bitwise OR across all sections defining (thumb, addr)
@@ -383,7 +383,7 @@ def compute_global_flag_liveness(sections, arm_tbl, thumb_tbl):
     for si, nodes in enumerate(sec_nodes):
         is_sys_sec = (sections[si].base < 0x02000000 or sections[si].base >= 0xFFFF0000)
         for k in nodes:
-            if is_sys_sec or (si == 0 and k[1] in (0x020D9BF4, 0x020D9C34)):
+            if is_sys_sec or (si == 0 and k[1] in (0x020D9BF4 + main_shift, 0x020D9C34 + main_shift)):
                 ret_live[si][k] = FL_NZCV
 
     # Our pure-ASM and AAPCS C++ HLEs never read NZCV at entry and callers never read
@@ -405,7 +405,7 @@ def compute_global_flag_liveness(sections, arm_tbl, thumb_tbl):
             for a in range(r_start, r_end, 4):
                 off = a - base
                 opc = struct.unpack_from('<I', img, off)[0]
-                hfn = recomp.hle_match(img, off, opc, a) or arm7_extra_hle_match(img, off, opc, a)
+                hfn = recomp.hle_match(img, off, opc, a, main_shift) or arm7_extra_hle_match(img, off, opc, a, main_shift)
                 if (hfn in ASM_INLINE_HLES or hfn in NOF_CPP_HLES or (hfn and hfn.startswith('rc_asm_hle_') and hfn not in ASM_EXTRA_KEEPF)) and (False, a) in nodes:
                     r, kill, succs, ctgt, ret_k, kind = nodes[(False, a)]
                     nodes[(False, a)] = (FL_NONE, FL_NZCV, (), None, None, 'RET')
@@ -697,7 +697,7 @@ def scan_tiny_thumb_leaves(main_sec, probed_main):
 
 
 class Arm7Emitter:
-    def __init__(self, sec, addr, cend, thumb, arm_tbl, thumb_tbl, chunk_idx, sec_targets, asm_sections, valid_direct, used_direct, probed_main, entry_live, ret_live_sec, code_limit, tiny_leaves=None):
+    def __init__(self, sec, addr, cend, thumb, arm_tbl, thumb_tbl, chunk_idx, sec_targets, asm_sections, valid_direct, used_direct, probed_main, entry_live, ret_live_sec, code_limit, tiny_leaves=None, main_shift=0, field_shift=0):
         self.sec = sec
         self.addr = addr
         self.cend = cend
@@ -714,6 +714,8 @@ class Arm7Emitter:
         self.probed_main = probed_main
         self.code_limit = code_limit
         self.tiny_leaves = tiny_leaves or {}
+        self.main_shift = main_shift
+        self.field_shift = field_shift
         self.entry_live = entry_live
         self.ret_live_sec = ret_live_sec
         self.is_fixed = True
@@ -788,7 +790,7 @@ class Arm7Emitter:
                 opc = struct.unpack_from('<I', img, off)[0]
                 is_game = self.sec.base < 0xFFFF0000
                 loop_sc = recomp.loop_match(img, off, opc, a, self.cend) if is_game else None
-                hle_fn = (recomp.hle_match(img, off, opc, a) if is_game else None) or arm7_extra_hle_match(img, off, opc, a)
+                hle_fn = (recomp.hle_match(img, off, opc, a, self.main_shift) if is_game else None) or arm7_extra_hle_match(img, off, opc, a, self.main_shift)
                 skipcard = False
                 if is_game and (opc & 0xFFF00FFF) == 0xE5900000 and off + 8 <= len(img):
                     opc1 = struct.unpack_from('<I', img, off + 4)[0]
@@ -2575,8 +2577,8 @@ class Arm7Emitter:
             # The field HBlank dispatcher calls two mutable function pointers.
             # Its empty callback is in this same guarded chunk. Match every
             # instruction, including the callback itself, before emitting the shortcut.
-            if (i == 0 and self.thumb and self.addr == 0x021FB594 and
-                    self.cend == 0x021FB5B2 and self.sec.name == 'field' and
+            if (i == 0 and self.thumb and self.addr == 0x021FB594 + self.field_shift and
+                    self.cend == 0x021FB5B2 + self.field_shift and self.sec.name == 'field' and
                     self.sec.image[self.addr-self.sec.base:self.cend-self.sec.base] ==
                     bytes.fromhex('70b5051c00262c1da968ea68201c9047761c0c350c34022ef6db70bd7047')):
                 chunk_id = self.chunk_idx.lookup_in_sec(self.sec.index, self.addr, True)[0]
@@ -2636,6 +2638,8 @@ def main():
     ap.add_argument('--rom', required=True)
     ap.add_argument('--layout', required=True)
     ap.add_argument('--apps-table', default='gen/apps_table.cpp')
+    ap.add_argument('--main-shift', type=int, default=0)
+    ap.add_argument('--field-shift', type=int, default=0)
     ap.add_argument('--max-instrs', type=int, default=12000)
     args = ap.parse_args()
 
@@ -2652,7 +2656,7 @@ def main():
 
     chunk_idx = recomp.ChunkIndex(sections)
     all_targets = recomp.collect_all_targets(sections, arm_tbl, thumb_tbl, chunk_idx)
-    entry_live, ret_live = compute_global_flag_liveness(sections, arm_tbl, thumb_tbl)
+    entry_live, ret_live = compute_global_flag_liveness(sections, arm_tbl, thumb_tbl, args.main_shift)
     # Compile all fixed sections (0..120) + bios9 cleanly into direct .arm .S!
     asm_sections = {sec.index for sec in sections if sec.base < 0xFFFF0000}
     tiny_leaves = scan_tiny_thumb_leaves(sections[0], probed_main) if sections else {}
@@ -2756,7 +2760,7 @@ def main():
             a = r_start
             while a < r_end:
                 cend = min(r_end, a + recomp.CHUNK_MAX * step)
-                em = Arm7Emitter(sec, a, cend, thumb, arm_tbl, thumb_tbl, chunk_idx, sec_targets, asm_sections, valid_direct, used_direct, probed_main, entry_live, ret_live[sec.index], code_limit, tiny_leaves)
+                em = Arm7Emitter(sec, a, cend, thumb, arm_tbl, thumb_tbl, chunk_idx, sec_targets, asm_sections, valid_direct, used_direct, probed_main, entry_live, ret_live[sec.index], code_limit, tiny_leaves, args.main_shift, args.field_shift)
                 hot_txt, stub_txt, cnt = em.emit_chunk()
                 total_slow += em.stats['slow']
                 total_inlined_leaves += em.stats['inlined_leaves']

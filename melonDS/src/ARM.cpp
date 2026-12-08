@@ -600,8 +600,17 @@ bool TrySkipEmptyFieldHBlankIRQ(ARMv5& arm9, bool fromStartHBlank) noexcept
     // Allow skipping while Halted when safely inside either:
     // 1) BIOS9 IntrWait waiting on a non-HBlank IRQ (e.g., OS_WaitVBlankIntr: R15 >= 0xFFFF0000, R1 bit 1 == 0), or
     // 2) NitroSDK OS_IdleThread -> OS_Halt (mcr p15, 0, r0, c7, c0, 4 at 0x020D3F5C -> R[15] == 0x020D3F64).
+#ifndef VITA_MAIN_SHIFT
+#define VITA_MAIN_SHIFT 0
+#endif
+#ifndef VITA_FIELD_SHIFT
+#define VITA_FIELD_SHIFT 0
+#endif
+#ifndef VITA_BSS_SHIFT
+#define VITA_BSS_SHIFT VITA_FIELD_SHIFT
+#endif
     const bool biosNonHBlankHalt = (arm9.Halted == 1) && (arm9.R[15] >= 0xFFFF0000u) && ((arm9.R[1] & (1u << 1)) == 0u);
-    const bool osIdleHalt = (arm9.Halted == 1) && (arm9.R[15] == 0x020D3F64u);
+    const bool osIdleHalt = (arm9.Halted == 1) && (arm9.R[15] == (u32)(0x020D3F64 + VITA_MAIN_SHIFT));
     if (arm9.Halted && !biosNonHBlankHalt && !osIdleHalt)
         return false;
     if ((arm9.CPSR & 0x80u) || (arm9.CPSR & 0x1Fu) == 0x12u)
@@ -631,7 +640,7 @@ bool TrySkipEmptyFieldHBlankIRQ(ARMv5& arm9, bool fromStartHBlank) noexcept
     if (osIdleHalt)
     {
         u32 haltOp = 0;
-        memcpy(&haltOp, ram + 0x0D3F5Cu, 4);
+        memcpy(&haltOp, ram + (u32)(0x0D3F5C + VITA_MAIN_SHIFT), 4);
         if (haltOp != 0xEE070F90u)
             return false;
     }
@@ -661,8 +670,8 @@ bool TrySkipEmptyFieldHBlankIRQ(ARMv5& arm9, bool fromStartHBlank) noexcept
             return false;
 
         u32 waitOp0 = 0, waitOp1 = 0;
-        memcpy(&waitOp0, ram + 0x0D0EC4u, 4);
-        memcpy(&waitOp1, ram + 0x0D0EC8u, 4);
+        memcpy(&waitOp0, ram + (u32)(0x0D0EC4 + VITA_MAIN_SHIFT), 4);
+        memcpy(&waitOp1, ram + (u32)(0x0D0EC8 + VITA_MAIN_SHIFT), 4);
         if (waitOp0 != 0xEB0003ECu || waitOp1 != 0xE5960000u)
             return false;
 
@@ -672,7 +681,7 @@ bool TrySkipEmptyFieldHBlankIRQ(ARMv5& arm9, bool fromStartHBlank) noexcept
         memcpy(&tSp,    ram + tOff + 0x38u, 4);
         memcpy(&tLr,    ram + tOff + 0x3Cu, 4);
         memcpy(&tPc4,   ram + tOff + 0x40u, 4);
-        if (tState != 0u || tQNext != 0u || tLr != 0x020D1920u || tPc4 != 0x020D2320u)
+        if (tState != 0u || tQNext != 0u || tLr != (u32)(0x020D1920 + VITA_MAIN_SHIFT) || tPc4 != (u32)(0x020D2320 + VITA_MAIN_SHIFT))
             return false;
 
         const u8* spMem = nullptr;
@@ -693,14 +702,14 @@ bool TrySkipEmptyFieldHBlankIRQ(ARMv5& arm9, bool fromStartHBlank) noexcept
         memcpy(&s6, spMem + 24u, 4);
         memcpy(&s7, spMem + 28u, 4);
         memcpy(&checkFlags, arm9.DTCM + 0x3FF8u, 4);
-        if (s3 != 0x020D1EBCu || s5 != 0x027E0060u || s6 != 0x027E3FF8u || s7 != 0x020D0EC8u)
+        if (s3 != (u32)(0x020D1EBC + VITA_MAIN_SHIFT) || s5 != 0x027E0060u || s6 != 0x027E3FF8u || s7 != (u32)(0x020D0EC8 + VITA_MAIN_SHIFT))
             return false;
         if ((s4 & (1u << 1)) != 0u || (s4 & checkFlags) != 0u)
             return false;
     }
 
     u16 resched = 0;
-    memcpy(&resched, ram + 0x1E16A0u, 2);
+    memcpy(&resched, ram + (u32)(0x1E16A0 + (VITA_BSS_SHIFT)), 2);
     if (resched != 0u)
         return false;
 
@@ -708,7 +717,7 @@ bool TrySkipEmptyFieldHBlankIRQ(ARMv5& arm9, bool fromStartHBlank) noexcept
     // @0x021FB5AE: pop {r4-r6,pc} (BD70); @0x021FB5B0: bx lr (4770).
     u32 wrapOp = 0, cbFn = 0, cbArg = 0;
     memcpy(&wrapOp, ram + 0x01A158u, 4);
-    memcpy(&cbFn, ram + 0x1D110Cu + 8u, 4);
+    memcpy(&cbFn, ram + (u32)(0x1D110C + (VITA_BSS_SHIFT)) + 8u, 4);
     if (wrapOp != 0x4803B508u)
         return false;
 
@@ -717,12 +726,12 @@ bool TrySkipEmptyFieldHBlankIRQ(ARMv5& arm9, bool fromStartHBlank) noexcept
     {
         skipCycles = 96u;
     }
-    else if (cbFn == 0x021FB595u)
+    else if (cbFn == (u32)(0x021FB595 + VITA_FIELD_SHIFT))
     {
         u32 fldOp0 = 0, fldOp1 = 0;
-        memcpy(&cbArg, ram + 0x1D110Cu + 12u, 4);
-        memcpy(&fldOp0, ram + 0x1FB594u, 4);
-        memcpy(&fldOp1, ram + 0x1FB5AEu, 4);
+        memcpy(&cbArg, ram + (u32)(0x1D110C + (VITA_BSS_SHIFT)) + 12u, 4);
+        memcpy(&fldOp0, ram + (u32)(0x1FB594 + VITA_FIELD_SHIFT), 4);
+        memcpy(&fldOp1, ram + (u32)(0x1FB5AE + VITA_FIELD_SHIFT), 4);
         if (fldOp0 != 0x1C05B570u || fldOp1 != 0x4770BD70u)
             return false;
 
@@ -733,7 +742,7 @@ bool TrySkipEmptyFieldHBlankIRQ(ARMv5& arm9, bool fromStartHBlank) noexcept
         u32 slot0 = 0, slot1 = 0;
         memcpy(&slot0, ram + argOff + 12u, 4);
         memcpy(&slot1, ram + argOff + 24u, 4);
-        if (slot0 != 0x021FB5B1u || slot1 != 0x021FB5B1u)
+        if (slot0 != (u32)(0x021FB5B1 + VITA_FIELD_SHIFT) || slot1 != (u32)(0x021FB5B1 + VITA_FIELD_SHIFT))
             return false;
     }
     else

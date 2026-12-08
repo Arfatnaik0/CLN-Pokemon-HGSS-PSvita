@@ -1143,7 +1143,10 @@ u32 NDS::RunFrame()
 #else
                 constexpr bool sampleSlice = false;
 #endif
-                if (__builtin_expect((ARM9.R[15] - 0x020DD5E0u) <= 0x24u && ConsoleType == 0 && HLE7Enabled && !CPUStop, 0))
+#ifndef VITA_MAIN_SHIFT
+#define VITA_MAIN_SHIFT 0
+#endif
+                if (__builtin_expect((ARM9.R[15] - (u32)(0x020DD5E0 + VITA_MAIN_SHIFT)) <= 0x24u && ConsoleType == 0 && HLE7Enabled && !CPUStop, 0))
                     TryFastCardBurst();
 
                 u64 target = NextTarget();
@@ -3131,11 +3134,12 @@ void NDS::TryFastCardBurst() noexcept
     if (ARM9.R[14] >= 0x200u)
         return;
 
+    constexpr u32 kCardBase = (u32)(0x020DD5DC + VITA_MAIN_SHIFT);
     const u32 curPC0 = ARM9.R[15] - 4u;
-    if (curPC0 != 0x020DD5DCu)
+    if (curPC0 != kCardBase)
     {
-        if (curPC0 != 0x020DD5E0u && curPC0 != 0x020DD5E4u &&
-            curPC0 != 0x020DD5FCu && curPC0 != 0x020DD600u)
+        if (curPC0 != kCardBase + 0x04u && curPC0 != kCardBase + 0x08u &&
+            curPC0 != kCardBase + 0x20u && curPC0 != kCardBase + 0x24u)
             return;
         if ((ARM9.R[3] & 0x80800000u) != 0x80000000u)
             return;
@@ -3147,12 +3151,12 @@ void NDS::TryFastCardBurst() noexcept
         (ARM9.DTCMBase >= 0x02000000u && ARM9.DTCMBase < 0x02400000u))
         return;
 
-    // Fingerprint-guard all 10 ARM instructions at 0x020DD5DC..0x020DD600.
+    // Fingerprint-guard all 10 ARM instructions at kCardBase..kCardBase+0x24.
     static constexpr u32 kCardLoop[10] = {
         0xE5923000u, 0xE3130502u, 0x0A000004u, 0xE5910000u, 0xE35E0C02u,
         0x3785010Cu, 0x328EE004u, 0x328CC001u, 0xE3130102u, 0x1AFFFFF5u,
     };
-    if (memcmp(MainRAM + 0xDD5DCu, kCardLoop, sizeof(kCardLoop)) != 0)
+    if (memcmp(MainRAM + (kCardBase - 0x02000000u), kCardLoop, sizeof(kCardLoop)) != 0)
         return;
 
     u32 maxWords = std::min((NDSCartSlot.TransferLen - NDSCartSlot.TransferPos) >> 2,
@@ -3209,13 +3213,13 @@ void NDS::TryFastCardBurst() noexcept
     const u32 romCntNoReady = romCnt & ~(1u << 23);
 
     auto finishWaitToL27 = [](u32 pc) noexcept -> u32 {
-        switch (pc)
+        switch (pc - kCardBase)
         {
-        case 0x020DD5DCu: return 0u;
-        case 0x020DD5E0u: return 14u; // L28(1) + L29(6) + L35(1) + L36(6)
-        case 0x020DD5E4u: return 13u; // L29(6) + L35(1) + L36(6)
-        case 0x020DD5FCu: return 7u;  // L35(1) + L36(6)
-        default:          return 6u;  // L36(6)
+        case 0x00u: return 0u;
+        case 0x04u: return 14u; // L28(1) + L29(6) + L35(1) + L36(6)
+        case 0x08u: return 13u; // L29(6) + L35(1) + L36(6)
+        case 0x20u: return 7u;  // L35(1) + L36(6)
+        default:    return 6u;  // L36(6)
         }
     };
 
@@ -3247,16 +3251,16 @@ void NDS::TryFastCardBurst() noexcept
         const u64 evTarget = evTs << shift;
         ioReadsDelta += 2u; // L27 ready + L30 data
 
-        u32 exitPC = 0x020DD5DCu;
+        u32 exitPC = kCardBase;
         if (tw < evTarget)
         {
             // Poll 1 (no SkipCardWait because IO9Reads jumped by +2)
             ioReadsDelta += 1u;
-            if (tw + dIo >= evTarget)           { tw += dIo;      exitPC = 0x020DD5E0u; }
-            else if (tw + dIo + 1u >= evTarget) { tw += dIo + 1u; exitPC = 0x020DD5E4u; }
-            else if (tw + dIo + 7u >= evTarget) { tw += dIo + 7u; exitPC = 0x020DD5FCu; }
-            else if (tw + dIo + 8u >= evTarget) { tw += dIo + 8u; exitPC = 0x020DD600u; }
-            else if (tw + waitTurn >= evTarget) { tw += waitTurn; exitPC = 0x020DD5DCu; }
+            if (tw + dIo >= evTarget)           { tw += dIo;      exitPC = kCardBase + 0x04u; }
+            else if (tw + dIo + 1u >= evTarget) { tw += dIo + 1u; exitPC = kCardBase + 0x08u; }
+            else if (tw + dIo + 7u >= evTarget) { tw += dIo + 7u; exitPC = kCardBase + 0x20u; }
+            else if (tw + dIo + 8u >= evTarget) { tw += dIo + 8u; exitPC = kCardBase + 0x24u; }
+            else if (tw + waitTurn >= evTarget) { tw += waitTurn; exitPC = kCardBase; }
             else
             {
                 tw += waitTurn;
@@ -3264,11 +3268,11 @@ void NDS::TryFastCardBurst() noexcept
                 ioReadsDelta += 1u;
                 if (tw + waitTurn < evTarget)
                     tw += ((evTarget - tw - 1u) / waitTurn) * waitTurn;
-                if (tw + dIo >= evTarget)           { tw += dIo;      exitPC = 0x020DD5E0u; }
-                else if (tw + dIo + 1u >= evTarget) { tw += dIo + 1u; exitPC = 0x020DD5E4u; }
-                else if (tw + dIo + 7u >= evTarget) { tw += dIo + 7u; exitPC = 0x020DD5FCu; }
-                else if (tw + dIo + 8u >= evTarget) { tw += dIo + 8u; exitPC = 0x020DD600u; }
-                else                                { tw += waitTurn; exitPC = 0x020DD5DCu; }
+                if (tw + dIo >= evTarget)           { tw += dIo;      exitPC = kCardBase + 0x04u; }
+                else if (tw + dIo + 1u >= evTarget) { tw += dIo + 1u; exitPC = kCardBase + 0x08u; }
+                else if (tw + dIo + 7u >= evTarget) { tw += dIo + 7u; exitPC = kCardBase + 0x20u; }
+                else if (tw + dIo + 8u >= evTarget) { tw += dIo + 8u; exitPC = kCardBase + 0x24u; }
+                else                                { tw += waitTurn; exitPC = kCardBase; }
             }
             ARM9.R[3] = romCntNoReady;
         }
@@ -3303,7 +3307,7 @@ void NDS::TryFastCardBurst() noexcept
     ResetSkipCardWait(*this);
 
     // Exact guest CPSR NZCV flags at curPC
-    const u32 nzcv = (curPC == 0x020DD5E4u || curPC == 0x020DD5FCu) ? 0x60000000u : 0xA0000000u;
+    const u32 nzcv = (curPC == kCardBase + 0x08u || curPC == kCardBase + 0x20u) ? 0x60000000u : 0xA0000000u;
     ARM9.CPSR = (ARM9.CPSR & 0x0FFFFFFFu) | nzcv;
     ARM9.R[15] = curPC + 4u;
     ARM9.NextInstr[0] = *(const u32*)(MainRAM + (curPC - 0x02000000u));

@@ -111,8 +111,8 @@ std::string detect_save_name(const std::string& rom_path)
         fclose(f);
         if (got == sizeof(hdr))
         {
-            if (memcmp(hdr + 0x0C, "IPKE", 4) == 0) return "heartgold.sav";
-            if (memcmp(hdr + 0x0C, "IPGE", 4) == 0) return "soulsilver.sav";
+            if (memcmp(hdr + 0x0C, "IPK", 3) == 0) return "heartgold.sav";
+            if (memcmp(hdr + 0x0C, "IPG", 3) == 0) return "soulsilver.sav";
         }
     }
 #ifdef VITA_GAME_SS
@@ -262,8 +262,11 @@ bool Start(int& argc, char**& argv)
             scePowerGetArmClockFrequency(),
             scePowerGetBusClockFrequency(),
             scePowerGetGpuClockFrequency());
-    fprintf(stderr, "[vita] build=vita-perf-pass-39 (v0.9.2) requestedARM=%dMHz result=0x%08x\n",
-            VITA_CPU_MHZ, (unsigned)clockResult);
+#ifndef VITA_LANG_STR
+#define VITA_LANG_STR "EN"
+#endif
+    fprintf(stderr, "[vita] build=vita-perf-pass-40 (v0.9.5 lang=%s) requestedARM=%dMHz result=0x%08x\n",
+            VITA_LANG_STR, VITA_CPU_MHZ, (unsigned)clockResult);
 
     // Move main thread off Core 0 BEFORE SDL_Init / audio / splash so child OS threads inherit Core 2,
     // and probe CapUnlocker Core 3 (0x80000) before any workers start.

@@ -165,6 +165,31 @@
 // Same stop/unmasked-IRQ guard, but exits cleanly to RecompRun at \addr via rc_asm_exit_at
 // instead of falling back to slow guest loops (which thrash rc_asm_try_loop when IRQ_GXFIFO
 // is pending with CPSR.I == 0!). Clobbers r11, r12.
+#ifndef VITA_MAIN_SHIFT
+#define VITA_MAIN_SHIFT 0
+#endif
+#ifndef VITA_FIELD_SHIFT
+#define VITA_FIELD_SHIFT 0
+#endif
+#ifndef VITA_BSS_SHIFT
+#define VITA_BSS_SHIFT VITA_FIELD_SHIFT
+#endif
+
+    .macro asm_mov_main_pc reg, addr
+    movw    \reg, #((\addr + (VITA_MAIN_SHIFT)) & 0xFFFF)
+    movt    \reg, #(((\addr + (VITA_MAIN_SHIFT)) >> 16) & 0xFFFF)
+    .endm
+
+    .macro asm_mov_bss reg, addr
+    movw    \reg, #((\addr + (VITA_BSS_SHIFT)) & 0xFFFF)
+    movt    \reg, #(((\addr + (VITA_BSS_SHIFT)) >> 16) & 0xFFFF)
+    .endm
+
+    .macro asm_mov_field_pc reg, addr
+    movw    \reg, #((\addr + (VITA_FIELD_SHIFT)) & 0xFFFF)
+    movt    \reg, #(((\addr + (VITA_FIELD_SHIFT)) >> 16) & 0xFFFF)
+    .endm
+
     .macro asm_hle_check_stop_exit addr
     ldr     r12, [r9, #OFF_STOP]
     cmp     r12, #0
@@ -175,8 +200,7 @@
     tst     r11, #0x80
     bne     99f
 98:
-    movw    r12, #(\addr & 0xFFFF)
-    movt    r12, #((\addr >> 16) & 0xFFFF)
+    asm_mov_main_pc r12, \addr
     b       rc_asm_exit_at
 99:
     .endm
@@ -892,8 +916,7 @@ rc_asm_hle_MI_CpuFill16:
     bxne    lr
     cmp     r8, #1
     bge     1f
-    movw    r12, #0x4790
-    movt    r12, #0x020D
+    asm_mov_main_pc r12, 0x020D4790
     b       rc_asm_exit_at
 1:  push    {r4-r7, r11, lr}        @ 24B, 8B aligned
     mov     r5, #0                  @ cur_off = 0
@@ -918,8 +941,7 @@ rc_asm_hle_MI_CpuFill16_Loop:
     bxne    lr
     cmp     r8, #1
     bge     1f
-    movw    r12, #0x4794
-    movt    r12, #0x020D
+    asm_mov_main_pc r12, 0x020D4794
     b       rc_asm_exit_at
 1:  push    {r4-r7, r11, lr}        @ 24B, 8B aligned
     mov     r5, r3                  @ cur_off = r3
@@ -1000,8 +1022,7 @@ rc_asm_hle_MI_CpuFill16_Loop:
     b       rc_asm_indirect_nof
 .L_f16_partial_exit:
     pop     {r4-r7, r11, lr}
-    movw    r12, #0x4794
-    movt    r12, #0x020D
+    asm_mov_main_pc r12, 0x020D4794
     b       rc_asm_exit_at
 .L_f16_fail_pop2:
     add     sp, sp, #8
@@ -1043,8 +1064,7 @@ rc_asm_hle_MI_CpuCopy16:
     bxlo    lr
     cmp     r8, #1
     bge     1f
-    movw    r12, #0x47B8
-    movt    r12, #0x020D
+    asm_mov_main_pc r12, 0x020D47B8
     b       rc_asm_exit_at
 1:  push    {r4-r7, r11, lr}        @ 24B, 8B aligned
     mov     r5, #0                  @ cur_off = 0
@@ -1077,8 +1097,7 @@ rc_asm_hle_MI_CpuCopy16_Loop:
     bxlo    lr
     cmp     r8, #1
     bge     1f
-    movw    r12, #0x47BC
-    movt    r12, #0x020D
+    asm_mov_main_pc r12, 0x020D47BC
     b       rc_asm_exit_at
 1:  push    {r4-r7, r11, lr}        @ 24B, 8B aligned
     ldr     r5, [r9, #OFF_R12]      @ cur_off
@@ -1172,8 +1191,7 @@ rc_asm_hle_MI_CpuCopy16_Loop:
     b       rc_asm_indirect_nof
 .L_c16_partial_exit:
     pop     {r4-r7, r11, lr}
-    movw    r12, #0x47BC
-    movt    r12, #0x020D
+    asm_mov_main_pc r12, 0x020D47BC
     b       rc_asm_exit_at
 .L_c16_fail_pop4:
     add     sp, sp, #16
@@ -1210,8 +1228,7 @@ rc_asm_hle_MI_CpuFill32:
     bxne    lr
     cmp     r8, #1
     bge     1f
-    movw    r12, #0x47EC
-    movt    r12, #0x020D
+    asm_mov_main_pc r12, 0x020D47EC
     b       rc_asm_exit_at
 1:  push    {r4-r7, r11, lr}        @ 24B, 8B aligned
     add     r5, r1, r2              @ end_dst
@@ -1234,8 +1251,7 @@ rc_asm_hle_MI_CpuFill32_Loop:
     bxne    lr
     cmp     r8, #1
     bge     1f
-    movw    r12, #0x47F0
-    movt    r12, #0x020D
+    asm_mov_main_pc r12, 0x020D47F0
     b       rc_asm_exit_at
 1:  push    {r4-r7, r11, lr}        @ 24B, 8B aligned
     ldr     r5, [r9, #OFF_R12]      @ end_dst
@@ -1313,8 +1329,7 @@ rc_asm_hle_MI_CpuFill32_Loop:
     b       rc_asm_indirect_nof
 .L_f32_partial_exit:
     pop     {r4-r7, r11, lr}
-    movw    r12, #0x47F0
-    movt    r12, #0x020D
+    asm_mov_main_pc r12, 0x020D47F0
     b       rc_asm_exit_at
 .L_f32_fail_pop2:
     add     sp, sp, #8
@@ -1356,8 +1371,7 @@ rc_asm_hle_MI_CpuCopy32:
     bxlo    lr
     cmp     r8, #1
     bge     1f
-    movw    r12, #0x4808
-    movt    r12, #0x020D
+    asm_mov_main_pc r12, 0x020D4808
     b       rc_asm_exit_at
 1:  push    {r4-r7, r11, lr}        @ 24B, 8B aligned
     add     r4, r1, r2              @ end_dst
@@ -1387,8 +1401,7 @@ rc_asm_hle_MI_CpuCopy32_Loop:
     bxlo    lr
     cmp     r8, #1
     bge     1f
-    movw    r12, #0x480C
-    movt    r12, #0x020D
+    asm_mov_main_pc r12, 0x020D480C
     b       rc_asm_exit_at
 1:  push    {r4-r7, r11, lr}        @ 24B, 8B aligned
     ldr     r4, [r9, #OFF_R12]      @ end_dst
@@ -1476,8 +1489,7 @@ rc_asm_hle_MI_CpuCopy32_Loop:
     b       rc_asm_indirect_nof
 .L_c32_partial_exit:
     pop     {r4-r7, r11, lr}
-    movw    r12, #0x480C
-    movt    r12, #0x020D
+    asm_mov_main_pc r12, 0x020D480C
     b       rc_asm_exit_at
 .L_c32_fail_pop4:
     add     sp, sp, #16
@@ -1561,8 +1573,7 @@ rc_asm_hle_MI_Send32:
     @ Yield cleanly at entry if RcLeft <= 0 (eliminates 0x020D4834 loop trap!)
     cmp     r8, #1
     bge     1f
-    movw    r12, #0x4830
-    movt    r12, #0x020D
+    asm_mov_main_pc r12, 0x020D4830
     b       rc_asm_exit_at
 1:  push    {r4-r7, r12, lr}        @ [sp,#16]=cost, [sp,#20]=fallback_lr (24B, 8B aligned)
     bl      .L_hle_resolve_src
@@ -1591,8 +1602,7 @@ rc_asm_hle_MI_Send32:
     sub     r7, r7, r6, lsl #1      @ k * 14
     sub     r8, r8, r7              @ RcLeft <= 0
     pop     {r4-r7, r12, lr}
-    movw    r12, #0x4830
-    movt    r12, #0x020D            @ resume cleanly at MI_Send32 entry next slice
+    asm_mov_main_pc r12, 0x020D4830            @ resume cleanly at MI_Send32 entry next slice
     b       rc_asm_exit_at
 .L_s32_fail:
     pop     {r4-r7, r12, pc}
@@ -1615,8 +1625,7 @@ rc_asm_hle_MI_CpuFill8:
     bxhi    lr
     cmp     r8, #1
     bge     1f
-    movw    r12, #0x4994
-    movt    r12, #0x020D
+    asm_mov_main_pc r12, 0x020D4994
     b       rc_asm_exit_at
 1:  lsr     r11, r2, #2
     rsb     r12, r11, r11, lsl #3   @ (size >> 2) * 7
@@ -1709,8 +1718,7 @@ rc_asm_hle_MI_CpuFill8:
     add     r0, r0, r6
     sub     r2, r2, r6
     pop     {r4-r7, r11, lr}
-    movw    r12, #0x4994
-    movt    r12, #0x020D
+    asm_mov_main_pc r12, 0x020D4994
     b       rc_asm_exit_at
 .L_f8_fail_pop2:
     add     sp, sp, #8
@@ -1732,8 +1740,7 @@ rc_asm_hle_MI_CpuCopy8:
     bxlo    lr
     cmp     r8, #1
     bge     1f
-    movw    r12, #0x4A50
-    movt    r12, #0x020D
+    asm_mov_main_pc r12, 0x020D4A50
     b       rc_asm_exit_at
 1:  lsr     r11, r2, #2
     add     r12, r11, r11, lsl #2   @ (size >> 2) * 5
@@ -1828,8 +1835,7 @@ rc_asm_hle_MI_CpuCopy8:
 .L_c8_partial_exit:
     sub     r2, r2, r6
     pop     {r4-r7, r11, lr}
-    movw    r12, #0x4A50
-    movt    r12, #0x020D
+    asm_mov_main_pc r12, 0x020D4A50
     b       rc_asm_exit_at
 .L_c8_fail_pop2:
     add     sp, sp, #8
@@ -1839,9 +1845,8 @@ rc_asm_hle_MI_CpuCopy8:
     .align 2
 rc_asm_hle_NNS_G3dGeBufferData_N:
     asm_hle_check_stop_exit 0x020C2528
-    movw    r11, #0xD404
-    movt    r11, #0x001D
-    add     r11, r10, r11           @ MainRAM + 0x1DD404 (NNS_G3dGeBuffer globals)
+    asm_mov_bss r11, 0x001DD404
+    add     r11, r10, r11           @ MainRAM + 0x1DD404 + VITA_BSS_SHIFT (NNS_G3dGeBuffer globals)
     ldr     r12, [r11, #0]          @ bufPtr
     ldr     r11, [r11, #4]          @ flag
     orr     r12, r12, #0
@@ -2175,9 +2180,8 @@ rc_asm_hle_OS_IrqHandler_ThreadSwitch:
     ldr     r11, [r12, #0x60]
     cmp     r11, #0
     bne     .L_irqts_fb
-    @ Check *(u16*)(MainRAM + 0x1E16A0) == 0 (no pending reschedule)
-    movw    r11, #0x16A0
-    movt    r11, #0x001E
+    @ Check *(u16*)(MainRAM + 0x1E16A0 + VITA_BSS_SHIFT) == 0 (no pending reschedule)
+    asm_mov_bss r11, 0x001E16A0
     ldrh    r11, [r10, r11]
     cmp     r11, #0
     bne     .L_irqts_fb
@@ -2195,8 +2199,7 @@ rc_asm_hle_OS_IrqHandler_ThreadSwitch:
     mov     r1, #0
     mov     r2, #1
     mov     r3, #0
-    movw    r11, #0x16A0
-    movt    r11, #0x021E
+    asm_mov_bss r11, 0x021E16A0
     str     r11, [r9, #OFF_R12]
     sub     r8, r8, #16
     cmp     r12, r12                @ NZCV = 0x60000000 (SetCPSR_CMP_Eq, 1 cycle!)
@@ -2266,8 +2269,7 @@ rc_asm_hle_MI_CpuFillFast:
     bxne    lr
     cmp     r8, #1
     bge     1f
-    movw    r12, #0x4858
-    movt    r12, #0x020D
+    asm_mov_main_pc r12, 0x020D4858
     b       rc_asm_exit_at
 1:  lsr     r11, r2, #2             @ words = size >> 2
     bic     r12, r11, #7
@@ -2350,8 +2352,7 @@ rc_asm_hle_MI_CpuFillFast:
     add     r1, r1, r6
     sub     r2, r2, r6
     pop     {r4-r7, r11, lr}
-    movw    r12, #0x4858
-    movt    r12, #0x020D
+    asm_mov_main_pc r12, 0x020D4858
     b       rc_asm_exit_at
 .L_ffast_fail_pop2:
     add     sp, sp, #8
@@ -2377,8 +2378,7 @@ rc_asm_hle_MI_CpuCopyFast:
     bxlo    lr
     cmp     r8, #1
     bge     1f
-    movw    r12, #0x48B4
-    movt    r12, #0x020D
+    asm_mov_main_pc r12, 0x020D48B4
     b       rc_asm_exit_at
 1:  lsr     r11, r2, #2             @ words = size >> 2
     lsr     r12, r11, #3            @ words >> 3
@@ -2481,8 +2481,7 @@ rc_asm_hle_MI_CpuCopyFast:
     add     r1, r1, r6
     sub     r2, r2, r6
     pop     {r4-r7, r11, lr}
-    movw    r12, #0x48B4
-    movt    r12, #0x020D
+    asm_mov_main_pc r12, 0x020D48B4
     b       rc_asm_exit_at
 .L_cfast_gpu:
     lsr     r12, r1, #24
@@ -2529,8 +2528,7 @@ rc_asm_hle_MI_CpuCopyFast:
     add     r1, r1, r6
     sub     r2, r2, r6
     pop     {r4-r7, r11, lr}
-    movw    r12, #0x48B4
-    movt    r12, #0x020D
+    asm_mov_main_pc r12, 0x020D48B4
     b       rc_asm_exit_at
 .L_cfast_fail_pop2:
     add     sp, sp, #8
@@ -2794,7 +2792,7 @@ rc_asm_hle_OS_SetIrqFunction:
     bxle    lr
     movw    r12, #:lower16:rc_ram_page_active
     movt    r12, #:upper16:rc_ram_page_active
-    ldrb    r11, [r12, #0x1E1]
+    ldrb    r11, [r12, #((0x001E1618 + (VITA_BSS_SHIFT)) >> 12)]
     cmp     r11, #0
     bxne    lr
     push    {r4-r7, r11, lr}        @ 24B, 8B aligned
@@ -2803,9 +2801,8 @@ rc_asm_hle_OS_SetIrqFunction:
     and     r4, r0, r4              @ mask & 0x3FFFFF
     add     r5, r9, #0x8100
     ldr     r5, [r5, #0x24]         @ DTCM ptr (0x027E0000)
-    movw    r6, #0x1618
-    movt    r6, #0x001E
-    add     r6, r10, r6             @ MainRAM + 0x1E1618 (OSi_IrqCallbackInfo)
+    asm_mov_bss r6, 0x001E1618
+    add     r6, r10, r6             @ MainRAM + 0x1E1618 + VITA_BSS_SHIFT (OSi_IrqCallbackInfo)
     mov     r2, #1
     mov     r3, #0
 .L_sif_lp:
@@ -2860,8 +2857,7 @@ rc_asm_hle_OS_GetIrqFunction:
     add     r11, r12, #1            @ bits 3..6 -> idx = bit + 1
 .L_gif_cb:
     add     r11, r11, r11, lsl #1   @ idx * 3
-    movw    r12, #0x1618
-    movt    r12, #0x001E
+    asm_mov_bss r12, 0x001E1618
     add     r12, r10, r12
     ldr     r0, [r12, r11, lsl #2]
     sub     r8, r8, #40
@@ -2896,9 +2892,8 @@ rc_asm_hle_GXi_DmaCopy32Async_ISR:
     ldr     r11, [r11]
     tst     r11, #1
     bxeq    lr
-    movw    r11, #0x1A20
-    movt    r11, #0x001E
-    add     r11, r10, r11           @ MainRAM + 0x1E1A20 (GXi_DmaCopy32Async state)
+    asm_mov_bss r11, 0x001E1A20
+    add     r11, r10, r11           @ MainRAM + 0x1E1A20 + VITA_BSS_SHIFT (GXi_DmaCopy32Async state)
     ldr     r12, [r11, #12]         @ rem
     cmp     r12, #472
     bxls    lr                      @ <= 472 bytes: run final chunk normally
@@ -2980,8 +2975,7 @@ rc_asm_hle_MI_SendGXCommandAsync:
     orr     r11, r1, r2
     tst     r11, #3
     bxne    lr
-    movw    r11, #0x1A20
-    movt    r11, #0x001E
+    asm_mov_bss r11, 0x001E1A20
     ldr     r12, [r10, r11]         @ g[0] = GXi_DmaCopy32Async busy flag
     cmp     r12, #0
     bxne    lr
@@ -3179,8 +3173,7 @@ rc_asm_hle_OS_SaveContext:
     asm_spill_state
     mov     r1, r0                  @ ctxAddr
     mov     r0, r9                  @ cpu
-    movw    r2, #0x2320
-    movt    r2, #0x020D             @ resumePc = 0x020D2320
+    asm_mov_main_pc r2, 0x020D2320  @ resumePc = 0x020D2320 + VITA_MAIN_SHIFT
     blx     rc_hle_c_os_save_context
     cmp     r0, #0
     beq     .L_osc_fail_reload
@@ -3599,8 +3592,7 @@ rc_asm_field_empty_hblank:
     cmp     r11, #0x003E0000
     bhs     .L_hblank_fallback
     add     r12, r10, r12
-    movw    lr, #0xB5B1
-    movt    lr, #0x021F
+    asm_mov_field_pc lr, 0x021FB5B1
     ldr     r11, [r12, #12]
     cmp     r11, lr
     ldreq   r11, [r12, #24]
@@ -3627,8 +3619,7 @@ rc_asm_field_empty_hblank:
     stmia   r11!, {r4-r6}
     ldr     r12, [r9, #OFF_R14]
     str     r12, [r11]
-    movw    lr, #0xB5A5
-    movt    lr, #0x021F
+    asm_mov_field_pc lr, 0x021FB5A5
     str     lr, [r9, #OFF_R14]
     sub     r8, r8, #53
     add     sp, sp, #8

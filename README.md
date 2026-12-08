@@ -15,6 +15,7 @@ Native-speed single-screen **16:9 widescreen (`960×544`)** PlayStation Vita por
 ## Features
 
 - Dedicated PS Vita LiveArea builds for **Pokémon HeartGold (`PKMNHG001`)** and **Pokémon SoulSilver (`PKMNSS001`)**.
+- **Multi-Language Single-VPK Support (`EN` / `ES` / `FR`):** Auto-detect launcher inspects your ROM header at boot and loads the matching English, Spanish, or French binary automatically (only one language binary is loaded into RAM at a time).
 - Single-screen **`960×544` (16:9 widescreen)** rendering with a direct raw-to-`vitaGL` hardware 3D pipeline (overworld, title screen, intro, battles, bag), hardware 2D-over-3D alpha blending (Ilex Forest canopy, fog, gyms), single-pass widened battle strips, and smart HUD overlays.
 - Static AOT ARMv7-A game execution (**~99.8% native ARM9**, zero runtime JIT/interpreter) paired with 100% native ARM7 HLE and Nitro Sound playback (`444 MHz` default, optional `333 MHz` build).
 - Full **4-core PS Vita threading** with **CapUnlocker Core 3** support for parallel 3D geometry, widescreen scene lists, 2D PPU scanlines, and async battle widening.
@@ -22,12 +23,24 @@ Native-speed single-screen **16:9 widescreen (`960×544`)** PlayStation Vita por
 - **`96 MB` demand-paged ROM cache** (`64 KB` pages with speculative read-ahead) to eliminate mid-gameplay SD card stutters.
 - Independent saves, config, and logs stored in `ux0:data/PKMNHG/` and `ux0:data/PKMNSS/`.
 
+## Supported Languages
+
+Both **HeartGold** and **SoulSilver** single-VPK builds automatically detect your ROM's language from its 4-byte NDS header game code:
+
+| Language | HeartGold Game Code | SoulSilver Game Code | Status |
+| :--- | :---: | :---: | :--- |
+| **English (EN)** | `IPKE` | `IPGE` | Supported |
+| **Spanish (ES)** | `IPKS` | `IPGS` | Supported *(Experimental in `v0.9.5`)* |
+| **French (FR)** | `IPKF` | `IPGF` | Supported *(Experimental in `v0.9.5`)* |
+
 ## Controls
 
 - **D-Pad / Left Stick:** Move, navigate menus.
 - **Cross (`×`) / Circle (`○`):** DS **A** / **B**.
 - **Triangle (`△`) / Square (`□`):** DS **X** / **Y** (`□` also toggles Running Shoes in the X-Menu).
 - **Start:** DS **Start**.
+- **Select + Start:** Open the Pause Menu (Save States, Cheats, Playback, Controls & Settings).
+- **L1 + R1:** Toggle experimental Fast-Forward.
 - **L1 / Select:** Toggle collapsible bottom-screen drawer.
 - **R1 (Hold):** Hold bottom-screen touch view.
 - **Front Touchscreen:** Direct DS touchscreen input (`960×544` → `256×192`).
@@ -38,10 +51,10 @@ Native-speed single-screen **16:9 widescreen (`960×544`)** PlayStation Vita por
 
 - Install `libshacccg.suprx`, if you don't have it already, by following [this guide](https://samilops2.gitbook.io/vita-troubleshooting-guide/shader-compiler/extract-libshacccg.suprx).
 - Install [CapUnlocker](https://github.com/GrapheneCt/CapUnlocker) *(recommended to unlock Core 3 for parallel 2D/3D workers)*.
-- Download the latest **`v0.9.0`** `.vpk` (`Pokemon-HeartGold-v0.9.0.vpk` and/or `Pokemon-SoulSilver-v0.9.0.vpk`) from [GitHub Releases](https://github.com/Arfatnaik0/CLN-Pokemon-HGSS-PSvita/releases) — or build locally from source by following [DETAILS.md](DETAILS.md) — and install it via **VitaShell**.
-- Copy your legal `.nds` ROM onto your PS Vita (no ROMs are included in the `.vpk` or repository):
-  - **HeartGold:** `ux0:data/PKMNHG/heartgold.nds` (or `ux0:data/PKMNHG/roms/heartgold.nds`)
-  - **SoulSilver:** `ux0:data/PKMNSS/soulsilver.nds` (or `ux0:data/PKMNSS/roms/soulsilver.nds`)
+- Download the latest `.vpk` (`Pokemon-HeartGold-*.vpk` and/or `Pokemon-SoulSilver-*.vpk`) from [GitHub Releases](https://github.com/Arfatnaik0/CLN-Pokemon-HGSS-PSvita/releases) — or build locally from source by following [DETAILS.md](DETAILS.md) — and install it via **VitaShell**.
+- Copy your legal EN, ES, or FR `.nds` ROM onto your PS Vita (no ROMs are included in the `.vpk` or repository):
+  - **HeartGold:** `ux0:data/PKMNHG/roms/` (or `ux0:data/PKMNHG/heartgold.nds`)
+  - **SoulSilver:** `ux0:data/PKMNSS/roms/` (or `ux0:data/PKMNSS/soulsilver.nds`)
 
 For technical architecture, native-vs-emulated breakdown, measured Vita benchmarks, full build steps, repository structure, and licensing details, see [DETAILS.md](DETAILS.md).
 

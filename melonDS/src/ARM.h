@@ -465,6 +465,8 @@ extern melonDS::u32 rc_code_inval_epoch;
 void rc_handle_ram_code_write(melonDS::ARMv5* arm9, melonDS::u32 addr);
 void rc_handle_itcm_code_write(melonDS::ARMv5* arm9, melonDS::u32 addr);
 void rc_invalidate_ram_page_for_burst(melonDS::ARMv5* arm9, melonDS::u32 page);
+void rc_notify_ar_write(melonDS::ARMv5* arm9, melonDS::u32 addr, melonDS::u32 width, melonDS::u32 oldVal);
+void rc_ar_restore_code(melonDS::ARMv5* arm9);
 }
 
 namespace melonDS

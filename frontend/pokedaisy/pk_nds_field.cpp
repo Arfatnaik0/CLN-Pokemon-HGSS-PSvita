@@ -1,3 +1,4 @@
+// Modified 2026 for the PS Vita single-screen port (EU rev 10 & ES/FR HG/SS profiles).
 // See pk_nds_field.h. Addresses from pret/pokeplatinum's .xMAP (it builds the retail ROM byte for byte), struct
 // offsets from its headers, both checked on headless captures (nds_dump's fieldinfo: the field, a text box, the X
 // menu, the party screen, a battle).
@@ -35,7 +36,7 @@ static const PkNdsFieldGame PLATINUM_US_REV1 = {
 // 0x920: u8 walking rate, then u8 surfing), location 0x20, playerAvatar 0x40 (PlayerAvatar.state at 0x18), runningFieldMap
 // 0x6C. The field map's main (pk_nds_call's hook) is ov01_02206378's: the same word in both games.
 static const PkNdsFieldGame HEARTGOLD_US = {
-    "HeartGold / SoulSilver (USA)",
+    "HeartGold / SoulSilver (USA / Europe EN)",
     0x021D4158,   // sFieldSysPtr
     0x020FA484,   // gOverlayTemplate_Battle
     0x00, 0x10, 0x40, 0x6C,
@@ -49,6 +50,53 @@ static const PkNdsFieldGame HEARTGOLD_US = {
     2,
     0x30,         // BattleSystem.ctx
     0x08,         // BattleContext.command (5 at the command menus, 22 running a move's script: headless dumps)
+};
+
+// ES/FR HeartGold & SoulSilver field/battle profiles (callSet=0 to avoid EN-only call stubs;
+// sFieldSysPtr and gOverlayTemplate_Battle verified against retail ROMs).
+static const PkNdsFieldGame HEARTGOLD_ES = {
+    "HeartGold (Spain)",
+    0x021D4158 + 32,
+    0x020FA46C,
+    0x00, 0x10, 0x40, 0x6C,
+    0x18,
+    0x14, 0x920, 0x921,
+    0x20,
+    0, 0, 0,
+    1,
+    0,
+    0x30,
+    0x08,
+};
+
+static const PkNdsFieldGame SOULSILVER_ES = {
+    "SoulSilver (Spain)",
+    0x021D4158 + 64,
+    0x020FA474,
+    0x00, 0x10, 0x40, 0x6C,
+    0x18,
+    0x14, 0x920, 0x921,
+    0x20,
+    0, 0, 0,
+    1,
+    0,
+    0x30,
+    0x08,
+};
+
+static const PkNdsFieldGame HEARTGOLD_FR = {
+    "HeartGold / SoulSilver (France)",
+    0x021D4158 + 32,
+    0x020FA468,
+    0x00, 0x10, 0x40, 0x6C,
+    0x18,
+    0x14, 0x920, 0x921,
+    0x20,
+    0, 0, 0,
+    1,
+    0,
+    0x30,
+    0x08,
 };
 
 // Black (USA / Europe, IRBO rev 0): no decomp, so from headless captures (nds_dump dumps of the field, a text box, the X
@@ -107,7 +155,10 @@ enum { AVATAR_WALKING = 0, AVATAR_CYCLING = 1, AVATAR_SURFING = 2 };
 const PkNdsFieldGame* pk_nds_field_game(const char code[4], int revision)
 {
     if (memcmp(code, "CPUE", 4) == 0 && revision == 1) return &PLATINUM_US_REV1;
-    if ((memcmp(code, "IPKE", 4) == 0 || memcmp(code, "IPGE", 4) == 0) && revision == 0) return &HEARTGOLD_US;
+    if ((memcmp(code, "IPKE", 4) == 0 || memcmp(code, "IPGE", 4) == 0) && (revision == 0 || revision == 10)) return &HEARTGOLD_US;
+    if (memcmp(code, "IPKS", 4) == 0 && (revision == 0 || revision == 10)) return &HEARTGOLD_ES;
+    if (memcmp(code, "IPGS", 4) == 0 && (revision == 0 || revision == 10)) return &SOULSILVER_ES;
+    if ((memcmp(code, "IPKF", 4) == 0 || memcmp(code, "IPGF", 4) == 0) && (revision == 0 || revision == 10)) return &HEARTGOLD_FR;
     if (memcmp(code, "IRBO", 4) == 0 && revision == 0) return &BLACK_US;
     return 0;
 }

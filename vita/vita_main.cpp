@@ -43,6 +43,8 @@ unsigned int sceLibcHeapSize = 112 * 1024 * 1024;
 // Override VitaSDK's tiny 32 KB default pthread stack size so std::thread workers
 // (SoftRenderer, WideAccess::Draw, ListHelper) never overflow their stacks.
 extern "C" unsigned int _pthread_stack_default_user = 512 * 1024;
+// 1 MB main thread stack so main() + rcheevos game-set/RichPresence parsing never overflow.
+unsigned int sceUserMainThreadStackSize = 1024 * 1024;
 
 namespace
 {
@@ -85,7 +87,19 @@ bool file_exists(const std::string& path)
     return true;
 }
 
-std::string find_rom_in_dir(const char* dir_path)
+bool rom_matches_lang(const std::string& path, char want_lang_char)
+{
+    if (!want_lang_char) return true;
+    FILE* f = fopen(path.c_str(), "rb");
+    if (!f) return false;
+    char hdr[0x10] = {};
+    const size_t got = fread(hdr, 1, sizeof(hdr), f);
+    fclose(f);
+    return got == sizeof(hdr) && hdr[0x0C] == 'I' && hdr[0x0D] == 'P' &&
+           (hdr[0x0E] == 'K' || hdr[0x0E] == 'G') && hdr[0x0F] == want_lang_char;
+}
+
+std::string find_rom_in_dir(const char* dir_path, char prefer_lang_char = 0)
 {
     DIR* d = opendir(dir_path);
     if (!d) return {};
@@ -98,7 +112,14 @@ std::string find_rom_in_dir(const char* dir_path)
     }
     closedir(d);
     std::sort(candidates.begin(), candidates.end());
-    return candidates.empty() ? std::string() : candidates.front();
+    if (candidates.empty()) return {};
+    if (prefer_lang_char)
+    {
+        for (const std::string& p : candidates)
+            if (rom_matches_lang(p, prefer_lang_char))
+                return p;
+    }
+    return candidates.front();
 }
 
 std::string detect_save_name(const std::string& rom_path)
@@ -244,6 +265,7 @@ bool Start(int& argc, char**& argv)
     ensure_dir(kDataRoot);
     ensure_dir(kRomsDir);
     ensure_dir(kSavesDir);
+    ensure_dir((std::string(kDataRoot) + "/cheats").c_str());
 
     std::string log_path = std::string(kDataRoot) + "/game.log";
     if (FILE* logf = freopen(log_path.c_str(), "w", stderr))
@@ -265,7 +287,7 @@ bool Start(int& argc, char**& argv)
 #ifndef VITA_LANG_STR
 #define VITA_LANG_STR "EN"
 #endif
-    fprintf(stderr, "[vita] build=vita-perf-pass-40 (v0.9.5 lang=%s) requestedARM=%dMHz result=0x%08x\n",
+    fprintf(stderr, "[vita] build=vita-perf-pass-42 (v1.0.0 lang=%s) requestedARM=%dMHz result=0x%08x\n",
             VITA_LANG_STR, VITA_CPU_MHZ, (unsigned)clockResult);
 
     // Move main thread off Core 0 BEFORE SDL_Init / audio / splash so child OS threads inherit Core 2,
@@ -274,6 +296,8 @@ bool Start(int& argc, char**& argv)
     ProbeCore3();
     start_async_log_thread();
 
+    const char want_lang_char = (strcmp(VITA_LANG_STR, "ES") == 0) ? 'S'
+                              : (strcmp(VITA_LANG_STR, "FR") == 0) ? 'F' : 'E';
 #ifdef VITA_GAME_SS
     const char* preferred[] = {
         "ux0:data/" VITA_DATA_DIR_STR "/soulsilver.nds",
@@ -285,12 +309,31 @@ bool Start(int& argc, char**& argv)
         "ux0:data/" VITA_DATA_DIR_STR "/roms/heartgold.nds",
     };
 #endif
+    // First prefer a ROM matching this binary's language (supports switching between multiple
+    // regional ROMs via the LiveArea Language Switcher), then fall back to the default ROM order.
     for (const char* p : preferred)
     {
-        if (file_exists(p))
+        if (file_exists(p) && rom_matches_lang(p, want_lang_char))
         {
             g_romPath = p;
             break;
+        }
+    }
+    if (g_romPath.empty())
+    {
+        std::string cand = find_rom_in_dir(kRomsDir, want_lang_char);
+        if (!cand.empty() && rom_matches_lang(cand, want_lang_char)) g_romPath = cand;
+    }
+    if (g_romPath.empty())
+    {
+        std::string cand = find_rom_in_dir(kDataRoot, want_lang_char);
+        if (!cand.empty() && rom_matches_lang(cand, want_lang_char)) g_romPath = cand;
+    }
+    if (g_romPath.empty())
+    {
+        for (const char* p : preferred)
+        {
+            if (file_exists(p)) { g_romPath = p; break; }
         }
     }
     if (g_romPath.empty()) g_romPath = find_rom_in_dir(kRomsDir);

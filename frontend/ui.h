@@ -1,3 +1,4 @@
+// Modified 2026 for PS Vita port (partial tile upload optimization).
 // Software-drawn overlay: pause menu, touch cursor and status messages.
 // Drawn into an ARGB buffer the size of the output, so the window and the
 // headless screenshots show the same thing.
@@ -50,7 +51,9 @@ struct Canvas
     // The rectangle that has been drawn into since the last Clear. Only that part is
     // cleared and sent to the screen: the canvas is as large as the window.
     int x0d = 0, y0d = 0, x1d = 0, y1d = 0;
+    int ux0 = 0, uy0 = 0, ux1 = 0, uy1 = 0; // optional sub-rect to upload when reusing cached texture
     bool Dirty() const { return x1d > x0d && y1d > y0d; }
+    void ClearUploadRect() { ux0 = uy0 = ux1 = uy1 = 0; }
     void Clear()
     {
         for (int yy = y0d; yy < y1d; yy++)
@@ -58,6 +61,7 @@ struct Canvas
         x0d = w;
         y0d = h;
         x1d = y1d = 0;
+        ClearUploadRect();
     }
 
     void Fill(int x, int y, int rw, int rh, uint32_t argb)
@@ -578,6 +582,7 @@ struct Menu
     // chosen tile over it. Drawn whole each time, the Switch took about 200 ms a press.)
     mutable std::vector<uint32_t> tilesBase;
     mutable std::string tilesBaseKey;
+    mutable int tilesLastSelected = -1;
     void DrawTiles(Canvas& c, const std::string& hint) const
     {
         std::string key = std::to_string(c.w) + "x" + std::to_string(c.h) + " " + std::to_string(c.BackdropSig()) + " " + std::to_string(columns) + " " + std::to_string(npFocus) + " " + hint + "|" +
@@ -588,11 +593,36 @@ struct Menu
         const bool reuse = key == tilesBaseKey && tilesBase.size() == c.px.size() && tileX.size() == items.size() && tileSize > 0;
         if (reuse)
         {
+            if (tilesLastSelected >= 0 && tilesLastSelected < (int)tileX.size() && c.Dirty())
+            {
+                const int s = tileSize, m = s / 4 + 4;
+                const int ox0 = std::max(0, tileX[tilesLastSelected] - m), oy0 = std::max(0, tileY[tilesLastSelected] - m);
+                const int ox1 = std::min(c.w, tileX[tilesLastSelected] + s + m), oy1 = std::min(c.h, tileY[tilesLastSelected] + s + m);
+                for (int yy = oy0; yy < oy1; yy++)
+                    std::copy(&tilesBase[(size_t)yy * c.w + ox0], &tilesBase[(size_t)yy * c.w + ox1], &c.px[(size_t)yy * c.w + ox0]);
+                const int ni = (npFocus < 0 && selected >= 0 && selected < (int)tileX.size()) ? selected : -1;
+                int ux0 = ox0, uy0 = oy0, ux1 = ox1, uy1 = oy1;
+                if (ni >= 0)
+                {
+                    ux0 = std::min(ux0, std::max(0, tileX[ni] - m));
+                    uy0 = std::min(uy0, std::max(0, tileY[ni] - m));
+                    ux1 = std::max(ux1, std::min(c.w, tileX[ni] + s + m));
+                    uy1 = std::max(uy1, std::min(c.h, tileY[ni] + s + m));
+                }
+                DrawChosenTile(c);
+                Glass::Mark(c, 0, 0, c.w, c.h);
+                c.ux0 = ux0; c.uy0 = uy0; c.ux1 = ux1; c.uy1 = uy1;
+                tilesLastSelected = ni;
+                return;
+            }
             std::copy(tilesBase.begin(), tilesBase.end(), c.px.begin());
             Glass::Mark(c, 0, 0, c.w, c.h);
+            c.ClearUploadRect();
             DrawChosenTile(c);
+            tilesLastSelected = (npFocus < 0 && selected >= 0 && selected < (int)tileX.size()) ? selected : -1;
             return;
         }
+        c.ClearUploadRect();
         const bool solid = Glass::Backdrop(c);
         int scale = std::min(c.w, c.h) / 240;
         if (scale < 1) scale = 1;
@@ -650,6 +680,7 @@ struct Menu
         tilesBase = c.px;
         tilesBaseKey = key;
         DrawChosenTile(c);
+        tilesLastSelected = (npFocus < 0 && selected >= 0 && selected < (int)tileX.size()) ? selected : -1;
     }
     mutable bool tilesSolid = false;
     mutable int tilesLabelScale = 1, tilesScale = 1;
@@ -683,9 +714,11 @@ struct Menu
     // code's name (32 letters) fits beside "< OFF >".
     void Draw(Canvas& c, const std::string& title, const std::string& hint, const std::string& note = "", int boxUnits = 0) const
     {
-        if (style == 1) { DrawSettings(c, title, hint); return; }
-        if (style == 2) { DrawDialog(c, title, note, hint); return; }
+        if (style == 1) { tilesLastSelected = -1; c.ClearUploadRect(); DrawSettings(c, title, hint); return; }
+        if (style == 2) { tilesLastSelected = -1; c.ClearUploadRect(); DrawDialog(c, title, note, hint); return; }
         if (columns > 0) { DrawTiles(c, hint); return; }
+        tilesLastSelected = -1;
+        c.ClearUploadRect();
         int scale = std::min(c.w, c.h) / 240;
         if (scale < 1) scale = 1;
         if (touchRows > 1.0f) scale = std::max(scale, (int)std::lround(scale * touchRows * 0.9f)); // (phones: bigger for a finger)

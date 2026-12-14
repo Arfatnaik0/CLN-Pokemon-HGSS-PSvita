@@ -3,15 +3,34 @@
 # for Pokemon HeartGold (PKMNHG001) and Pokemon SoulSilver (PKMNSS001).
 set -euo pipefail
 
-export VITASDK="${VITASDK:-/home/arfat00/vitasdk}"
+export VITASDK="${VITASDK:-$HOME/vitasdk}"
 export PATH="$VITASDK/bin:$PATH"
 
-VERSION="${VITA_RELEASE_VERSION:-v0.9.5}"
-VITA_SFO_VER="${VITA_SFO_VER:-00.95}"
+VERSION="${VITA_RELEASE_VERSION:-v1.0.0}"
+VITA_SFO_VER="${VITA_SFO_VER:-01.00}"
 JOBS="${JOBS:-$(nproc)}"
+MAX_PARALLEL="${MAX_PARALLEL:-4}"
 REGEN=0
-if [[ "${1:-}" == "--regen" ]]; then
-  REGEN=1
+RECONFIGURE=0
+ONLY=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --regen) REGEN=1; RECONFIGURE=1; shift ;;
+    --reconfigure) RECONFIGURE=1; shift ;;
+    --serial) MAX_PARALLEL=1; shift ;;
+    --parallel)
+      if [[ $# -lt 2 ]]; then echo "ERROR: --parallel requires a number" >&2; exit 1; fi
+      MAX_PARALLEL="$2"; shift 2 ;;
+    --only)
+      if [[ $# -lt 2 ]]; then echo "ERROR: --only requires a target" >&2; exit 1; fi
+      ONLY="$2"; shift 2 ;;
+    *) echo "Usage: $0 [--regen] [--reconfigure] [--serial] [--parallel N] [--only HG|SS|HG_EN|...|launchers]" >&2; exit 1 ;;
+  esac
+done
+
+CCACHE_ARGS=()
+if command -v ccache >/dev/null 2>&1; then
+  CCACHE_ARGS=(-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache)
 fi
 
 build_lang_self() {
@@ -76,16 +95,19 @@ build_lang_self() {
     rm -f "${build_dir}"/libgamecode_*.a
   fi
 
-  cmake -B "${build_dir}" -GNinja -DCMAKE_BUILD_TYPE=Release \
-    -DCMAKE_TOOLCHAIN_FILE="$VITASDK/share/vita.toolchain.cmake" \
-    -DVITA_GAME="${game}" \
-    -DVITA_LANG="${lang}" \
-    -DVITA_MAIN_SHIFT="${main_shift}" \
-    -DVITA_FIELD_SHIFT="${field_shift}" \
-    -DVITA_BSS_SHIFT="${field_shift}" \
-    -DVITA_BUILD_SELF_ONLY=ON \
-    -DSSR_GENERATED_DIR="${PWD}/${gen_dir}" \
-    -DSSR_ARM7_DIR="${PWD}/${arm7_dir}"
+  if [[ "${RECONFIGURE}" -eq 1 || ! -f "${build_dir}/build.ninja" || CMakeLists.txt -nt "${build_dir}/build.ninja" ]]; then
+    cmake -B "${build_dir}" -GNinja -DCMAKE_BUILD_TYPE=Release \
+      -DCMAKE_TOOLCHAIN_FILE="$VITASDK/share/vita.toolchain.cmake" \
+      "${CCACHE_ARGS[@]}" \
+      -DVITA_GAME="${game}" \
+      -DVITA_LANG="${lang}" \
+      -DVITA_MAIN_SHIFT="${main_shift}" \
+      -DVITA_FIELD_SHIFT="${field_shift}" \
+      -DVITA_BSS_SHIFT="${field_shift}" \
+      -DVITA_BUILD_SELF_ONLY=ON \
+      -DSSR_GENERATED_DIR="${PWD}/${gen_dir}" \
+      -DSSR_ARM7_DIR="${PWD}/${arm7_dir}"
+  fi
 
   ninja -C "${build_dir}" -j"${JOBS}" eboot.bin
 
@@ -111,9 +133,9 @@ build_lang_self() {
   fi
 
   local btag
-  btag=$(strings "${elf}" | grep -m1 "vita-perf-pass-40 (${VERSION} lang=%s)" || true)
+  btag=$(strings "${elf}" | grep -m1 "vita-perf-pass-42 (${VERSION} lang=%s)" || true)
   if [[ -z "${btag}" ]]; then
-    echo "ERROR: Missing expected build tag 'vita-perf-pass-40 (${VERSION} lang=%s)' in ${elf}!" >&2
+    echo "ERROR: Missing expected build tag 'vita-perf-pass-42 (${VERSION} lang=%s)' in ${elf}!" >&2
     exit 1
   fi
 }
@@ -127,7 +149,8 @@ build_launcher() {
     -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard \
     -Wl,-q -Wl,-z,nocopyreloc -Wl,--defsym=__sce_headroom=0x10000 \
     "-DVITA_GAME_${game}=1" vita/vita_launcher.c \
-    -o "build-vita-launcher/launcher_${gl}.elf" -lSceAppMgr_stub
+    -o "build-vita-launcher/launcher_${gl}.elf" \
+    -lSceAppMgr_stub -lSceAppUtil_stub -lSceDisplay_stub -lSceCtrl_stub -lSceTouch_stub -lSceSysmem_stub
 
   local rel_cnt
   rel_cnt=$(arm-vita-eabi-readelf -r "build-vita-launcher/launcher_${gl}.elf" | grep -c "R_ARM_" || true)
@@ -178,6 +201,75 @@ package_vpk() {
   local sfo="build-vita-launcher/param_${gl}.sfo"
   vita-mksfoex -s TITLE_ID="${titleid}" -s APP_VER="${VITA_SFO_VER}" -d ATTRIBUTE2=12 "${appname}" "${sfo}"
 
+  # Generate sleek, minimal 200x60 RGBA LiveArea pill button ("LANGUAGES"), a 2x2 transparent
+  # touch-target image (hit.png), and composite the un-squashed 320x184 startup.png logo cleanly
+  # onto bg.png at bottom-right so ad1 frame6+frame7 act as an invisible full-logo Play button.
+  local lang_png="build-vita-launcher/lang_${gl}.png"
+  local bg_png="build-vita-launcher/bg_${gl}.png"
+  local hit_png="build-vita-launcher/hit.png"
+  python3 - "${game}" "${lang_png}" "${scesys}/livearea/contents/bg.png" "${scesys}/livearea/contents/startup.png" "${bg_png}" "${hit_png}" << 'PYEOF'
+import sys
+from PIL import Image, ImageDraw, ImageFont
+
+game, out_path, src_bg, src_logo, out_bg, out_hit = sys.argv[1:7]
+# Render at 2x resolution then downsample with LANCZOS for crisp anti-aliased capsule & typography
+S = 2
+W, H = 200 * S, 60 * S
+img = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+draw = ImageDraw.Draw(img)
+
+# 14px left/bottom transparent padding so the capsule floats cleanly at bottom-left
+x0, y0, x1, y1 = 14 * S, 6 * S, 186 * S, 48 * S
+rad = (y1 - y0) // 2
+
+# Soft drop shadow
+draw.rounded_rectangle([x0, y0 + 3 * S, x1, y1 + 3 * S], radius=rad, fill=(0, 0, 0, 110))
+
+# Translucent dark glass capsule matching HG warm obsidian / SS deep ocean
+bg_fill = (24, 18, 12, 205) if game == "HG" else (12, 20, 34, 205)
+rim = (232, 186, 84, 235) if game == "HG" else (190, 214, 238, 235)
+inner_hi = (255, 240, 195, 55) if game == "HG" else (220, 238, 255, 55)
+
+draw.rounded_rectangle([x0, y0, x1, y1], radius=rad, fill=bg_fill, outline=rim, width=2 * S)
+draw.rounded_rectangle([x0 + 2 * S, y0 + 2 * S, x1 - 2 * S, y1 - 2 * S], radius=rad - 2 * S, outline=inner_hi, width=1 * S)
+
+def load_font(sz):
+    for p in (
+        "frontend/fonts/Nunito-Bold.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+    ):
+        try:
+            return ImageFont.truetype(p, sz)
+        except Exception:
+            pass
+    return ImageFont.load_default()
+
+font = load_font(18 * S)
+text = "LANGUAGES"
+tb = draw.textbbox((0, 0), text, font=font)
+tw, th = tb[2] - tb[0], tb[3] - tb[1]
+tx = (x0 + x1 - tw) // 2 - tb[0]
+ty = (y0 + y1 - th) // 2 - tb[1]
+draw.text((tx, ty + S), text, fill=(0, 0, 0, 140), font=font)
+draw.text((tx, ty), text, fill=(252, 248, 240, 255), font=font)
+
+out = img.resize((W // S, H // S), Image.LANCZOS)
+out.save(out_path, format="PNG", optimize=True)
+
+# Composite startup.png (320x184) onto bg.png (840x500) at 100% native aspect ratio at bottom-right.
+bg = Image.open(src_bg).convert("RGBA")
+logo = Image.open(src_logo).convert("RGBA")
+lx = bg.width - logo.width - 12
+ly = bg.height - logo.height - 10
+bg.alpha_composite(logo, (lx, ly))
+# Quantize cleanly to 256-color palette PNG (matches Sony LiveArea bg.png spec & keeps file compact).
+bg.convert("RGB").quantize(colors=256, method=Image.Quantize.MEDIANCUT).save(out_bg, format="PNG", optimize=True)
+
+# 2x2 fully transparent PNG for invisible frame6/frame7 click hitboxes.
+Image.new("RGBA", (2, 2), (0, 0, 0, 0)).save(out_hit, format="PNG")
+PYEOF
+
   mkdir -p vpk
   rm -f "${vpk_out}"
 
@@ -206,9 +298,11 @@ package_vpk() {
     -a "melonDS/src/net/libslirp/COPYRIGHT=licenses/libslirp.txt" \
     -a "frontend/pokedaisy/NOTICE=licenses/PokeDaisy.txt" \
     -a "${scesys}/icon0.png=sce_sys/icon0.png" \
-    -a "${scesys}/livearea/contents/bg.png=sce_sys/livearea/contents/bg.png" \
+    -a "${bg_png}=sce_sys/livearea/contents/bg.png" \
     -a "${scesys}/livearea/contents/startup.png=sce_sys/livearea/contents/startup.png" \
-    -a "${scesys}/livearea/contents/template.xml=sce_sys/livearea/contents/template.xml" \
+    -a "${lang_png}=sce_sys/livearea/contents/lang.png" \
+    -a "${hit_png}=sce_sys/livearea/contents/hit.png" \
+    -a "${scesys}/livearea/contents/template_multilang.xml=sce_sys/livearea/contents/template.xml" \
     "${vpk_out}"
 
   unzip -tq "${vpk_out}"
@@ -221,6 +315,8 @@ package_vpk() {
     sce_sys/icon0.png \
     sce_sys/livearea/contents/bg.png \
     sce_sys/livearea/contents/startup.png \
+    sce_sys/livearea/contents/lang.png \
+    sce_sys/livearea/contents/hit.png \
     sce_sys/livearea/contents/template.xml \
     LICENSE NOTICE CREDITS_REPOS.md; do
     if ! unzip -Z1 "${vpk_out}" | grep -qx "${req}"; then
@@ -231,22 +327,88 @@ package_vpk() {
   ls -lh "${vpk_out}"
 }
 
-# 1. Build all 6 language .self binaries
-build_lang_self HG EN "ROM/Pokemon - HeartGold Version (Europe).nds"                        layouts/heartgold-eu.json    0   0
-build_lang_self HG ES "ROM/4832 - Pokemon - Edicion Oro HeartGold (Spain) [b].nds"          layouts/heartgold-es.json   -8  32
-build_lang_self HG FR "ROM/Pokemon - Version Or HeartGold (France).nds"                     layouts/heartgold-fr.json    0  32
+want_target() {
+  local key="$1"
+  [[ -z "${ONLY}" || "${ONLY}" == "${key}" || "${ONLY}" == "${key%%_*}" ]]
+}
 
-build_lang_self SS EN "ROM/Pokemon - SoulSilver Version (Europe).nds"                       layouts/soulsilver-us.json   0   0
-build_lang_self SS ES "ROM/4833 - Pokemon - Edicion Plata SoulSilver (Spain).nds"           layouts/soulsilver-es.json   0  64
-build_lang_self SS FR "ROM/Pokemon - Version Argent SoulSilver (France).nds"                layouts/soulsilver-fr.json   0  32
+# 1. Build language .self binaries (runs up to MAX_PARALLEL targets concurrently to saturate multi-core CPUs)
+SELF_TARGETS=(
+  "HG|EN|ROM/Pokemon - HeartGold Version (Europe).nds|layouts/heartgold-eu.json|0|0"
+  "HG|ES|ROM/4832 - Pokemon - Edicion Oro HeartGold (Spain) [b].nds|layouts/heartgold-es.json|-8|32"
+  "HG|FR|ROM/Pokemon - Version Or HeartGold (France).nds|layouts/heartgold-fr.json|0|32"
+  "SS|EN|ROM/Pokemon - SoulSilver Version (Europe).nds|layouts/soulsilver-us.json|0|0"
+  "SS|ES|ROM/4833 - Pokemon - Edicion Plata SoulSilver (Spain).nds|layouts/soulsilver-es.json|0|64"
+  "SS|FR|ROM/Pokemon - Version Argent SoulSilver (France).nds|layouts/soulsilver-fr.json|0|32"
+)
 
-# 2. Build both launchers
-build_launcher HG
-build_launcher SS
+ACTIVE_SPECS=()
+for spec in "${SELF_TARGETS[@]}"; do
+  IFS='|' read -r g l _ _ _ _ <<< "${spec}"
+  if want_target "${g}_${l}"; then
+    ACTIVE_SPECS+=("${spec}")
+  fi
+done
 
-# 3. Package both multi-language VPKs
-package_vpk HG
-package_vpk SS
+if [[ "${#ACTIVE_SPECS[@]}" -gt 0 ]]; then
+  # Divide ninja -j across concurrent language builds so memory stays well within 16 GB RAM.
+  CONC="${MAX_PARALLEL}"
+  if [[ "${CONC}" -gt "${#ACTIVE_SPECS[@]}" ]]; then CONC="${#ACTIVE_SPECS[@]}"; fi
+  if [[ "${CONC}" -lt 1 ]]; then CONC=1; fi
+  PER_JOB=$(( (JOBS + CONC - 1) / CONC ))
+  if [[ "${PER_JOB}" -lt 2 ]]; then PER_JOB=2; fi
+
+  if [[ "${CONC}" -eq 1 ]]; then
+    for spec in "${ACTIVE_SPECS[@]}"; do
+      IFS='|' read -r g l r lay ms fs <<< "${spec}"
+      build_lang_self "${g}" "${l}" "${r}" "${lay}" "${ms}" "${fs}"
+    done
+  else
+    echo "[multilang] Building ${#ACTIVE_SPECS[@]} language targets in parallel (concurrency=${CONC}, ninja -j${PER_JOB} each)"
+    mkdir -p build-vita-launcher/logs
+    PIDS=()
+    LABELS=()
+    FAIL=0
+    reap_one() {
+      local pid="${PIDS[0]}"
+      local lbl="${LABELS[0]}"
+      PIDS=("${PIDS[@]:1}")
+      LABELS=("${LABELS[@]:1}")
+      if wait "${pid}"; then
+        echo "[multilang] <- finished ${lbl}"
+        grep -E "^\[multilang\] (HG|SS)_" "build-vita-launcher/logs/${lbl}.log" || true
+      else
+        echo "ERROR: ${lbl} failed! Last 40 lines of log:" >&2
+        tail -n 40 "build-vita-launcher/logs/${lbl}.log" >&2
+        FAIL=1
+      fi
+    }
+    for spec in "${ACTIVE_SPECS[@]}"; do
+      while [[ "${#PIDS[@]}" -ge "${CONC}" ]]; do
+        reap_one
+      done
+      IFS='|' read -r g l r lay ms fs <<< "${spec}"
+      log="build-vita-launcher/logs/${g}_${l}.log"
+      echo "[multilang] -> started ${g}_${l} (log: ${log})"
+      ( JOBS="${PER_JOB}" build_lang_self "${g}" "${l}" "${r}" "${lay}" "${ms}" "${fs}" ) > "${log}" 2>&1 &
+      PIDS+=("$!")
+      LABELS+=("${g}_${l}")
+    done
+    while [[ "${#PIDS[@]}" -gt 0 ]]; do
+      reap_one
+    done
+    if [[ "${FAIL}" -ne 0 ]]; then exit 1; fi
+  fi
+fi
+
+# 2. Build launchers
+if [[ -z "${ONLY}" || "${ONLY}" == "HG" || "${ONLY}" == "launchers" ]]; then build_launcher HG; fi
+if [[ -z "${ONLY}" || "${ONLY}" == "SS" || "${ONLY}" == "launchers" ]]; then build_launcher SS; fi
+
+# 3. Package multi-language VPKs
+if [[ -z "${ONLY}" || "${ONLY}" == "HG" || "${ONLY}" == "launchers" ]]; then package_vpk HG; fi
+if [[ -z "${ONLY}" || "${ONLY}" == "SS" || "${ONLY}" == "launchers" ]]; then package_vpk SS; fi
 
 echo "[multilang] DONE!"
-sha256sum "vpk/Pokemon-HeartGold-${VERSION}.vpk" "vpk/Pokemon-SoulSilver-${VERSION}.vpk"
+ls -lh vpk/Pokemon-*-"${VERSION}".vpk 2>/dev/null || true
+sha256sum vpk/Pokemon-*-"${VERSION}".vpk 2>/dev/null || true

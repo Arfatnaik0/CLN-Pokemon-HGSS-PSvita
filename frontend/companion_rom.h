@@ -6,6 +6,7 @@
 #include "companion_icons.h"
 #include "companion_data.h"
 #include "companion_art.h"
+#include "companion_types.h"
 #include <map>
 #include <sstream>
 #include <cctype>
@@ -191,6 +192,94 @@ inline Bytes RomArm9(RomView rom)
     size_t length=end-ram;auto unpacked=UnpackBlz(Bytes(arm.begin(),arm.begin()+length));
     if(unpacked.empty()||unpacked.size()+arm.size()-length>0x400000)return {};
     unpacked.insert(unpacked.end(),arm.begin()+length,arm.end());return unpacked;
+}
+// Read and optionally BLZ-decompress an ARM9 overlay by overlay ID from the player's ROM.
+inline Bytes RomOverlay(RomView rom, uint32_t overlayId)
+{
+    if (rom.size() < 0x200) return {};
+    const uint32_t ovtOff = U32(rom.data() + 0x50), ovtSize = U32(rom.data() + 0x54);
+    const uint32_t fatOff = U32(rom.data() + 0x48), fatSize = U32(rom.data() + 0x4C);
+    const size_t entryOff = (size_t)overlayId * 32u;
+    if (!Range(ovtSize, entryOff, 32) || !Range(rom.size(), ovtOff, ovtSize) || !Range(rom.size(), fatOff, fatSize))
+        return {};
+    auto readSlice = [&](size_t off, size_t len) -> Bytes {
+        if (!len || len > 32u * 1024u * 1024u || !Range(rom.size(), off, len)) return {};
+#ifdef __vita__
+        if (off + len > VitaPlatform::RomPrefixBytes())
+        {
+            Bytes buf(len);
+            VitaPlatform::ReadRomBytes((uint32_t)off, (uint32_t)len, buf.data());
+            return buf;
+        }
+#endif
+        return Bytes(rom.data() + off, rom.data() + off + len);
+    };
+    Bytes entry = readSlice((size_t)ovtOff + entryOff, 32);
+    if (entry.size() != 32) return {};
+    const uint32_t fileId = U32(entry.data() + 24);
+    const uint32_t flags = U32(entry.data() + 28);
+    if (!Range(fatSize, (size_t)fileId * 8u, 8)) return {};
+    Bytes fatEnt = readSlice((size_t)fatOff + (size_t)fileId * 8u, 8);
+    if (fatEnt.size() != 8) return {};
+    const uint32_t begin = U32(fatEnt.data()), end = U32(fatEnt.data() + 4);
+    if (end < begin) return {};
+    Bytes raw = readSlice(begin, end - begin);
+    if (raw.empty()) return {};
+    if ((flags >> 24) & 1u)
+    {
+        const size_t compLen = std::min<size_t>(flags & 0xFFFFFFu, raw.size());
+        if (compLen >= 8)
+        {
+            Bytes unpacked = UnpackBlz(Bytes(raw.begin(), raw.begin() + compLen));
+            if (!unpacked.empty())
+            {
+                if (compLen < raw.size())
+                    unpacked.insert(unpacked.end(), raw.begin() + compLen, raw.end());
+                return unpacked;
+            }
+        }
+    }
+    return raw;
+}
+// Locate Gen 4's battle type-effectiveness triple table (atk, def, mult in {0, 5, 20})
+// structurally inside overlay 12 using the Foresight (0xFE, 0xFE, 0x00) and end (0xFF, 0xFF, 0x00) sentinels.
+inline bool LoadHgssTypeChart(RomView rom, int16_t chart[18][18])
+{
+    Bytes ov12 = RomOverlay(rom, 12);
+    if (ov12.size() < 400) return false;
+    auto validTriple = [](uint8_t atk, uint8_t def, uint8_t mult) {
+        return atk < 18 && atk != 9 && def < 18 && def != 9 && (mult == 0 || mult == 5 || mult == 20);
+    };
+    for (size_t i = 300; i + 12 <= ov12.size(); i++)
+    {
+        if (ov12[i] != 0xFE || ov12[i + 1] != 0xFE || ov12[i + 2] != 0x00) continue;
+        // After (0xFE, 0xFE, 0x00), Gen 4 stores the Foresight-overridden immunities then (0xFF, 0xFF, 0x00).
+        size_t end = i + 3;
+        int tail = 0;
+        while (end + 3 <= ov12.size() && tail < 8 && validTriple(ov12[end], ov12[end + 1], ov12[end + 2]))
+        {
+            end += 3;
+            tail++;
+        }
+        if (tail < 1 || end + 3 > ov12.size()) continue;
+        if (ov12[end] != 0xFF || ov12[end + 1] != 0xFF || ov12[end + 2] != 0x00) continue;
+        size_t start = i;
+        while (start >= 3 && validTriple(ov12[start - 3], ov12[start - 2], ov12[start - 1]))
+            start -= 3;
+        const size_t beforeCount = (i - start) / 3;
+        if (beforeCount < 90 || beforeCount > 200) continue;
+        for (int a = 0; a < 18; a++)
+            for (int d = 0; d < 18; d++)
+                chart[a][d] = 100;
+        for (size_t p = start; p < end; p += 3)
+        {
+            if (p == i) continue; // skip Foresight separator
+            const uint8_t atk = ov12[p], def = ov12[p + 1], mult = ov12[p + 2];
+            chart[atk][def] = (mult == 0) ? 0 : (mult == 5 ? 50 : 200);
+        }
+        return true;
+    }
+    return false;
 }
 struct Metadata
 {
@@ -591,6 +680,7 @@ struct Metadata
     }
     void Load(RomView rom,const std::string& code,const Profile& profile)
     {
+        CompanionTypes::Reset();
         if(!profile.supported)return;
         gen5=profile.gen5;
         const std::string family=code.substr(0,std::min<size_t>(3,code.size()));
@@ -601,6 +691,12 @@ struct Metadata
         const bool b2=family=="IRE"||family=="IRD";
         auto msg=Narc(RomFile(rom,gen5?"a/0/0/2":hg?"a/0/2/7":"msgdata/pl_msg.narc"));
         auto bank=[&](int n){return n>=0&&n<(int)msg.size()?Text(msg[n],gen5):std::vector<std::string>{};};
+        if(hg)
+        {
+            int16_t typeChart[18][18];
+            const bool hasChart = LoadHgssTypeChart(rom, typeChart);
+            CompanionTypes::LoadFromRom(bank(735), hasChart ? typeChart : nullptr, hasChart);
+        }
         auto upper=[](std::string t){for(char& ch:t)ch=(char)std::toupper((unsigned char)ch);return t;};
         auto checked=[&](int n,int entry,const char* want)
         {

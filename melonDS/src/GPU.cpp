@@ -1284,7 +1284,14 @@ void GPU::StartScanline(u32 line) noexcept
 
             if (DispStat[0] & (1<<3)) NDS.SetIRQ(0, IRQ_VBlank);
             if (DispStat[1] & (1<<3)) NDS.SetIRQ(1, IRQ_VBlank);
-            if (NDS.HLE7Enabled && NDS.HLE7) NDS.HLE7->OnFrame();
+            if (NDS.HLE7Enabled && NDS.HLE7)
+            {
+                NDS.HLE7->OnFrame();
+                // ARM7 HLE bypasses ARM7::IRQ() where melonDS normally invokes AREngine::RunCheats().
+                // Run enabled Action Replay codes once per VBlank here (zero cost when empty).
+                if (!NDS.AREngine.Cheats.empty())
+                    NDS.AREngine.RunCheats();
+            }
 
             GPU2D_A.VBlank();
             GPU2D_B.VBlank();

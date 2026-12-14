@@ -6,32 +6,47 @@ Native-speed single-screen **16:9 widescreen (`960×544`)** PlayStation Vita por
   <img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" alt="Buy Me A Coffee" style="height: 45px !important;width: 162px !important;">
 </a> <br><br>
 
-| Widescreen 3D Overworld (`vitaGL`) | Single-Screen 16:9 Battle |
+| Widescreen 3D Overworld + Companion HUD (`60 FPS`) | Single-Screen 16:9 Battle |
 | :---: | :---: |
-| ![HeartGold Overworld](images/HeartGold-1.png) | ![HeartGold Battle](images/HeartGold-3.png) |
+| ![Companion HUD Overworld](images/Companion-HUD.png) | ![HeartGold Battle](images/HeartGold-3.png) |
+| **Fulldex Pause Menu (`3×2` Glass UI)** | **Action Replay Cheats Menu** |
+| ![Fulldex Menu](images/Fulldex-Menu.png) | ![Cheats Menu](images/Cheats-Menu.png) |
+| **Frameless LiveArea + Language Button** | **Dynamic Language Switcher (`EN` / `ES` / `FR`)** |
+| ![LiveArea Languages](images/LiveArea-Languages.png) | ![Language Switcher](images/Language-Switcher.png) |
 | **Single-Screen Menu & PlayStation Prompts** | **SoulSilver 3D Title Screen** |
 | ![HeartGold Menu](images/HeartGold-2.png) | ![SoulSilver Title](images/SoulSilver-1.png) |
 
 ## Features
 
-- Dedicated PS Vita LiveArea builds for **Pokémon HeartGold (`PKMNHG001`)** and **Pokémon SoulSilver (`PKMNSS001`)**.
-- **Multi-Language Single-VPK Support (`EN` / `ES` / `FR`):** Auto-detect launcher inspects your ROM header at boot and loads the matching English, Spanish, or French binary automatically (only one language binary is loaded into RAM at a time).
+- Dedicated PS Vita LiveArea builds for **Pokémon HeartGold (`PKMNHG001`)** and **Pokémon SoulSilver (`PKMNSS001`)** with frameless LiveArea artwork and a bottom-left **LANGUAGES** shortcut.
+- **Dynamic Multi-Language Single-VPK (`EN` / `ES` / `FR`):** Switch between **Auto-Detect**, **English**, **Español**, and **Français** directly from LiveArea — only one language binary is loaded into RAM at a time.
+- **Fulldex Pause Menu (`Select + Start`):** Vita-optimized `3×2` glass tile UI with **Cheats**, **Companion**, **RetroAchievements**, and **Settings** (**FPS Counter**, **Scanlines**, **LCD Grid**, **Sharp / Smooth** scaling, **Playback**, and **Sound**).
+- **RetroAchievements Support:** Native PS Vita HTTPS (`libcurl` + `mbedTLS` with TLS verification), persistent login tokens, async ROM hashing, and off-core achievement evaluation so gameplay stays locked at 60 FPS.
+- **Action Replay Cheats Support:** Load per-game `.txt` cheat lists from `ux0:data/PKMNHG/cheats/<GAMECODE>.txt` or `ux0:data/PKMNSS/cheats/<GAMECODE>.txt` with live on/off toggling and clean code restoration.
+- **Companion Mode & Live HUD:** 100% ROM-driven type names, matchups, live battle info, and a lightweight 60 FPS in-game HUD (party HP, Johto minimap, location, money, clock, and Vita battery).
 - Single-screen **`960×544` (16:9 widescreen)** rendering with a direct raw-to-`vitaGL` hardware 3D pipeline (overworld, title screen, intro, battles, bag), hardware 2D-over-3D alpha blending (Ilex Forest canopy, fog, gyms), single-pass widened battle strips, and smart HUD overlays.
 - Static AOT ARMv7-A game execution (**~99.8% native ARM9**, zero runtime JIT/interpreter) paired with 100% native ARM7 HLE and Nitro Sound playback (`444 MHz` default, optional `333 MHz` build).
 - Full **4-core PS Vita threading** with **CapUnlocker Core 3** support for parallel 3D geometry, widescreen scene lists, 2D PPU scanlines, and async battle widening.
 - Dynamic in-memory **PlayStation button prompts** (`×`, `○`, `△`, `□`) across Menus, Battles, **Pokédex**, and **Pokégear Town Map** — overlaid at runtime without modifying your `.nds` ROM on disk.
 - **`96 MB` demand-paged ROM cache** (`64 KB` pages with speculative read-ahead) to eliminate mid-gameplay SD card stutters.
-- Independent saves, config, and logs stored in `ux0:data/PKMNHG/` and `ux0:data/PKMNSS/`.
+- Independent saves, cheats, config, and logs stored in `ux0:data/PKMNHG/` and `ux0:data/PKMNSS/`.
 
-## Supported Languages
+## Supported Languages & ROMs
 
-Both **HeartGold** and **SoulSilver** single-VPK builds automatically detect your ROM's language from its 4-byte NDS header game code:
+Both **HeartGold** and **SoulSilver** single-VPK builds automatically detect your ROM's language from its 4-byte NDS header game code (or let you choose manually from the LiveArea **LANGUAGES** screen):
 
 | Language | HeartGold Game Code | SoulSilver Game Code | Status |
 | :--- | :---: | :---: | :--- |
 | **English (EN)** | `IPKE` | `IPGE` | Supported |
-| **Spanish (ES)** | `IPKS` | `IPGS` | Supported *(Experimental in `v0.9.5`)* |
-| **French (FR)** | `IPKF` | `IPGF` | Supported *(Experimental in `v0.9.5`)* |
+| **Spanish (ES)** | `IPKS` | `IPGS` | Supported |
+| **French (FR)** | `IPKF` | `IPGF` | Supported |
+
+### Compatible ROM Hacks
+Because this port runs via static AOT recompilation of retail `IPKE`/`IPGE` (and `IPKS`/`IPGS`/`IPKF`/`IPGF`) code, **data-only ROM hacks** (new encounters, trainers, items, maps, sprites, scripts, and randomized ROMs) work out of the box when patched onto a supported base ROM:
+- **Drayano's Pokémon Sacred Gold & Storm Silver** *(Classic / non-Fairy-type patch — the Fairy-type patch uses custom ARM9 code)*
+- **Universal Pokémon Randomizer (UPR / ZX)** *(HG/SS EN, ES, FR)*
+- **Pokémon Golden Edition / Silver Edition** & **HG/SS Quality-of-Life / Trade-Evolution patches** *(data-only patches)*
+- *Note: ROM hacks that inject major custom ARM9 C/ASM code (such as `hg-engine`-based hacks like Aurora Crystal or heavy Fairy-type/Mega Evolution engine overhauls) are not supported.*
 
 ## Controls
 
@@ -39,7 +54,7 @@ Both **HeartGold** and **SoulSilver** single-VPK builds automatically detect you
 - **Cross (`×`) / Circle (`○`):** DS **A** / **B**.
 - **Triangle (`△`) / Square (`□`):** DS **X** / **Y** (`□` also toggles Running Shoes in the X-Menu).
 - **Start:** DS **Start**.
-- **Select + Start:** Open the Pause Menu (Save States, Cheats, Playback, Controls & Settings).
+- **Select + Start:** Open the Fulldex Pause Menu (Cheats, Companion, RetroAchievements, Display/Playback/Sound Settings).
 - **L1 + R1:** Toggle experimental Fast-Forward.
 - **L1 / Select:** Toggle collapsible bottom-screen drawer.
 - **R1 (Hold):** Hold bottom-screen touch view.

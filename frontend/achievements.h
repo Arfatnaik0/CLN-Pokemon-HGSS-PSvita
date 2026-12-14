@@ -1,4 +1,5 @@
 #pragma once
+// Modified 2026 for PS Vita port (async ROM hashing, off-core worker & badge throttling).
 // RetroAchievements (retroachievements.org), casual mode only: the player's own account, the
 // game's achievement set found by the ROM's fingerprint, unlocks sent as they happen. Built on
 // RetroAchievements' rcheevos library (thirdparty/rcheevos, its rc_client); achievements.cpp ties
@@ -38,11 +39,15 @@ void Start(Account* account, const std::string& product, std::function<void()> s
 // before the ROM is let go of (the cartridge keeps its own copy).
 std::string Fingerprint(const std::vector<uint8_t>& rom);
 std::string Fingerprint(const uint8_t* data, size_t size);
+// Streamed file-based DS fingerprint (safe on memory-constrained platforms like PS Vita).
+std::string FingerprintFile(const std::string& path);
 // The same for a Game Boy Advance ROM, of the ROM as it is sold: a widescreen patch put on as
 // the game starts is not part of it (that would be a ROM RetroAchievements does not know).
 std::string FingerprintGba(const std::vector<uint8_t>& rom);
 // The game, once its console exists and achievements have started: its fingerprint.
 void SetGame(melonDS::NDS* nds, const std::string& fingerprint);
+// Async file-based DS fingerprint + SetGame on the background worker (zero UI stall on Vita).
+void SetGameFileAsync(melonDS::NDS* nds, const std::string& romPath);
 // A GBA game instead (mGBA). RetroAchievements asks for its internal work RAM from 0 (32 KB),
 // external work RAM from 0x8000 (256 KB) and save RAM from 0x48000 (64 KB). `read` is called on
 // the thread that calls DoFrame and Pump, and stays valid until ClearGame.
@@ -58,6 +63,8 @@ void BeginSession(Account* account, const std::string& product, std::function<vo
 void EndSession();
 // Whether this game's achievements are being followed (on, logged in, a set found, no cheats).
 bool Active();
+// Whether a RetroAchievements game set has been identified and loaded (even if cheats pause unlocks).
+bool Loaded();
 
 // On the emulation's thread, after each emulated frame (each of fast forward's too).
 void DoFrame();
@@ -74,9 +81,11 @@ void SetOn(bool on);
 void Login(const std::string& user, const std::string& password);
 void Logout();
 std::string AccountLine(); // the user name, "NOT LOGGED IN", "LOGGING IN...", "LOGIN FAILED"
+std::string GameTitle();   // the identified game's title once loaded (empty otherwise)
 std::string GameLine();    // "12 OF 50 UNLOCKED", "NONE FOR THIS ROM", "LOADING...", ...
 std::string Detail();      // what went wrong last (a login, the game's set), for a hint line
 bool LoggedIn();           // an account is kept (its token)
+unsigned StateVersion();   // increments on every login/load/toggle/cheat state change
 // The game's achievements for the pause menu's ACHIEVEMENTS list: unlocked ones first, then the
 // rest, each as the set has them (empty until the set is loaded).
 struct Row
@@ -94,7 +103,7 @@ std::vector<Row> List();
 // in grey, as the server shows one not yet earned), or false while it is on its way: asked for the
 // first time it is wanted. BadgeVersion goes up as each comes, for the pause menu to draw again.
 void SetBadgeFolder(const std::string& folder);
-bool Badge(const std::string& name, bool locked, std::vector<uint32_t>& argb, int& w, int& h);
+bool Badge(const std::string& name, bool locked, std::vector<uint32_t>& argb, int& w, int& h, bool fetch = true);
 unsigned BadgeVersion();
 bool Busy();               // a login or the game's set is on its way
 

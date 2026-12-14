@@ -1,3 +1,4 @@
+// Modified 2026 for PS Vita port (libcurl + mbedTLS HTTPS backend with embedded root CA bundle).
 // RetroAchievements' internet requests (achievements.cpp), each platform its own way:
 //   Windows  WinHTTP, part of Windows (nothing more to ship)
 //   Linux    the system's libcurl, opened when first needed (every desktop Linux and SteamOS has
@@ -23,6 +24,19 @@
 #include <cstdlib>
 #include <mutex>
 #include <switch.h>
+#include <curl/curl.h>
+#elif defined(__vita__)
+#include <algorithm>
+#include <atomic>
+#include <cstring>
+#include <cstdlib>
+#include <mutex>
+#include <vector>
+#include <psp2/sysmodule.h>
+#include <psp2/kernel/processmgr.h>
+#include <psp2/kernel/threadmgr.h>
+#include <psp2/net/net.h>
+#include <psp2/net/netctl.h>
 #include <curl/curl.h>
 #endif
 
@@ -556,6 +570,259 @@ void HttpStop(bool on)
 
 bool EnsureNetwork() { return OpenNetworkOnce(); }
 void ShutdownNetwork() { CloseNetwork(); }
+
+#elif defined(__vita__)
+#include "vita_ca_bundle.h"
+
+const char* SystemName() { return "PS Vita"; }
+bool Available() { return true; }
+
+namespace
+{
+std::mutex g_vitaNetMtx;
+std::mutex g_vitaCurlMtx;
+std::atomic<bool> g_vitaStop{false};
+std::atomic<int> g_vitaBusy{0};
+bool g_vitaNetUp = false;
+bool g_vitaModulesLoaded = false;
+bool g_vitaNetInit = false;
+bool g_vitaNetCtlInit = false;
+bool g_vitaCurlInit = false;
+void* g_vitaNetMem = nullptr;
+CURL* g_vitaCurl = nullptr;
+constexpr size_t kVitaNetPoolSize = 256u * 1024u;
+
+bool OpenVitaNetworkOnce(std::string& error, bool acquireBusy = false)
+{
+    std::lock_guard<std::mutex> lock(g_vitaNetMtx);
+    if (acquireBusy && g_vitaStop.load()) { error = "stopped"; return false; }
+    if (g_vitaNetUp)
+    {
+        if (acquireBusy) g_vitaBusy++;
+        return true;
+    }
+    if (!g_vitaModulesLoaded)
+    {
+        sceSysmoduleLoadModule(SCE_SYSMODULE_NET);
+        g_vitaModulesLoaded = true;
+    }
+    if (!g_vitaNetInit)
+    {
+        int r = sceNetShowNetstat();
+        if (r == (int)SCE_NET_ERROR_ENOTINIT)
+        {
+            g_vitaNetMem = malloc(kVitaNetPoolSize);
+            if (!g_vitaNetMem) { error = "out of memory for SceNet"; return false; }
+            SceNetInitParam param{};
+            param.memory = g_vitaNetMem;
+            param.size = (int)kVitaNetPoolSize;
+            param.flags = 0;
+            r = sceNetInit(&param);
+            if (r < 0)
+            {
+                free(g_vitaNetMem);
+                g_vitaNetMem = nullptr;
+                char buf[64];
+                snprintf(buf, sizeof(buf), "sceNetInit failed (0x%08X)", (unsigned)r);
+                error = buf;
+                return false;
+            }
+            g_vitaNetInit = true;
+        }
+    }
+    if (!g_vitaNetCtlInit)
+    {
+        const int r = sceNetCtlInit();
+        if (r >= 0) g_vitaNetCtlInit = true;
+    }
+    if (!g_vitaCurlInit)
+    {
+        if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK)
+        {
+            error = "curl_global_init failed";
+            return false;
+        }
+        g_vitaCurlInit = true;
+    }
+    g_vitaNetUp = true;
+    if (acquireBusy) g_vitaBusy++;
+    return true;
+}
+
+void CloseVitaNetwork()
+{
+    g_vitaStop = true;
+    for (int i = 0; i < 100 && g_vitaBusy.load() > 0; i++)
+        sceKernelDelayThread(10000);
+    std::lock_guard<std::mutex> lock(g_vitaNetMtx);
+    if (!g_vitaNetUp) return;
+    // Never tear down libcurl/SceNet or free g_vitaNetMem while a request is still in flight;
+    // process exit will reclaim the resources safely without risking UAF.
+    if (g_vitaBusy.load() > 0) return;
+    {
+        std::lock_guard<std::mutex> curlLock(g_vitaCurlMtx);
+        if (g_vitaCurl) { curl_easy_cleanup(g_vitaCurl); g_vitaCurl = nullptr; }
+    }
+    if (g_vitaCurlInit) { curl_global_cleanup(); g_vitaCurlInit = false; }
+    if (g_vitaNetCtlInit) { sceNetCtlTerm(); g_vitaNetCtlInit = false; }
+    if (g_vitaNetInit) { sceNetTerm(); g_vitaNetInit = false; }
+    if (g_vitaNetMem) { free(g_vitaNetMem); g_vitaNetMem = nullptr; }
+    g_vitaNetUp = false;
+}
+
+struct VitaSink
+{
+    std::string* body;
+    size_t limit;
+};
+
+size_t VitaCurlWrite(char* data, size_t size, size_t count, void* user)
+{
+    VitaSink* out = static_cast<VitaSink*>(user);
+    const size_t total = size * count;
+    if (out->body->size() + total > out->limit) return 0;
+    out->body->append(data, total);
+    return total;
+}
+
+int VitaCurlProgress(void*, curl_off_t, curl_off_t, curl_off_t, curl_off_t)
+{
+    return g_vitaStop.load() ? 1 : 0;
+}
+
+bool VitaRequest(const HttpCall& call, int& status, std::string& body, std::string& error)
+{
+    status = 0;
+    body.clear();
+    if (g_vitaStop.load()) { error = "stopped"; return false; }
+    if (!OpenVitaNetworkOnce(error, true)) return false;
+
+    struct BusyGuard { ~BusyGuard() { g_vitaBusy--; } } busy;
+    if (g_vitaStop.load()) { error = "stopped"; return false; }
+
+    int netState = SCE_NETCTL_STATE_DISCONNECTED;
+    if (sceNetCtlInetGetState(&netState) >= 0 && netState != SCE_NETCTL_STATE_CONNECTED)
+    {
+        error = "Wi-Fi not connected";
+        return false;
+    }
+
+    // Serialize & reuse a persistent CURL handle to keep TCP + TLS 1.3 connections alive
+    // across login2 -> achievementsets -> startsession (avoids ~2s/request software TLS handshakes).
+    std::lock_guard<std::mutex> curlLock(g_vitaCurlMtx);
+    if (!g_vitaCurl) g_vitaCurl = curl_easy_init();
+    if (!g_vitaCurl) { error = "curl_easy_init failed"; return false; }
+    CURL* c = g_vitaCurl;
+    curl_easy_reset(c);
+
+    curl_slist* headers = nullptr;
+    for (const std::string& h : call.headers)
+        headers = curl_slist_append(headers, h.c_str());
+
+    const char* ua = call.userAgent.empty() ? "Pokemon-Fulldex" : call.userAgent.c_str();
+    curl_easy_setopt(c, CURLOPT_URL, call.url.c_str());
+    curl_easy_setopt(c, CURLOPT_USERAGENT, ua);
+    curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 15L);
+    curl_easy_setopt(c, CURLOPT_TIMEOUT, call.timeout > 0 ? call.timeout : 30L);
+    curl_easy_setopt(c, CURLOPT_BUFFERSIZE, 16384L);
+    curl_easy_setopt(c, CURLOPT_TCP_KEEPALIVE, 1L);
+    // Enable gzip/deflate decompression (-lz) to cut large achievementsets JSON payloads ~8-10x.
+    curl_easy_setopt(c, CURLOPT_ACCEPT_ENCODING, "");
+    // Verify TLS peer + hostname against our embedded public root CA bundle (GTS/ISRG/DigiCert).
+    curl_blob caBlob = {};
+    caBlob.data = (void*)kVitaCaBundlePem;
+    caBlob.len = sizeof(kVitaCaBundlePem) - 1;
+    caBlob.flags = CURL_BLOB_NOCOPY;
+    curl_easy_setopt(c, CURLOPT_CAINFO_BLOB, &caBlob);
+    curl_easy_setopt(c, CURLOPT_SSL_VERIFYPEER, 1L);
+    curl_easy_setopt(c, CURLOPT_SSL_VERIFYHOST, 2L);
+    curl_easy_setopt(c, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4);
+
+    const bool sends = !call.body.empty() || call.method == "POST" || call.method == "PUT" || call.method == "PATCH";
+    if (sends)
+    {
+        curl_easy_setopt(c, CURLOPT_POSTFIELDSIZE, (long)call.body.size());
+        curl_easy_setopt(c, CURLOPT_POSTFIELDS, call.body.data());
+    }
+    if (call.method != (sends ? "POST" : "GET"))
+        curl_easy_setopt(c, CURLOPT_CUSTOMREQUEST, call.method.c_str());
+    if (headers) curl_easy_setopt(c, CURLOPT_HTTPHEADER, headers);
+
+    VitaSink sink = { &body, call.limit };
+    curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, VitaCurlWrite);
+    curl_easy_setopt(c, CURLOPT_WRITEDATA, &sink);
+    curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, VitaCurlProgress);
+    curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
+
+    const uint64_t t0 = sceKernelGetProcessTimeWide();
+    const CURLcode res = curl_easy_perform(c);
+    const unsigned ms = (unsigned)((sceKernelGetProcessTimeWide() - t0) / 1000u);
+    long code = 0;
+    curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &code);
+    if (res != CURLE_OK)
+    {
+        error = std::string("no connection (") + curl_easy_strerror(res) + ")";
+        // Drop potentially wedged socket so next call starts fresh.
+        curl_easy_cleanup(g_vitaCurl);
+        g_vitaCurl = nullptr;
+    }
+    // Extract redacted action tag (r=...) from POST/URL for game.log diagnostics (never logs tokens/passwords).
+    std::string action = "get";
+    const size_t rp = call.body.find("r=");
+    if (rp != std::string::npos)
+    {
+        const size_t amp = call.body.find('&', rp + 2);
+        action = call.body.substr(rp + 2, amp == std::string::npos ? std::string::npos : amp - (rp + 2));
+    }
+    fprintf(stderr, "[achievements] http r=%s res=%d status=%ld bytes=%u ms=%u\n",
+            action.c_str(), (int)res, code, (unsigned)body.size(), ms);
+    fflush(stderr);
+
+    if (headers) curl_slist_free_all(headers);
+    status = (int)code;
+    return res == CURLE_OK;
+}
+}
+
+static HttpCall VitaPostCall(const std::string& url, const std::string& post, const std::string& contentType,
+                             const std::string& userAgent, long timeout, size_t limit)
+{
+    HttpCall c;
+    c.method = post.empty() ? "GET" : "POST";
+    c.url = url;
+    if (!post.empty() && !contentType.empty()) c.headers.push_back("Content-Type: " + contentType);
+    c.body = post;
+    c.userAgent = userAgent;
+    c.timeout = timeout;
+    c.limit = limit;
+    return c;
+}
+
+bool HttpRequest(const HttpCall& call, int& status, std::string& body, std::string& error)
+{
+    return VitaRequest(call, status, body, error);
+}
+
+bool HttpPost(const std::string& url, const std::string& post, const std::string& contentType,
+              const std::string& userAgent, int& status, std::string& body, std::string& error)
+{
+    return VitaRequest(VitaPostCall(url, post, contentType, userAgent, 30L, 8u << 20), status, body, error);
+}
+
+bool HttpDownload(const std::string& url, const std::string& userAgent, int& status, std::string& body, std::string& error)
+{
+    return VitaRequest(VitaPostCall(url, "", "", userAgent, 120L, 16u << 20), status, body, error);
+}
+
+void HttpStop(bool on) { g_vitaStop = on; }
+bool EnsureNetwork()
+{
+    std::string err;
+    return OpenVitaNetworkOnce(err);
+}
+void ShutdownNetwork() { CloseVitaNetwork(); }
 
 #elif defined(__APPLE__)
 

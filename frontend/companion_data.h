@@ -1,4 +1,5 @@
 #pragma once
+// Modified 2026 for PS Vita port (runtime HG/SS regional BSS/main shifts & live battle reader).
 // Read-only DS companion data, adapted from PokeDaisy Gen4Reader/Gen5Reader (GPL-3.0).
 // Based on PokeDaisy by Lidor Itzhari - https://github.com/lidor30/pokedaisy
 // Reference: 52f959770de4085bacfda16e6d77be7e91134bc4. No ROM or save writes.
@@ -206,20 +207,19 @@ struct Profile
     uint32_t system=0;
     bool gen5Battle=false;
     uint32_t battleProc=93; // (the battle's process id: Black and White 93, Black 2 and White 2 0xA7)
+    int32_t bssShift=0;
+    int32_t mainShift=0;
 };
 inline Profile ProfileFor(const std::string& code, int revision)
 {
     Profile p;
     const std::string family=code.size()>=3?code.substr(0,3):code;
-    // (The US carts, whose addresses are known; then each game's other carts and revisions, the
-    // same save layout found in memory by looking.)
-#ifndef VITA_BSS_SHIFT
-#define VITA_BSS_SHIFT 0
-#endif
-#ifndef VITA_MAIN_SHIFT
-#define VITA_MAIN_SHIFT 0
-#endif
-    const uint32_t hgssSavePtr = 0x021D2228u + (uint32_t)(VITA_BSS_SHIFT);
+    // Runtime regional BSS/main shifts for HeartGold/SoulSilver EU/ES/FR ROMs.
+    int32_t bssShift = 0, mainShift = 0;
+    if (code == "IPKS") { bssShift = 32; mainShift = -8; }
+    else if (code == "IPKF" || code == "IPGF") { bssShift = 32; mainShift = 0; }
+    else if (code == "IPGS") { bssShift = 64; mainShift = 0; }
+    const uint32_t hgssSavePtr = (uint32_t)((int32_t)0x021D2228 + bssShift);
     if((code=="IPKE" || code=="IPGE") && revision==0)
         p={true,false,hgssSavePtr,0x10,0x90,0x644,0x12B8,0x1234,0x64,0x6909,493,{165,50,101,12,40,64,24,30}};
     // (Other HeartGold and SoulSilver revisions tested (rev 10 / ES / FR) keep the save and the
@@ -242,6 +242,8 @@ inline Profile ProfileFor(const std::string& code, int revision)
     else if(family=="IRE" || family=="IRD")
         p={true,true,0,0,0x18E00,0x18400,0x21400,0x19500,0x19400,0,649,{310,83,109,48,64}};
     p.hgss=family=="IPK" || family=="IPG";
+    p.bssShift=bssShift;
+    p.mainShift=mainShift;
     p.misc=family=="IRE" || family=="IRD" ? 0x21100 : 0x21200;
     // (Black 2's found in savestates: the player's map and position at [[0x021410F4]+0x1C]+0x114;
     // White 2's the same instructions' 0x02141134. Their battles not yet mapped.)
@@ -374,7 +376,7 @@ inline Snapshot Read(const Profile& p,const Reader& read)
         auto trainer=bytes(base+p.trainer,0x20);if(!trainer.empty())s.badges=trainer[0x1A]|(p.hgss?trainer[0x1F]<<8:0);
         if(trainer.size()>=0x18)s.money=U32(trainer.data()+0x14); // (PKHeX SAV4: the trainer's money, at 0x14 in its block)
         const bool hg=p.hgss;
-        const uint32_t hgFieldPtr = 0x021D4158u + (uint32_t)(VITA_BSS_SHIFT);
+        const uint32_t hgFieldPtr = (uint32_t)((int32_t)0x021D4158 + p.bssShift);
         uint32_t field=p.pointer?pointer(hg?hgFieldPtr:0x021C07DCu):0,avatar=MainRange(field,0x44)?pointer(field+(hg?0x40:0x3C)):0;
         uint32_t object=MainRange(avatar,0x34)?pointer(avatar+0x30):0;
         auto coordinates=MainRange(object,0x70)?bytes(object+0x64,12):Bytes{};
@@ -390,11 +392,11 @@ inline Snapshot Read(const Profile& p,const Reader& read)
     uint32_t battle=0;
     if(!p.gen5 && (p.hgss || p.pointer==0x021C0794))
     {
-        const uint32_t fsPtr = p.hgss ? (0x021D4158u + (uint32_t)(VITA_BSS_SHIFT)) : 0x021C07DCu;
+        const uint32_t fsPtr = p.hgss ? (uint32_t)((int32_t)0x021D4158 + p.bssShift) : 0x021C07DCu;
         uint32_t fs=pointer(fsPtr),manager=MainRange(fs,4)?pointer(fs):0;
         uint32_t child=MainRange(manager,8)?pointer(manager+4):0;
         const bool inBattle = p.hgss
-            ? (MainRange(child,0x20) && pointer(child)==(0x0203E3A9u + (uint32_t)(VITA_MAIN_SHIFT)) && pointer(child+0x0C)==12u)
+            ? (MainRange(child,0x20) && pointer(child)==(uint32_t)((int32_t)0x0203E3A9 + p.mainShift) && pointer(child+0x0C)==12u)
             : (MainRange(child,0x20) && pointer(child)==pointer(0x020EA358u));
         if(inBattle)
         {

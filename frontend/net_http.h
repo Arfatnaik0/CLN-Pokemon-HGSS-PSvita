@@ -1,4 +1,5 @@
 #pragma once
+// Modified 2026 for PS Vita port (HttpStop / ShutdownNetwork declarations).
 // One internet request, any method, with headers and a body that may be binary. Each platform
 // does it its own way (achievements_http.cpp, achievements_http_apple.mm); RetroAchievements and
 // cloud saves both use it.

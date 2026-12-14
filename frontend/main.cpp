@@ -6877,9 +6877,9 @@ int main(int argc, char** argv)
                    "Fill the whole screen, with no window border.", "Borderless, so other windows still come up at once.");
 #endif
 #endif
+#endif
             toggle(M_SMOOTH, "SMOOTH SCALING", Glass::I_GRID, Menu::P_SMOOTH, cfg.smooth,
                    "Soften the pixels when the picture is made larger.", "Off keeps every pixel sharp, as the DS drew it.");
-#endif
             section("OVERLAYS & INFORMATION", Glass::I_LAYERS);
 #ifndef __vita__
             // (Black and Black 2; SoulSilver has a layout of its own. Black 2 has no STRIP.)
@@ -8344,6 +8344,7 @@ int main(int argc, char** argv)
     auto resetGame = [&]() {
         rewindHistory.Clear();
         pk_nds_call_reset();
+        Achievements::Reset();
 #ifdef __vita__
         if (audio) clearAudio();
         nds->HLE7Enabled = !opt.lockstep && !(std::getenv("SSR_ARM7_LLE") && std::getenv("SSR_ARM7_LLE")[0] == '1');
@@ -9738,11 +9739,13 @@ int main(int argc, char** argv)
 #ifdef __vita__
                 // Ignore analog stick jitter and rear touchpad noise so menuKeep is not defeated
                 // every frame (avoids continuous 55ms redraw + 40ms vitaGL texture-upload stalls).
-                const bool axisNoise = (ev.type == SDL_JOYAXISMOTION || ev.type == SDL_CONTROLLERAXISMOTION ||
-                                        ev.type == SDL_JOYBALLMOTION || ev.type == SDL_JOYHATMOTION);
+                const bool isAxisEvent = (ev.type == SDL_JOYAXISMOTION || ev.type == SDL_CONTROLLERAXISMOTION);
+                const bool axisNoise = isAxisEvent || ev.type == SDL_JOYBALLMOTION || ev.type == SDL_JOYHATMOTION;
                 const bool rearTouch = (ev.type == SDL_FINGERDOWN || ev.type == SDL_FINGERMOTION || ev.type == SDL_FINGERUP) &&
                                        ev.tfinger.touchId > 1;
-                if (!rearTouch && (!axisNoise || (menuPage == PAGE_KEYS && std::abs(ev.caxis.value) > 4096)))
+                const int axisVal = (ev.type == SDL_CONTROLLERAXISMOTION) ? (int)ev.caxis.value
+                                  : (ev.type == SDL_JOYAXISMOTION) ? (int)ev.jaxis.value : 0;
+                if (!rearTouch && (!axisNoise || (menuPage == PAGE_KEYS && isAxisEvent && std::abs(axisVal) > 4096)))
                     menuEvents++;
 #else
                 menuEvents++; // (the pause menu is drawn again after any input: see menuKeep)
@@ -10692,6 +10695,15 @@ int main(int argc, char** argv)
                         {
                             nds->SetNDSSave(restored.data(),(u32)restored.size());
                             Host::SaveData=restored;Host::SaveIsDirty=false;
+#ifdef __vita__
+                            if (ahead) emuThread.Wait();
+                            aheadCount = 0;
+                            aheadHead = 0;
+                            aheadRendered = false;
+                            for (int i = 0; i < 3; i++) aheadJobs[i].valid = false;
+                            audioStretch.Reset();
+                            nextTick = SDL_GetPerformanceCounter();
+#endif
                             resetGame();say("SAVE RESTORED - PREVIOUS SAVE KEPT");
                             menu.open=false;swallowMenuButtons=true;
                         }
@@ -10810,7 +10822,7 @@ int main(int argc, char** argv)
                 break;
             case M_RA:
 #ifdef __vita__
-                if (!opt.rom.empty())
+                if (cfg.ra.on && !opt.rom.empty())
                     Achievements::SetGameFileAsync(nds.get(), opt.rom);
 #endif
                 goPage(PAGE_RA, -1);
@@ -11246,6 +11258,7 @@ int main(int argc, char** argv)
         bool paused = menu.open || (!fastRequested && cfg.slowDivisor>1 && frame%cfg.slowDivisor!=0);
 #ifdef __vita__
         VitaDiag::paused.store(paused ? 1u : 0u, std::memory_order_relaxed);
+#endif
         static bool prevMenuOpen = false;
         if (menu.open != prevMenuOpen)
         {
@@ -11256,13 +11269,14 @@ int main(int argc, char** argv)
             }
             else
             {
+#ifdef __vita__
                 audioStretch.Reset();
                 if (audio) clearAudio();
                 nextTick = SDL_GetPerformanceCounter();
+#endif
             }
             prevMenuOpen = menu.open;
         }
-#endif
         int speed = 1;
         ffRefreshes = 1;
         if (!paused && !swallowMenuButtons)
@@ -13511,25 +13525,35 @@ int main(int argc, char** argv)
             canvas.Text((outW - tw) / 2 + 4 * sc, ty + 3 * sc, hint, sc, 0xFFFFFFFF);
             overlayUsed = true;
         }
-        if (frame < toastUntil)
-        {
-            int sc = outH / 240 < 1 ? 1 : outH / 240;
-            const int tw = Canvas::TextWidth(toast, sc) + 8 * sc;
-            // With on-screen controls, centred below their top row (L, MENU and R end at
-            // 12% of the height) instead of under the L button.
-            const bool controls = touchPadUsed && touchPad.visible;
-            const int tx = controls ? (outW - tw) / 2 : 0, ty = controls ? outH * 13 / 100 : 0;
-            // Fading out over its last second (on Vita while paused, keep solid so menuKeep avoids 60-frame redraw storms).
-            const uint32_t left = toastUntil - frame;
+            const bool toastActive = frame < toastUntil;
+            static bool prevToastActive = false;
+            if (toastActive || prevToastActive)
+            {
+                // Disable partial tile sub-upload when a toast is visible or just expired so
+                // (0, 0) toast regions are always uploaded and cleanly cleared.
+                menu.tilesLastSelected = -1;
+            }
+            prevToastActive = toastActive;
+            if (toastActive)
+            {
+                int sc = outH / 240 < 1 ? 1 : outH / 240;
+                const int tw = Canvas::TextWidth(toast, sc) + 8 * sc;
+                // With on-screen controls, centred below their top row (L, MENU and R end at
+                // 12% of the height) instead of under the L button.
+                const bool controls = touchPadUsed && touchPad.visible;
+                const int tx = controls ? (outW - tw) / 2 : 0, ty = controls ? outH * 13 / 100 : 0;
+                // Fading out over its last second (on Vita while paused, keep solid so menuKeep avoids 60-frame redraw storms).
+                const uint32_t left = toastUntil - frame;
 #ifdef __vita__
-            const uint32_t fade = (menu.open || left >= 60) ? 255 : left * 255 / 60;
+                const uint32_t fade = (menu.open || left >= 60) ? 255 : left * 255 / 60;
 #else
-            const uint32_t fade = left >= 60 ? 255 : left * 255 / 60;
+                const uint32_t fade = left >= 60 ? 255 : left * 255 / 60;
 #endif
-            canvas.Fill(tx, ty, tw, 13 * sc, ((0xC0 * fade / 255) << 24));
-            canvas.Text(tx + 4 * sc, ty + 3 * sc, toast, sc, (fade << 24) | 0xFFFFFF);
-            overlayUsed = true;
-        }
+                canvas.Fill(tx, ty, tw, 13 * sc, ((0xC0 * fade / 255) << 24));
+                canvas.Text(tx + 4 * sc, ty + 3 * sc, toast, sc, (fade << 24) | 0xFFFFFF);
+                canvas.ClearUploadRect();
+                overlayUsed = true;
+            }
         // The live companion: COMPANION WINDOW (beside the game), else HUD; STATUS BAR (ui_settings.h),
         // in its own layer (liveCanvas), drawn again only when what it shows changes.
         if (!menu.open && (cfg.companionOverlay || cfg.partyHud || cfg.statusBar) && companionSnapshot.ready && !opt.headless)

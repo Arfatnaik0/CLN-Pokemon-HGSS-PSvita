@@ -1,4 +1,5 @@
 #pragma once
+// Modified 2026 for PS Vita port (async ROM hashing, off-core worker & badge throttling).
 // RetroAchievements (retroachievements.org), casual mode only: the player's own account, the
 // game's achievement set found by the ROM's fingerprint, unlocks sent as they happen. Built on
 // RetroAchievements' rcheevos library (thirdparty/rcheevos, its rc_client); achievements.cpp ties

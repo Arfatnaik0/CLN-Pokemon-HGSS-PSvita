@@ -36,31 +36,19 @@ AREngine::AREngine(melonDS::NDS& nds) : NDS(nds)
 
 namespace
 {
-inline void ARWrite32(melonDS::NDS& nds, u32 addr, u32 val)
+template <typename T, void (melonDS::NDS::*WriteFn)(u32, T)>
+inline void ARWrite(melonDS::NDS& nds, u32 addr, T val)
 {
     const bool isRam = (addr & 0xFF000000u) == 0x02000000u;
-    const u32 aligned = addr & ~3u;
-    const u32 old = isRam ? *(const u32*)&nds.MainRAM[aligned & nds.MainRAMMask] : 0;
-    nds.ARM7Write32(addr, val);
-    if (isRam && old != val) rc_notify_ar_write(&nds.ARM9, aligned, 4u);
+    const u32 aligned = addr & ~(u32)(sizeof(T) - 1u);
+    T old = 0;
+    if (isRam) memcpy(&old, &nds.MainRAM[aligned & nds.MainRAMMask], sizeof(T));
+    (nds.*WriteFn)(addr, val);
+    if (isRam && old != val) rc_notify_ar_write(&nds.ARM9, aligned, (u32)sizeof(T), (u32)old);
 }
-
-inline void ARWrite16(melonDS::NDS& nds, u32 addr, u16 val)
-{
-    const bool isRam = (addr & 0xFF000000u) == 0x02000000u;
-    const u32 aligned = addr & ~1u;
-    const u16 old = isRam ? *(const u16*)&nds.MainRAM[aligned & nds.MainRAMMask] : 0;
-    nds.ARM7Write16(addr, val);
-    if (isRam && old != val) rc_notify_ar_write(&nds.ARM9, aligned, 2u);
-}
-
-inline void ARWrite8(melonDS::NDS& nds, u32 addr, u8 val)
-{
-    const bool isRam = (addr & 0xFF000000u) == 0x02000000u;
-    const u8 old = isRam ? nds.MainRAM[addr & nds.MainRAMMask] : 0;
-    nds.ARM7Write8(addr, val);
-    if (isRam && old != val) rc_notify_ar_write(&nds.ARM9, addr, 1u);
-}
+inline void ARWrite32(melonDS::NDS& nds, u32 addr, u32 val) { ARWrite<u32, &melonDS::NDS::ARM7Write32>(nds, addr, val); }
+inline void ARWrite16(melonDS::NDS& nds, u32 addr, u16 val) { ARWrite<u16, &melonDS::NDS::ARM7Write16>(nds, addr, val); }
+inline void ARWrite8(melonDS::NDS& nds, u32 addr, u8 val)   { ARWrite<u8,  &melonDS::NDS::ARM7Write8>(nds, addr, val); }
 }
 
 #define case16(x) \

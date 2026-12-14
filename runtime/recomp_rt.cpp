@@ -121,6 +121,7 @@ u32 rc_ephemeral_count = 0;
 
 struct RcArPatch { u32 addr; u8 orig; };
 std::vector<RcArPatch> rc_ar_sec0_patches;
+std::vector<RcArPatch> rc_ar_ovl_patches;
 std::vector<u8> rc_ar_bypass_chunk;
 bool rc_ar_has_bypass = false;
 bool rc_ar_sec0_dirty = false; // full fallback only if >256 chunks reachable
@@ -820,6 +821,7 @@ void rc_reset()
     rc_direct_fn.assign(rc_num_chunks, nullptr);
     rc_bios_irq_fn = nullptr;
     rc_ar_sec0_patches.clear();
+    rc_ar_ovl_patches.clear();
     rc_ar_bypass_chunk.clear();
     rc_ar_has_bypass = false;
     rc_ar_sec0_dirty = false;
@@ -1483,6 +1485,16 @@ static void RebuildArSection0Bypass(ARMv5* arm9)
                 const RcChunk& c = rc_chunks[cid];
                 if (c.start < secBase || c.end > secBase + secSize) continue;
                 bool hits = false;
+                auto hitsFrontier = [&](u32 tgt) -> bool {
+                    if (tgt >= c.start && tgt < c.end) return false;
+                    for (u32 fid : frontier)
+                    {
+                        const RcChunk& fc = rc_chunks[fid];
+                        if ((fc.section == 0u || fc.section == s) && tgt >= fc.start && tgt < fc.end)
+                            return true;
+                    }
+                    return false;
+                };
                 if (c.thumb)
                 {
                     for (u32 a = c.start; a + 2u <= c.end && !hits; a += 2u)
@@ -1515,18 +1527,8 @@ static void RebuildArSection0Bypass(ARMv5* arm9)
                             tgt = a + 4u + (u32)disp;
                             hasTgt = true;
                         }
-                        if (hasTgt && (tgt < c.start || tgt >= c.end))
-                        {
-                            for (u32 fid : frontier)
-                            {
-                                const RcChunk& fc = rc_chunks[fid];
-                                if ((fc.section == 0u || fc.section == s) && tgt >= fc.start && tgt < fc.end)
-                                {
-                                    hits = true;
-                                    break;
-                                }
-                            }
-                        }
+                        if (hasTgt && hitsFrontier(tgt))
+                            hits = true;
                     }
                 }
                 else
@@ -1539,19 +1541,10 @@ static void RebuildArSection0Bypass(ARMv5* arm9)
                         if (((w >> 25) & 7u) == 5u)
                         {
                             const s32 disp = ((s32)(w << 8) >> 6);
-                            const u32 tgt = a + 8u + (u32)disp;
-                            if (tgt < c.start || tgt >= c.end)
-                            {
-                                for (u32 fid : frontier)
-                                {
-                                    const RcChunk& fc = rc_chunks[fid];
-                                    if ((fc.section == 0u || fc.section == s) && tgt >= fc.start && tgt < fc.end)
-                                    {
-                                        hits = true;
-                                        break;
-                                    }
-                                }
-                            }
+                            const u32 hbit = ((w >> 28) == 0xFu) ? (((w >> 24) & 1u) << 1) : 0u;
+                            const u32 tgt = a + 8u + (u32)disp + hbit;
+                            if (hitsFrontier(tgt))
+                                hits = true;
                         }
                     }
                 }
@@ -1565,6 +1558,8 @@ static void RebuildArSection0Bypass(ARMv5* arm9)
         }
         frontier.swap(nextFrontier);
     }
+    if (!frontier.empty())
+        overflow = true;
 
     rc_ar_sec0_dirty = overflow;
     rc_ar_has_bypass = !overflow && totalBypassed > 0;
@@ -1576,10 +1571,28 @@ static void RebuildArSection0Bypass(ARMv5* arm9)
     fflush(stderr);
 }
 
-extern "C" void rc_notify_ar_write(ARMv5* arm9, u32 addr, u32 width)
+static bool AddrInSection0Chunk(u32 ba)
+{
+    if (rc_num_sections == 0) return false;
+    const u32 cp = CodePage(ba);
+    for (const PageChunkRange& r : pageChunks[cp])
+    {
+        if (r.section != 0u) continue;
+        for (u32 cid = r.first; cid < r.end; ++cid)
+        {
+            const RcChunk& c = rc_chunks[cid];
+            if (ba >= c.start && ba < c.end)
+                return true;
+        }
+    }
+    return false;
+}
+
+extern "C" void rc_notify_ar_write(ARMv5* arm9, u32 addr, u32 width, u32 oldVal)
 {
     if (!arm9) return;
-    const u32 a = kMainBase + (addr & 0x003FFFFFu);
+    const u32 mask = arm9->NDS.MainRAMMask;
+    const u32 a = kMainBase + (addr & mask);
     if (rc_num_sections > 0 && rc_sections[0].image &&
         a >= rc_sections[0].base && a < rc_sections[0].base + rc_sections[0].size)
     {
@@ -1587,13 +1600,15 @@ extern "C" void rc_notify_ar_write(ARMv5* arm9, u32 addr, u32 width)
         const u32 secSize = rc_sections[0].size;
         const u8* const img = rc_sections[0].image;
         const u8* const ram = arm9->NDS.MainRAM;
-        const u32 mask = arm9->NDS.MainRAMMask;
         bool changed = false;
         for (u32 i = 0; i < width; ++i)
         {
             const u32 ba = a + i;
             const u32 off = ba - secBase;
             if (off >= secSize) break;
+            // Only record/bypass writes that fall inside a compiled section-0 code chunk,
+            // never mutable .data variables inside section 0.
+            if (!AddrInSection0Chunk(ba)) continue;
             const u8 cur = ram[ba & mask];
             const u8 orig = img[off];
             size_t found = rc_ar_sec0_patches.size();
@@ -1619,13 +1634,34 @@ extern "C" void rc_notify_ar_write(ARMv5* arm9, u32 addr, u32 width)
         return;
     }
 
-    // Overlay / non-section-0 code page write: invalidate only the touched 4KB code page
-    // so Track A guarded direct calls & indirect cache fall back to interpreter for that chunk only.
+    // Overlay / non-section-0 code page write: record original bytes for code chunks so
+    // disabling the cheat restores them cleanly, and invalidate only the touched 4KB page.
     if (a >= kLowBase && a < kMainEnd)
     {
         const u32 cp = CodePage(a);
         if (!pageChunks[cp].empty())
         {
+            for (u32 i = 0; i < width; ++i)
+            {
+                const u32 ba = a + i;
+                bool inOvlChunk = false;
+                for (const PageChunkRange& r : pageChunks[cp])
+                {
+                    if (r.section == 0u) continue;
+                    for (u32 cid = r.first; cid < r.end; ++cid)
+                    {
+                        const RcChunk& c = rc_chunks[cid];
+                        if (ba >= c.start && ba < c.end) { inOvlChunk = true; break; }
+                    }
+                    if (inOvlChunk) break;
+                }
+                if (!inOvlChunk) continue;
+                bool exists = false;
+                for (const RcArPatch& p : rc_ar_ovl_patches)
+                    if (p.addr == ba) { exists = true; break; }
+                if (!exists)
+                    rc_ar_ovl_patches.push_back({ba, (u8)((oldVal >> (i * 8u)) & 0xFFu)});
+            }
             const u32 page = (a >> 12) & 0x7FFu;
             rc_ram_page_gen[page]++;
             rc_ram_page_active[page] = 0;
@@ -1639,15 +1675,25 @@ extern "C" void rc_notify_ar_write(ARMv5* arm9, u32 addr, u32 width)
 
 extern "C" void rc_ar_restore_code(ARMv5* arm9)
 {
-    if (rc_ar_sec0_patches.empty() && !rc_ar_has_bypass && !rc_ar_sec0_dirty) return;
+    if (rc_ar_sec0_patches.empty() && rc_ar_ovl_patches.empty() && !rc_ar_has_bypass && !rc_ar_sec0_dirty) return;
     if (arm9)
     {
         u8* const ram = arm9->NDS.MainRAM;
         const u32 mask = arm9->NDS.MainRAMMask;
         for (const RcArPatch& p : rc_ar_sec0_patches)
             ram[p.addr & mask] = p.orig;
+        for (const RcArPatch& p : rc_ar_ovl_patches)
+        {
+            ram[p.addr & mask] = p.orig;
+            const u32 page = (p.addr >> 12) & 0x7FFu;
+            rc_ram_page_gen[page]++;
+            rc_ram_page_active[page] = 0;
+            RestoreFastWriteRamPage(arm9, page);
+            InvalidatePageChains(p.addr);
+        }
     }
     rc_ar_sec0_patches.clear();
+    rc_ar_ovl_patches.clear();
     RebuildArSection0Bypass(arm9);
 }
 

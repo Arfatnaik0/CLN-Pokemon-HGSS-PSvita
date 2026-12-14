@@ -37,6 +37,22 @@ static uint32_t rc_hash_memref_key(uint32_t address, uint8_t size) {
   return ((address * 2654435761u) ^ ((uint32_t)size * 40503u)) & (RC_MEMREF_HASH_SIZE - 1u);
 }
 
+static void rc_memref_hash_destroy(rc_memrefs_t* pool) {
+  if (!pool || !pool->hash) return;
+  free(pool->hash->mem_nodes);
+  free(pool->hash->mod_nodes);
+  free(pool->hash);
+  pool->hash = NULL;
+}
+
+static uint32_t rc_mod_addr_key(const rc_operand_t* modifier) {
+  if (rc_operand_is_memref(modifier))
+    return modifier->value.memref ? modifier->value.memref->address : 0u;
+  if (modifier->type == RC_OPERAND_RECALL)
+    return 0u;
+  return modifier->value.num;
+}
+
 static uint32_t rc_hash_mod_memref_key(uint32_t mod_addr, uint8_t size, uint8_t modifier_type, const rc_operand_t* parent) {
   uint32_t h = (mod_addr * 2654435761u) ^ ((uint32_t)size * 40503u) ^ ((uint32_t)modifier_type * 2246822519u) ^ ((uint32_t)parent->type * 3266489917u);
   if (rc_operand_is_memref(parent) && parent->value.memref)
@@ -47,13 +63,14 @@ static uint32_t rc_hash_mod_memref_key(uint32_t mod_addr, uint8_t size, uint8_t 
   return h & (RC_MOD_MEMREF_HASH_SIZE - 1u);
 }
 
-static void rc_memref_hash_insert(rc_memref_hash_t* ht, rc_memref_t* memref) {
+static void rc_memref_hash_insert(rc_memrefs_t* pool, rc_memref_t* memref) {
+  rc_memref_hash_t* ht = pool ? pool->hash : NULL;
   uint32_t bucket, idx;
   if (!ht) return;
   if (ht->mem_count >= ht->mem_cap) {
     uint32_t new_cap = ht->mem_cap ? ht->mem_cap * 2u : 256u;
     rc_memref_hash_node_t* p = (rc_memref_hash_node_t*)realloc(ht->mem_nodes, new_cap * sizeof(*p));
-    if (!p) return;
+    if (!p) { rc_memref_hash_destroy(pool); return; }
     ht->mem_nodes = p;
     ht->mem_cap = new_cap;
   }
@@ -64,17 +81,18 @@ static void rc_memref_hash_insert(rc_memref_hash_t* ht, rc_memref_t* memref) {
   ht->mem_head[bucket] = idx + 1u;
 }
 
-static void rc_mod_memref_hash_insert(rc_memref_hash_t* ht, rc_modified_memref_t* mod) {
+static void rc_mod_memref_hash_insert(rc_memrefs_t* pool, rc_modified_memref_t* mod) {
+  rc_memref_hash_t* ht = pool ? pool->hash : NULL;
   uint32_t bucket, idx;
   if (!ht) return;
   if (ht->mod_count >= ht->mod_cap) {
     uint32_t new_cap = ht->mod_cap ? ht->mod_cap * 2u : 512u;
     rc_mod_memref_hash_node_t* p = (rc_mod_memref_hash_node_t*)realloc(ht->mod_nodes, new_cap * sizeof(*p));
-    if (!p) return;
+    if (!p) { rc_memref_hash_destroy(pool); return; }
     ht->mod_nodes = p;
     ht->mod_cap = new_cap;
   }
-  bucket = rc_hash_mod_memref_key(mod->memref.address, mod->memref.value.size, mod->modifier_type, &mod->parent);
+  bucket = rc_hash_mod_memref_key(rc_mod_addr_key(&mod->modifier), mod->memref.value.size, mod->modifier_type, &mod->parent);
   idx = ht->mod_count++;
   ht->mod_nodes[idx].ptr = mod;
   ht->mod_nodes[idx].next = ht->mod_head[bucket];
@@ -161,7 +179,7 @@ rc_memref_t* rc_alloc_memref(rc_parse_state_t* parse, uint32_t address, uint8_t 
   memref->address = address;
 
   if (parse->memrefs->hash)
-    rc_memref_hash_insert(parse->memrefs->hash, memref);
+    rc_memref_hash_insert(parse->memrefs, memref);
 
   return memref;
 }
@@ -170,7 +188,8 @@ rc_modified_memref_t* rc_alloc_modified_memref(rc_parse_state_t* parse, uint8_t 
                                                uint8_t modifier_type, const rc_operand_t* modifier) {
   rc_modified_memref_list_t* modified_memref_list = NULL;
   rc_modified_memref_t* modified_memref = NULL;
-  const uint32_t mod_addr = rc_operand_is_memref(modifier) ? modifier->value.memref->address : modifier->value.num;
+  const uint32_t mod_addr = rc_mod_addr_key(modifier);
+  const int check_addr = (modifier->type != RC_OPERAND_RECALL);
   int i = 0;
 
   for (i = 0; i < 2; i++) {
@@ -186,7 +205,7 @@ rc_modified_memref_t* rc_alloc_modified_memref(rc_parse_state_t* parse, uint8_t 
       while (idx) {
         const rc_mod_memref_hash_node_t* node = &ht->mod_nodes[idx - 1u];
         rc_modified_memref_t* cand = node->ptr;
-        if (cand->memref.address == mod_addr &&
+        if ((!check_addr || cand->memref.address == mod_addr) &&
             cand->memref.value.size == size &&
             cand->modifier_type == modifier_type &&
             rc_operands_are_equal(&cand->parent, parent) &&
@@ -206,7 +225,7 @@ rc_modified_memref_t* rc_alloc_modified_memref(rc_parse_state_t* parse, uint8_t 
       memref_stop = modified_memref + modified_memref_list->count;
 
       for (; modified_memref < memref_stop; ++modified_memref) {
-        if (modified_memref->memref.address == mod_addr &&
+        if ((!check_addr || modified_memref->memref.address == mod_addr) &&
             modified_memref->memref.value.size == size &&
             modified_memref->modifier_type == modifier_type &&
             rc_operands_are_equal(&modified_memref->parent, parent) &&
@@ -267,7 +286,7 @@ rc_modified_memref_t* rc_alloc_modified_memref(rc_parse_state_t* parse, uint8_t 
   }
 
   if (parse->memrefs->hash)
-    rc_mod_memref_hash_insert(parse->memrefs->hash, modified_memref);
+    rc_mod_memref_hash_insert(parse->memrefs, modified_memref);
 
   return modified_memref;
 }
@@ -299,12 +318,7 @@ void rc_memrefs_destroy(rc_memrefs_t* memrefs)
   rc_memref_list_t* memref_list = &memrefs->memrefs;
   rc_modified_memref_list_t* modified_memref_list = &memrefs->modified_memrefs;
 
-  if (memrefs->hash) {
-    free(memrefs->hash->mem_nodes);
-    free(memrefs->hash->mod_nodes);
-    free(memrefs->hash);
-    memrefs->hash = NULL;
-  }
+  rc_memref_hash_destroy(memrefs);
 
   do {
     rc_memref_list_t* current_memref_list = memref_list;

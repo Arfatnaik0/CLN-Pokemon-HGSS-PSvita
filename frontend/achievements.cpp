@@ -1,3 +1,4 @@
+// Modified 2026 for PS Vita port (off-core Worker/EvalWorker, semaphore wakeup, fast ReadMemory).
 // RetroAchievements: see achievements.h.
 #include "achievements.h"
 
@@ -56,6 +57,7 @@ std::atomic<void*> g_readUd{nullptr};
 bool g_closeOnEnd = false;       // this client was started for a GBA game (EndSession closes it)
 std::string g_hash;              // the game's fingerprint (empty: none, or not a game RetroAchievements knows)
 std::atomic<bool> g_loaded{false};  // the game's set is loaded (and followed when not paused)
+std::atomic<bool> g_raOn{false};    // atomic mirror of g_account->on for lock-free cross-thread checks
 std::atomic<bool> g_cheats{false};
 std::atomic<bool> g_loggingIn{false}, g_loading{false}, g_hashing{false};
 std::atomic<bool> g_needSave{false};
@@ -67,12 +69,9 @@ std::string g_loginError;
 bool g_loginClock = false; // (the login failed on the server's certificate or the clock: see LoggedIn)
 
 #ifdef __vita__
-std::mutex g_evalMutex;
-std::condition_variable g_evalWake;
+SceUID g_evalSema = -1;
 std::thread g_evalThread;
-std::atomic<bool> g_evalPending{false};
 std::atomic<bool> g_evalQuit{false};
-std::atomic<uint32_t> g_evalFrameDiv{0};
 #endif
 
 std::mutex g_msgMutex;
@@ -193,6 +192,80 @@ bool g_quit = false;
 
 void LoadGame();
 
+void HandleResponse(Response&& a)
+{
+    if (a.isHash)
+    {
+        {
+            std::lock_guard<std::recursive_mutex> clientLock(g_clientMutex);
+            g_hashing = false;
+            g_hash = std::move(a.body);
+            fprintf(stderr, "[achievements] ROM fingerprint (async) %s\n", g_hash.empty() ? "(none)" : g_hash.c_str());
+            fflush(stderr);
+            if (!g_hash.empty()) LoadGame();
+            else
+            {
+                g_gameLine = "COULD NOT HASH ROM";
+                g_detail = "COULD NOT READ ROM FILE";
+            }
+        }
+        g_stateVersion++;
+        return;
+    }
+    if (!a.callback)
+    {
+        std::string* name = (std::string*)a.data;
+        BadgePixels decoded;
+        const bool ok = (a.status == 200) && DecodeBadge(a.body, decoded);
+        if (ok && !g_badgeDir.empty())
+        {
+#ifdef _WIN32
+            _mkdir(g_badgeDir.c_str());
+#else
+            mkdir(g_badgeDir.c_str(), 0777);
+#endif
+            if (FILE* f = fopen((g_badgeDir + "/" + *name + ".png").c_str(), "wb"))
+            {
+                fwrite(a.body.data(), 1, a.body.size(), f);
+                fclose(f);
+            }
+        }
+        {
+            std::lock_guard<std::mutex> bLock(g_badgeMutex);
+            BadgePixels& b = g_badges[*name];
+            if (ok) b = std::move(decoded);
+            else
+            {
+                b.state = 3;
+                fprintf(stderr, "[achievements] badge %s: not had (%d)\n", name->c_str(), a.status);
+            }
+        }
+        delete name;
+        g_badgeVersion++;
+        return;
+    }
+    rc_api_server_response_t resp;
+    memset(&resp, 0, sizeof resp);
+    resp.body = a.body.c_str();
+    resp.body_length = a.body.size();
+    resp.http_status_code = a.status;
+    {
+        std::lock_guard<std::recursive_mutex> clientLock(g_clientMutex);
+        if (g_client)
+            a.callback(&resp, a.data);
+    }
+}
+
+void DrainPendingRequestsLocked()
+{
+    for (Request& req : g_requests)
+    {
+        if (!req.callback && !req.isHash && req.data)
+            delete (std::string*)req.data;
+    }
+    g_requests.clear();
+}
+
 void Worker()
 {
 #ifdef __vita__
@@ -239,63 +312,7 @@ void Worker()
         // On PS Vita, parse JSON/achievement sets and decode/cache badge PNGs right here on the
         // background worker (Core 1/3, prio 110) so the UI thread (Core 2) and ARM9 (Core 0)
         // experience ZERO freeze during login, game-set load, or badge downloads.
-        if (a.isHash)
-        {
-            {
-                std::lock_guard<std::recursive_mutex> clientLock(g_clientMutex);
-                g_hashing = false;
-                g_hash = std::move(a.body);
-                fprintf(stderr, "[achievements] ROM fingerprint (async) %s\n", g_hash.empty() ? "(none)" : g_hash.c_str());
-                fflush(stderr);
-                if (!g_hash.empty()) LoadGame();
-                else
-                {
-                    g_gameLine = "COULD NOT HASH ROM";
-                    g_detail = "COULD NOT READ ROM FILE";
-                }
-            }
-            g_stateVersion++;
-        }
-        else if (!a.callback)
-        {
-            std::string* name = (std::string*)a.data;
-            BadgePixels decoded;
-            const bool ok = (a.status == 200) && DecodeBadge(a.body, decoded);
-            if (ok && !g_badgeDir.empty())
-            {
-                mkdir(g_badgeDir.c_str(), 0777);
-                if (FILE* f = fopen((g_badgeDir + "/" + *name + ".png").c_str(), "wb"))
-                {
-                    fwrite(a.body.data(), 1, a.body.size(), f);
-                    fclose(f);
-                }
-            }
-            {
-                std::lock_guard<std::mutex> bLock(g_badgeMutex);
-                BadgePixels& b = g_badges[*name];
-                if (ok) b = std::move(decoded);
-                else
-                {
-                    b.state = 3;
-                    fprintf(stderr, "[achievements] badge %s: not had (%d)\n", name->c_str(), a.status);
-                }
-            }
-            delete name;
-            g_badgeVersion++;
-        }
-        else
-        {
-            rc_api_server_response_t resp;
-            memset(&resp, 0, sizeof resp);
-            resp.body = a.body.c_str();
-            resp.body_length = a.body.size();
-            resp.http_status_code = a.status;
-            {
-                std::lock_guard<std::recursive_mutex> clientLock(g_clientMutex);
-                if (g_client)
-                    a.callback(&resp, a.data);
-            }
-        }
+        HandleResponse(std::move(a));
         {
             std::lock_guard<std::mutex> lock(g_queueMutex);
             g_busy = false;
@@ -317,7 +334,7 @@ void EvalWorker()
 {
     // Strictly lower priority than SPU(86), 3D geom(87), 3D(89), 2D(90), wide(91), battle(93),
     // ARM9(96), UI(100), and HTTP Worker(110), pinned strictly off Core 0 and Core 2.
-    // Runs purely in idle Core 1/3 cycles so achievements add 0.00 ms to Core 0 / 60 FPS gameplay.
+    // Uses a maxCount=1 kernel semaphore so DoFrame() is lock-free with zero lost wakeups.
     const int mask = SCE_KERNEL_CPU_MASK_USER_1 |
         (VitaPlatform::HasCore3() ? SCE_KERNEL_CPU_MASK_SYSTEM : 0);
     const SceUID tid = sceKernelGetThreadId();
@@ -326,26 +343,28 @@ void EvalWorker()
 
     for (;;)
     {
-        {
-            std::unique_lock<std::mutex> lock(g_evalMutex);
-            g_evalWake.wait(lock, [] {
-                return g_evalQuit.load(std::memory_order_acquire) ||
-                       g_evalPending.load(std::memory_order_acquire);
-            });
-            if (g_evalQuit.load(std::memory_order_acquire))
-                return;
-            g_evalPending.store(false, std::memory_order_relaxed);
-        }
-        if (!g_client || !g_account || !g_account->on || !g_loaded.load(std::memory_order_relaxed) ||
+        if (g_evalSema < 0 || sceKernelWaitSema(g_evalSema, 1, nullptr) < 0)
+            return;
+        if (g_evalQuit.load(std::memory_order_acquire))
+            return;
+        if (!g_raOn.load(std::memory_order_relaxed) || !g_loaded.load(std::memory_order_relaxed) ||
             g_cheats.load(std::memory_order_relaxed))
             continue;
         std::lock_guard<std::recursive_mutex> clientLock(g_clientMutex);
-        if (g_client && g_account && g_account->on && g_loaded.load(std::memory_order_relaxed) &&
-            !g_cheats.load(std::memory_order_relaxed))
+        if (g_client && g_raOn.load(std::memory_order_relaxed) &&
+            g_loaded.load(std::memory_order_relaxed) && !g_cheats.load(std::memory_order_relaxed))
         {
             rc_client_do_frame(g_client);
         }
     }
+}
+
+void StopEvalWorker()
+{
+    g_evalQuit.store(true, std::memory_order_release);
+    if (g_evalSema >= 0) sceKernelSignalSema(g_evalSema, 1);
+    if (g_evalThread.joinable()) g_evalThread.join();
+    if (g_evalSema >= 0) { sceKernelDeleteSema(g_evalSema); g_evalSema = -1; }
 }
 #endif
 
@@ -568,6 +587,7 @@ void Start(Account* account, const std::string& product, std::function<void()> s
 {
     if (g_client) return;
     g_account = account;
+    g_raOn.store(account && account->on, std::memory_order_release);
     g_save = std::move(save);
     g_client = rc_client_create(ReadMemory, ServerCall);
     if (!g_client) return;
@@ -598,8 +618,9 @@ void Start(Account* account, const std::string& product, std::function<void()> s
     g_worker = std::thread(Worker);
 #ifdef __vita__
     g_evalQuit.store(false, std::memory_order_release);
-    g_evalPending.store(false, std::memory_order_release);
-    g_evalThread = std::thread(EvalWorker);
+    g_evalSema = sceKernelCreateSema("ra_eval", 0, 0, 1, nullptr);
+    if (g_evalSema >= 0)
+        g_evalThread = std::thread(EvalWorker);
 #endif
     LoginWithToken();
 }
@@ -736,6 +757,9 @@ void EndSession()
         if (std::chrono::steady_clock::now() >= deadline) break;
         g_queueWake.wait_for(lock, std::chrono::milliseconds(50));
     }
+#ifdef __vita__
+    StopEvalWorker();
+#endif
     {
         std::lock_guard<std::mutex> lock(g_queueMutex);
         g_quit = true;
@@ -746,12 +770,16 @@ void EndSession()
     {
         // (Anything still queued belongs to this client, which is about to go.)
         std::lock_guard<std::mutex> lock(g_queueMutex);
-        g_requests.clear();
+        DrainPendingRequestsLocked();
         g_responses.clear();
     }
-    rc_client_destroy(g_client);
-    g_client = nullptr;
-    g_account = nullptr;
+    {
+        std::lock_guard<std::recursive_mutex> clientLock(g_clientMutex);
+        rc_client_destroy(g_client);
+        g_client = nullptr;
+        g_account = nullptr;
+        g_raOn.store(false, std::memory_order_release);
+    }
     g_save = nullptr;
     g_closeOnEnd = false;
     g_loaded = g_loading = false;
@@ -759,26 +787,27 @@ void EndSession()
 
 bool Active()
 {
-    return g_client && g_account && g_account->on && g_loaded && !g_cheats;
+    return g_raOn.load(std::memory_order_relaxed) &&
+           g_loaded.load(std::memory_order_relaxed) &&
+           !g_cheats.load(std::memory_order_relaxed);
 }
 
 bool Loaded()
 {
-    return g_client && g_account && g_account->on && g_loaded;
+    return g_raOn.load(std::memory_order_relaxed) &&
+           g_loaded.load(std::memory_order_relaxed);
 }
 
 void DoFrame()
 {
     if (!Active()) return;
 #ifdef __vita__
-    // Signal the low-priority Core 1/3 EvalWorker every 2nd frame (30 Hz, matching HG/SS's
-    // 30 FPS overworld/battle logic) so Core 0 pays 0.00 ms per frame for RetroAchievements.
-    if ((g_evalFrameDiv.fetch_add(1, std::memory_order_relaxed) & 1u) != 0u) return;
-    if (!g_evalPending.exchange(true, std::memory_order_release))
-        g_evalWake.notify_one();
+    // Lock-free 60 Hz signal to the lowest-priority Core 1/3 EvalWorker (maxCount=1 semaphore
+    // coalesces naturally if a previous eval is still running, with zero lost wakeups).
+    if (g_evalSema >= 0) sceKernelSignalSema(g_evalSema, 1);
 #else
     std::lock_guard<std::recursive_mutex> clientLock(g_clientMutex);
-    if (Active()) rc_client_do_frame(g_client);
+    if (g_client && Active()) rc_client_do_frame(g_client);
 #endif
 }
 
@@ -787,16 +816,19 @@ void Pump(bool paused)
     if (!g_client) return;
 #ifdef __vita__
     if (g_needSave.exchange(false, std::memory_order_acquire) && g_save)
+    {
+        std::lock_guard<std::recursive_mutex> clientLock(g_clientMutex);
         g_save();
+    }
     // Periodically run rc_client_idle (at ~2 Hz when paused/cheats/unloaded) without taking
     // g_clientMutex every single frame on the UI thread (prevents lock contention with Worker/EvalWorker).
     static uint32_t idleTick = 0;
     if ((++idleTick & 31u) == 0u)
     {
         std::unique_lock<std::recursive_mutex> clientLock(g_clientMutex, std::try_to_lock);
-        if (clientLock.owns_lock())
+        if (clientLock.owns_lock() && g_client)
         {
-            if ((paused || g_cheats || !g_loaded) && g_account && g_account->on && rc_client_get_user_info(g_client))
+            if ((paused || g_cheats || !g_loaded) && g_raOn.load(std::memory_order_relaxed) && rc_client_get_user_info(g_client))
                 rc_client_idle(g_client);
             UpdateGameLine();
         }
@@ -811,66 +843,13 @@ void Pump(bool paused)
             r = std::move(g_responses.front());
             g_responses.pop_front();
         }
-        if (r.isHash)
-        {
-            g_hashing = false;
-            g_hash = std::move(r.body);
-            fprintf(stderr, "[achievements] ROM fingerprint (async) %s\n", g_hash.empty() ? "(none)" : g_hash.c_str());
-            fflush(stderr);
-            if (!g_hash.empty()) LoadGame();
-            else
-            {
-                g_gameLine = "COULD NOT HASH ROM";
-                g_detail = "COULD NOT READ ROM FILE";
-            }
-            g_stateVersion++;
-            continue;
-        }
-        if (!r.callback)
-        {
-            // (A badge: kept in the folder and made ready, or noted as not to be had.)
-            std::string* name = (std::string*)r.data;
-            std::lock_guard<std::mutex> bLock(g_badgeMutex);
-            BadgePixels& b = g_badges[*name];
-            if (r.status == 200 && DecodeBadge(r.body, b))
-            {
-                if (!g_badgeDir.empty())
-                {
-#ifdef _WIN32
-                    _mkdir(g_badgeDir.c_str());
-#else
-                    mkdir(g_badgeDir.c_str(), 0777);
-#endif
-                    if (FILE* f = fopen((g_badgeDir + "/" + *name + ".png").c_str(), "wb"))
-                    {
-                        fwrite(r.body.data(), 1, r.body.size(), f);
-                        fclose(f);
-                    }
-                }
-            }
-            else
-            {
-                b.state = 3;
-                fprintf(stderr, "[achievements] badge %s: not had (%d)\n", name->c_str(), r.status);
-            }
-            delete name;
-            g_badgeVersion++;
-            continue;
-        }
-        rc_api_server_response_t a;
-        memset(&a, 0, sizeof a);
-        a.body = r.body.c_str();
-        a.body_length = r.body.size();
-        a.http_status_code = r.status;
-        {
-            std::lock_guard<std::recursive_mutex> clientLock(g_clientMutex);
-            r.callback(&a, r.data);
-        }
+        HandleResponse(std::move(r));
     }
     // (Without frames, rc_client's timed work: pings for rich presence, unlocks sent again.)
     {
         std::lock_guard<std::recursive_mutex> clientLock(g_clientMutex);
-        if ((paused || g_cheats || !g_loaded) && g_account && g_account->on && rc_client_get_user_info(g_client)) rc_client_idle(g_client);
+        if (g_client && (paused || g_cheats || !g_loaded) && g_raOn.load(std::memory_order_relaxed) && rc_client_get_user_info(g_client))
+            rc_client_idle(g_client);
     }
     UpdateGameLine();
 #endif
@@ -900,8 +879,12 @@ void SetCheats(bool anyOn)
 void SetOn(bool on)
 {
     if (!g_account) return;
-    g_account->on = on;
-    if (g_save) g_save();
+    {
+        std::lock_guard<std::recursive_mutex> clientLock(g_clientMutex);
+        g_account->on = on;
+        g_raOn.store(on, std::memory_order_release);
+        if (g_save) g_save();
+    }
     if (!g_client) return;
     if (on)
     {
@@ -971,6 +954,7 @@ std::string Detail()
 
 bool LoggedIn()
 {
+    std::lock_guard<std::recursive_mutex> clientLock(g_clientMutex);
     return g_account && !g_account->token.empty();
 }
 
@@ -1132,16 +1116,12 @@ void Stop()
 {
     if (!g_client) return;
 #ifdef __vita__
-    {
-        std::lock_guard<std::mutex> lock(g_evalMutex);
-        g_evalQuit.store(true, std::memory_order_release);
-    }
-    g_evalWake.notify_all();
-    if (g_evalThread.joinable()) g_evalThread.join();
+    StopEvalWorker();
 #endif
     {
         std::lock_guard<std::mutex> lock(g_queueMutex);
         g_quit = true;
+        DrainPendingRequestsLocked();
         g_queueWake.notify_all();
     }
     // (A request on its way is left to finish on its own: the program is ending.)
@@ -1151,29 +1131,34 @@ void Stop()
     // (Idle, it ends by itself the moment it is told to quit: joined cleanly before exit.
     // If busy in a network request, wait briefly then leave detached so exit never hangs.)
 #ifdef __vita__
-    // Signal any in-flight SceHttp read to stop promptly.
     extern void HttpStop(bool on);
     HttpStop(true);
 #endif
+    bool workerJoined = false;
     if (g_worker.joinable())
     {
         for (int i = 0; i < 40 && g_busy.load(); i++) std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        if (!g_busy.load()) g_worker.join();
+        if (!g_busy.load()) { g_worker.join(); workerJoined = true; }
         else new std::thread(std::move(g_worker));
     }
 #ifdef __vita__
-    if (!g_busy.load()) ShutdownNetwork();
+    if (workerJoined) ShutdownNetwork();
 #endif
 #else
     if (g_worker.joinable()) g_worker.detach();
 #endif
     fprintf(stderr, "[exit] achievements: the game's set%s\n", g_loaded ? " unloaded" : "");
     fflush(stderr);
-    if (g_loaded) rc_client_unload_game(g_client);
+    {
+        std::lock_guard<std::recursive_mutex> clientLock(g_clientMutex);
+        if (g_client && g_loaded) rc_client_unload_game(g_client);
+        g_client = nullptr;
+        g_loaded = false;
+        g_raOn.store(false, std::memory_order_release);
+    }
     g_nds = nullptr;
     g_read.store(nullptr);
     g_readUd.store(nullptr);
-    g_loaded = false;
     // (Not destroyed: the request thread may still hand it an answer. The program ends next.)
 }
 

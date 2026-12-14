@@ -87,6 +87,18 @@ bool file_exists(const std::string& path)
     return true;
 }
 
+bool rom_matches_lang(const std::string& path, char want_lang_char)
+{
+    if (!want_lang_char) return true;
+    FILE* f = fopen(path.c_str(), "rb");
+    if (!f) return false;
+    char hdr[0x10] = {};
+    const size_t got = fread(hdr, 1, sizeof(hdr), f);
+    fclose(f);
+    return got == sizeof(hdr) && hdr[0x0C] == 'I' && hdr[0x0D] == 'P' &&
+           (hdr[0x0E] == 'K' || hdr[0x0E] == 'G') && hdr[0x0F] == want_lang_char;
+}
+
 std::string find_rom_in_dir(const char* dir_path, char prefer_lang_char = 0)
 {
     DIR* d = opendir(dir_path);
@@ -104,30 +116,10 @@ std::string find_rom_in_dir(const char* dir_path, char prefer_lang_char = 0)
     if (prefer_lang_char)
     {
         for (const std::string& p : candidates)
-        {
-            FILE* f = fopen(p.c_str(), "rb");
-            if (!f) continue;
-            char hdr[0x10] = {};
-            const size_t got = fread(hdr, 1, sizeof(hdr), f);
-            fclose(f);
-            if (got == sizeof(hdr) && hdr[0x0C] == 'I' && hdr[0x0D] == 'P' &&
-                (hdr[0x0E] == 'K' || hdr[0x0E] == 'G') && hdr[0x0F] == prefer_lang_char)
+            if (rom_matches_lang(p, prefer_lang_char))
                 return p;
-        }
     }
     return candidates.front();
-}
-
-bool rom_matches_lang(const std::string& path, char want_lang_char)
-{
-    if (!want_lang_char) return true;
-    FILE* f = fopen(path.c_str(), "rb");
-    if (!f) return false;
-    char hdr[0x10] = {};
-    const size_t got = fread(hdr, 1, sizeof(hdr), f);
-    fclose(f);
-    return got == sizeof(hdr) && hdr[0x0C] == 'I' && hdr[0x0D] == 'P' &&
-           (hdr[0x0E] == 'K' || hdr[0x0E] == 'G') && hdr[0x0F] == want_lang_char;
 }
 
 std::string detect_save_name(const std::string& rom_path)

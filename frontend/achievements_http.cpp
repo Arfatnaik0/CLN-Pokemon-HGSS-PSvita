@@ -1,3 +1,4 @@
+// Modified 2026 for PS Vita port (libcurl + mbedTLS HTTPS backend with embedded root CA bundle).
 // RetroAchievements' internet requests (achievements.cpp), each platform its own way:
 //   Windows  WinHTTP, part of Windows (nothing more to ship)
 //   Linux    the system's libcurl, opened when first needed (every desktop Linux and SteamOS has
@@ -571,6 +572,7 @@ bool EnsureNetwork() { return OpenNetworkOnce(); }
 void ShutdownNetwork() { CloseNetwork(); }
 
 #elif defined(__vita__)
+#include "vita_ca_bundle.h"
 
 const char* SystemName() { return "PS Vita"; }
 bool Available() { return true; }
@@ -590,10 +592,15 @@ void* g_vitaNetMem = nullptr;
 CURL* g_vitaCurl = nullptr;
 constexpr size_t kVitaNetPoolSize = 256u * 1024u;
 
-bool OpenVitaNetworkOnce(std::string& error)
+bool OpenVitaNetworkOnce(std::string& error, bool acquireBusy = false)
 {
     std::lock_guard<std::mutex> lock(g_vitaNetMtx);
-    if (g_vitaNetUp) return true;
+    if (acquireBusy && g_vitaStop.load()) { error = "stopped"; return false; }
+    if (g_vitaNetUp)
+    {
+        if (acquireBusy) g_vitaBusy++;
+        return true;
+    }
     if (!g_vitaModulesLoaded)
     {
         sceSysmoduleLoadModule(SCE_SYSMODULE_NET);
@@ -638,6 +645,7 @@ bool OpenVitaNetworkOnce(std::string& error)
         g_vitaCurlInit = true;
     }
     g_vitaNetUp = true;
+    if (acquireBusy) g_vitaBusy++;
     return true;
 }
 
@@ -648,8 +656,14 @@ void CloseVitaNetwork()
         sceKernelDelayThread(10000);
     std::lock_guard<std::mutex> lock(g_vitaNetMtx);
     if (!g_vitaNetUp) return;
-    if (g_vitaBusy.load() == 0 && g_vitaCurl) { curl_easy_cleanup(g_vitaCurl); g_vitaCurl = nullptr; }
-    if (g_vitaBusy.load() == 0 && g_vitaCurlInit) { curl_global_cleanup(); g_vitaCurlInit = false; }
+    // Never tear down libcurl/SceNet or free g_vitaNetMem while a request is still in flight;
+    // process exit will reclaim the resources safely without risking UAF.
+    if (g_vitaBusy.load() > 0) return;
+    {
+        std::lock_guard<std::mutex> curlLock(g_vitaCurlMtx);
+        if (g_vitaCurl) { curl_easy_cleanup(g_vitaCurl); g_vitaCurl = nullptr; }
+    }
+    if (g_vitaCurlInit) { curl_global_cleanup(); g_vitaCurlInit = false; }
     if (g_vitaNetCtlInit) { sceNetCtlTerm(); g_vitaNetCtlInit = false; }
     if (g_vitaNetInit) { sceNetTerm(); g_vitaNetInit = false; }
     if (g_vitaNetMem) { free(g_vitaNetMem); g_vitaNetMem = nullptr; }
@@ -681,7 +695,10 @@ bool VitaRequest(const HttpCall& call, int& status, std::string& body, std::stri
     status = 0;
     body.clear();
     if (g_vitaStop.load()) { error = "stopped"; return false; }
-    if (!OpenVitaNetworkOnce(error)) return false;
+    if (!OpenVitaNetworkOnce(error, true)) return false;
+
+    struct BusyGuard { ~BusyGuard() { g_vitaBusy--; } } busy;
+    if (g_vitaStop.load()) { error = "stopped"; return false; }
 
     int netState = SCE_NETCTL_STATE_DISCONNECTED;
     if (sceNetCtlInetGetState(&netState) >= 0 && netState != SCE_NETCTL_STATE_CONNECTED)
@@ -689,9 +706,6 @@ bool VitaRequest(const HttpCall& call, int& status, std::string& body, std::stri
         error = "Wi-Fi not connected";
         return false;
     }
-
-    struct BusyGuard { BusyGuard() { g_vitaBusy++; } ~BusyGuard() { g_vitaBusy--; } } busy;
-    if (g_vitaStop.load()) { error = "stopped"; return false; }
 
     // Serialize & reuse a persistent CURL handle to keep TCP + TLS 1.3 connections alive
     // across login2 -> achievementsets -> startsession (avoids ~2s/request software TLS handshakes).
@@ -716,10 +730,14 @@ bool VitaRequest(const HttpCall& call, int& status, std::string& body, std::stri
     curl_easy_setopt(c, CURLOPT_TCP_KEEPALIVE, 1L);
     // Enable gzip/deflate decompression (-lz) to cut large achievementsets JSON payloads ~8-10x.
     curl_easy_setopt(c, CURLOPT_ACCEPT_ENCODING, "");
-    // mbedTLS 3.6.5 provides full modern TLS 1.2/1.3 + SNI + AEAD ciphers without needing iTLS-Enso;
-    // skip external CA bundle lookup since Vita has no system PEM store.
-    curl_easy_setopt(c, CURLOPT_SSL_VERIFYPEER, 0L);
-    curl_easy_setopt(c, CURLOPT_SSL_VERIFYHOST, 0L);
+    // Verify TLS peer + hostname against our embedded public root CA bundle (GTS/ISRG/DigiCert).
+    curl_blob caBlob = {};
+    caBlob.data = (void*)kVitaCaBundlePem;
+    caBlob.len = sizeof(kVitaCaBundlePem) - 1;
+    caBlob.flags = CURL_BLOB_NOCOPY;
+    curl_easy_setopt(c, CURLOPT_CAINFO_BLOB, &caBlob);
+    curl_easy_setopt(c, CURLOPT_SSL_VERIFYPEER, 1L);
+    curl_easy_setopt(c, CURLOPT_SSL_VERIFYHOST, 2L);
     curl_easy_setopt(c, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4);
 
     const bool sends = !call.body.empty() || call.method == "POST" || call.method == "PUT" || call.method == "PATCH";

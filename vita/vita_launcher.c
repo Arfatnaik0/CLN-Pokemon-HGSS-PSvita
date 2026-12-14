@@ -226,9 +226,9 @@ static int write_lang_mode(int mode)
     const char* name = (mode == MODE_EN) ? "en" : (mode == MODE_ES) ? "es" : (mode == MODE_FR) ? "fr" : "auto";
     char buf[64];
     int len = snprintf(buf, sizeof(buf), "mode=%s\n", name);
-    if (len > 0) sceIoWrite(fd, buf, (SceSize)len);
+    int wr = (len > 0) ? sceIoWrite(fd, buf, (SceSize)len) : -1;
     sceIoClose(fd);
-    return 0;
+    return (wr == len) ? 0 : (wr < 0 ? wr : -1);
 }
 
 static void refresh_lang_state(LangState* st)
@@ -296,8 +296,12 @@ static int check_livearea_lang_arg(void)
 {
     char app_param[1024];
     memset(app_param, 0, sizeof(app_param));
-    if (sceAppMgrGetAppParam(app_param) == 0 && strstr(app_param, "lang") != NULL)
-        return 1;
+    if (sceAppMgrGetAppParam(app_param) == 0)
+    {
+        app_param[sizeof(app_param) - 1] = '\0';
+        if (strstr(app_param, "lang") != NULL)
+            return 1;
+    }
 
     SceAppUtilInitParam init_param;
     SceAppUtilBootParam boot_param;
@@ -310,10 +314,14 @@ static int check_livearea_lang_arg(void)
         int found = 0;
         if (sceAppUtilReceiveAppEvent(&ev) == 0)
         {
-            char la_arg[256];
+            char la_arg[1024];
             memset(la_arg, 0, sizeof(la_arg));
-            if (sceAppUtilAppEventParseLiveArea(&ev, la_arg) == 0 && strstr(la_arg, "lang") != NULL)
-                found = 1;
+            if (sceAppUtilAppEventParseLiveArea(&ev, la_arg) == 0)
+            {
+                la_arg[sizeof(la_arg) - 1] = '\0';
+                if (strstr(la_arg, "lang") != NULL)
+                    found = 1;
+            }
         }
         sceAppUtilShutdown();
         if (found) return 1;
@@ -502,11 +510,19 @@ static int run_lang_manager_ui(LangState* st)
         {
             if (cursor == 0)
             {
-                write_lang_mode(MODE_AUTO);
-                st->mode = MODE_AUTO;
-                snprintf(toast, sizeof(toast), "SAVED: AUTO-DETECT (WILL LAUNCH %s)",
-                         kLangLabels[resolve_target_lang(st)]);
-                toast_col = 0xFF70E890u;
+                int wrc = write_lang_mode(MODE_AUTO);
+                if (wrc == 0)
+                {
+                    st->mode = MODE_AUTO;
+                    snprintf(toast, sizeof(toast), "SAVED: AUTO-DETECT (WILL LAUNCH %s)",
+                             kLangLabels[resolve_target_lang(st)]);
+                    toast_col = 0xFF70E890u;
+                }
+                else
+                {
+                    snprintf(toast, sizeof(toast), "SAVE FAILED (0x%08X)", (unsigned)wrc);
+                    toast_col = 0xFF6070FFu;
+                }
             }
             else
             {
@@ -518,10 +534,18 @@ static int run_lang_manager_ui(LangState* st)
                 }
                 else
                 {
-                    write_lang_mode(cursor);
-                    st->mode = cursor;
-                    snprintf(toast, sizeof(toast), "SAVED: %s", kLangLabels[idx]);
-                    toast_col = 0xFF70E890u;
+                    int wrc = write_lang_mode(cursor);
+                    if (wrc == 0)
+                    {
+                        st->mode = cursor;
+                        snprintf(toast, sizeof(toast), "SAVED: %s", kLangLabels[idx]);
+                        toast_col = 0xFF70E890u;
+                    }
+                    else
+                    {
+                        snprintf(toast, sizeof(toast), "SAVE FAILED (0x%08X)", (unsigned)wrc);
+                        toast_col = 0xFF6070FFu;
+                    }
                 }
             }
         }
@@ -611,6 +635,9 @@ static int run_lang_manager_ui(LangState* st)
         cur_fb ^= 1;
     }
 
+    /* Detach display scanout from CDRAM block before freeing it. */
+    sceDisplaySetFrameBuf(NULL, SCE_DISPLAY_SETBUF_NEXTFRAME);
+    sceDisplayWaitVblankStart();
     sceKernelFreeMemBlock(mem_uid);
     return launch_now;
 }

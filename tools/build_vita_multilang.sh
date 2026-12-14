@@ -18,8 +18,12 @@ while [[ $# -gt 0 ]]; do
     --regen) REGEN=1; RECONFIGURE=1; shift ;;
     --reconfigure) RECONFIGURE=1; shift ;;
     --serial) MAX_PARALLEL=1; shift ;;
-    --parallel) MAX_PARALLEL="${2:-4}"; shift 2 ;;
-    --only) ONLY="${2:-}"; shift 2 ;;
+    --parallel)
+      if [[ $# -lt 2 ]]; then echo "ERROR: --parallel requires a number" >&2; exit 1; fi
+      MAX_PARALLEL="$2"; shift 2 ;;
+    --only)
+      if [[ $# -lt 2 ]]; then echo "ERROR: --only requires a target" >&2; exit 1; fi
+      ONLY="$2"; shift 2 ;;
     *) echo "Usage: $0 [--regen] [--reconfigure] [--serial] [--parallel N] [--only HG|SS|HG_EN|...|launchers]" >&2; exit 1 ;;
   esac
 done
@@ -298,7 +302,7 @@ PYEOF
     -a "${scesys}/livearea/contents/startup.png=sce_sys/livearea/contents/startup.png" \
     -a "${lang_png}=sce_sys/livearea/contents/lang.png" \
     -a "${hit_png}=sce_sys/livearea/contents/hit.png" \
-    -a "${scesys}/livearea/contents/template.xml=sce_sys/livearea/contents/template.xml" \
+    -a "${scesys}/livearea/contents/template_multilang.xml=sce_sys/livearea/contents/template.xml" \
     "${vpk_out}"
 
   unzip -tq "${vpk_out}"
@@ -312,6 +316,7 @@ PYEOF
     sce_sys/livearea/contents/bg.png \
     sce_sys/livearea/contents/startup.png \
     sce_sys/livearea/contents/lang.png \
+    sce_sys/livearea/contents/hit.png \
     sce_sys/livearea/contents/template.xml \
     LICENSE NOTICE CREDITS_REPOS.md; do
     if ! unzip -Z1 "${vpk_out}" | grep -qx "${req}"; then
@@ -364,11 +369,23 @@ if [[ "${#ACTIVE_SPECS[@]}" -gt 0 ]]; then
     PIDS=()
     LABELS=()
     FAIL=0
+    reap_one() {
+      local pid="${PIDS[0]}"
+      local lbl="${LABELS[0]}"
+      PIDS=("${PIDS[@]:1}")
+      LABELS=("${LABELS[@]:1}")
+      if wait "${pid}"; then
+        echo "[multilang] <- finished ${lbl}"
+        grep -E "^\[multilang\] (HG|SS)_" "build-vita-launcher/logs/${lbl}.log" || true
+      else
+        echo "ERROR: ${lbl} failed! Last 40 lines of log:" >&2
+        tail -n 40 "build-vita-launcher/logs/${lbl}.log" >&2
+        FAIL=1
+      fi
+    }
     for spec in "${ACTIVE_SPECS[@]}"; do
       while [[ "${#PIDS[@]}" -ge "${CONC}" ]]; do
-        wait "${PIDS[0]}" || FAIL=1
-        PIDS=("${PIDS[@]:1}")
-        LABELS=("${LABELS[@]:1}")
+        reap_one
       done
       IFS='|' read -r g l r lay ms fs <<< "${spec}"
       log="build-vita-launcher/logs/${g}_${l}.log"
@@ -377,15 +394,8 @@ if [[ "${#ACTIVE_SPECS[@]}" -gt 0 ]]; then
       PIDS+=("$!")
       LABELS+=("${g}_${l}")
     done
-    for idx in "${!PIDS[@]}"; do
-      if wait "${PIDS[$idx]}"; then
-        echo "[multilang] <- finished ${LABELS[$idx]}"
-        grep -E "^\[multilang\] (HG|SS)_" "build-vita-launcher/logs/${LABELS[$idx]}.log" || true
-      else
-        echo "ERROR: ${LABELS[$idx]} failed! Last 40 lines of log:" >&2
-        tail -n 40 "build-vita-launcher/logs/${LABELS[$idx]}.log" >&2
-        FAIL=1
-      fi
+    while [[ "${#PIDS[@]}" -gt 0 ]]; do
+      reap_one
     done
     if [[ "${FAIL}" -ne 0 ]]; then exit 1; fi
   fi

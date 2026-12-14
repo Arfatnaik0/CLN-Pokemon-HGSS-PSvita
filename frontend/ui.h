@@ -1,3 +1,4 @@
+// Modified 2026 for PS Vita port (partial tile upload optimization).
 // Software-drawn overlay: pause menu, touch cursor and status messages.
 // Drawn into an ARGB buffer the size of the output, so the window and the
 // headless screenshots show the same thing.

@@ -120,8 +120,28 @@ u8 rc_ephemeral_mark[kRcFastCacheSize];
 u32 rc_ephemeral_count = 0;
 
 struct RcArPatch { u32 addr; u8 orig; };
+struct RcArOvlPatch { u32 addr; u32 pageGen; u8 orig; u8 patched; };
 std::vector<RcArPatch> rc_ar_sec0_patches;
-std::vector<RcArPatch> rc_ar_ovl_patches;
+std::vector<RcArOvlPatch> rc_ar_ovl_patches;
+
+void EraseArOvlPatchesForPage(u32 page)
+{
+    if (rc_ar_ovl_patches.empty()) return;
+    size_t w = 0;
+    for (size_t i = 0; i < rc_ar_ovl_patches.size(); ++i)
+    {
+        if (((rc_ar_ovl_patches[i].addr >> 12) & 0x7FFu) != page)
+            rc_ar_ovl_patches[w++] = rc_ar_ovl_patches[i];
+    }
+    rc_ar_ovl_patches.resize(w);
+}
+
+bool HasArOvlPatchOnPage(u32 page)
+{
+    for (const RcArOvlPatch& p : rc_ar_ovl_patches)
+        if (((p.addr >> 12) & 0x7FFu) == page) return true;
+    return false;
+}
 std::vector<u8> rc_ar_bypass_chunk;
 bool rc_ar_has_bypass = false;
 bool rc_ar_sec0_dirty = false; // full fallback only if >256 chunks reachable
@@ -1344,6 +1364,11 @@ extern "C" void rc_asm_c_exit_at(ARMv5* cpu, u32 next_addr, u32 thumb);
 extern "C" void rc_handle_ram_code_write(ARMv5* arm9, u32 addr)
 {
     const u32 page = (addr >> 12) & 0x7FFu;
+    if (__builtin_expect(!rc_ar_ovl_patches.empty(), 0))
+    {
+        if (!arm9 || (addr & arm9->DTCMMask) != arm9->DTCMBase)
+            EraseArOvlPatchesForPage(page);
+    }
     if (!rc_ram_page_active[page]) return;
     if (arm9 && (addr & arm9->DTCMMask) == arm9->DTCMBase) return;
     const u32 a = kMainBase + ((addr & 0x003FFFFFu) & ~3u);
@@ -1371,9 +1396,11 @@ extern "C" void rc_handle_ram_code_write(ARMv5* arm9, u32 addr)
 extern "C" void rc_invalidate_ram_page_for_burst(ARMv5* arm9, u32 page)
 {
     page &= 0x7FFu;
-    if (!rc_ram_page_active[page]) return;
     const u32 a = kMainBase + (page << 12);
     if (arm9 && (a & arm9->DTCMMask) == arm9->DTCMBase) return;
+    if (__builtin_expect(!rc_ar_ovl_patches.empty(), 0))
+        EraseArOvlPatchesForPage(page);
+    if (!rc_ram_page_active[page]) return;
     rc_ram_page_gen[page]++;
     rc_ram_page_active[page] = 0;
     if (arm9) RestoreFastWriteRamPage(arm9, page);
@@ -1634,41 +1661,74 @@ extern "C" void rc_notify_ar_write(ARMv5* arm9, u32 addr, u32 width, u32 oldVal)
         return;
     }
 
-    // Overlay / non-section-0 code page write: record original bytes for code chunks so
-    // disabling the cheat restores them cleanly, and invalidate only the touched 4KB page.
+    // Overlay / non-section-0 code page write: only record original bytes when that overlay
+    // page is actually active (or already AR-patched) and the pre-write byte matches the
+    // overlay section's ROM image, preventing AR data cheats or unloaded overlays from
+    // recording heap/data bytes.
     if (a >= kLowBase && a < kMainEnd)
     {
         const u32 cp = CodePage(a);
         if (!pageChunks[cp].empty())
         {
-            for (u32 i = 0; i < width; ++i)
-            {
-                const u32 ba = a + i;
-                bool inOvlChunk = false;
-                for (const PageChunkRange& r : pageChunks[cp])
-                {
-                    if (r.section == 0u) continue;
-                    for (u32 cid = r.first; cid < r.end; ++cid)
-                    {
-                        const RcChunk& c = rc_chunks[cid];
-                        if (ba >= c.start && ba < c.end) { inOvlChunk = true; break; }
-                    }
-                    if (inOvlChunk) break;
-                }
-                if (!inOvlChunk) continue;
-                bool exists = false;
-                for (const RcArPatch& p : rc_ar_ovl_patches)
-                    if (p.addr == ba) { exists = true; break; }
-                if (!exists)
-                    rc_ar_ovl_patches.push_back({ba, (u8)((oldVal >> (i * 8u)) & 0xFFu)});
-            }
             const u32 page = (a >> 12) & 0x7FFu;
-            rc_ram_page_gen[page]++;
-            rc_ram_page_active[page] = 0;
-            RestoreFastWriteRamPage(arm9, page);
-            InvalidatePageChains(a);
-            arm9->RcDirectFn = nullptr;
-            arm9->RcFastCache = nullptr;
+            const bool pageWasActive = (rc_ram_page_active[page] != 0);
+            const bool pageHasOvlPatch = HasArOvlPatchOnPage(page);
+            bool touchedOvlCode = false;
+            if (pageWasActive || pageHasOvlPatch)
+            {
+                const u8* const ram = arm9->NDS.MainRAM;
+                for (u32 i = 0; i < width; ++i)
+                {
+                    const u32 ba = a + i;
+                    const u8 oldByte = (u8)((oldVal >> (i * 8u)) & 0xFFu);
+                    const u8 curByte = ram[ba & mask];
+                    bool matchedOvlCode = false;
+                    for (const PageChunkRange& r : pageChunks[cp])
+                    {
+                        if (r.section == 0u || r.section >= rc_num_sections) continue;
+                        const RcSection& sec = rc_sections[r.section];
+                        if (!sec.image || ba < sec.base || ba >= sec.base + sec.size) continue;
+                        for (u32 cid = r.first; cid < r.end; ++cid)
+                        {
+                            const RcChunk& c = rc_chunks[cid];
+                            if (ba >= c.start && ba < c.end)
+                            {
+                                if (sec.image[ba - sec.base] == oldByte)
+                                    matchedOvlCode = true;
+                                break;
+                            }
+                        }
+                        if (matchedOvlCode) break;
+                    }
+                    size_t existing = rc_ar_ovl_patches.size();
+                    for (size_t j = 0; j < rc_ar_ovl_patches.size(); ++j)
+                        if (rc_ar_ovl_patches[j].addr == ba) { existing = j; break; }
+                    if (existing < rc_ar_ovl_patches.size())
+                    {
+                        rc_ar_ovl_patches[existing].patched = curByte;
+                        touchedOvlCode = true;
+                    }
+                    else if (matchedOvlCode && curByte != oldByte)
+                    {
+                        rc_ar_ovl_patches.push_back({ba, 0u, oldByte, curByte});
+                        touchedOvlCode = true;
+                    }
+                }
+            }
+            if (pageWasActive || touchedOvlCode)
+            {
+                const u32 newGen = ++rc_ram_page_gen[page];
+                if (touchedOvlCode)
+                {
+                    for (RcArOvlPatch& p : rc_ar_ovl_patches)
+                        if (((p.addr >> 12) & 0x7FFu) == page) p.pageGen = newGen;
+                }
+                rc_ram_page_active[page] = 0;
+                RestoreFastWriteRamPage(arm9, page);
+                InvalidatePageChains(a);
+                arm9->RcDirectFn = nullptr;
+                arm9->RcFastCache = nullptr;
+            }
         }
     }
 }
@@ -1682,14 +1742,23 @@ extern "C" void rc_ar_restore_code(ARMv5* arm9)
         const u32 mask = arm9->NDS.MainRAMMask;
         for (const RcArPatch& p : rc_ar_sec0_patches)
             ram[p.addr & mask] = p.orig;
-        for (const RcArPatch& p : rc_ar_ovl_patches)
+        std::vector<u32> restoredPages;
+        for (const RcArOvlPatch& p : rc_ar_ovl_patches)
         {
-            ram[p.addr & mask] = p.orig;
             const u32 page = (p.addr >> 12) & 0x7FFu;
+            if (rc_ram_page_gen[page] != p.pageGen) continue;
+            if (ram[p.addr & mask] != p.patched) continue;
+            ram[p.addr & mask] = p.orig;
+            bool seen = false;
+            for (u32 rp : restoredPages) if (rp == page) { seen = true; break; }
+            if (!seen) restoredPages.push_back(page);
+        }
+        for (u32 page : restoredPages)
+        {
             rc_ram_page_gen[page]++;
             rc_ram_page_active[page] = 0;
             RestoreFastWriteRamPage(arm9, page);
-            InvalidatePageChains(p.addr);
+            InvalidatePageChains(kMainBase + (page << 12));
         }
     }
     rc_ar_sec0_patches.clear();

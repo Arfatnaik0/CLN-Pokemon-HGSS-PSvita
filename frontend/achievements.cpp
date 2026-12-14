@@ -61,6 +61,13 @@ std::atomic<bool> g_raOn{false};    // atomic mirror of g_account->on for lock-f
 std::atomic<bool> g_cheats{false};
 std::atomic<bool> g_loggingIn{false}, g_loading{false}, g_hashing{false};
 std::atomic<bool> g_needSave{false};
+#ifdef __vita__
+// Staged account updates written by Worker() under g_clientMutex and applied to g_account
+// strictly on the UI thread in Pump() so cfg.ra is never mutated off the UI thread.
+int g_pendingAccountState = 0; // 0 = none, 1 = set user/token, 2 = clear token
+std::string g_pendingUser;
+std::string g_pendingToken;
+#endif
 std::atomic<unsigned> g_stateVersion{0};
 std::string g_gameTitle;         // identified game title (guarded by g_clientMutex)
 std::string g_gameLine;          // what GameLine says (guarded by g_clientMutex)
@@ -448,7 +455,7 @@ void RC_CCONV Log(const char* message, const rc_client_t*)
 void UpdateGameLine()
 {
     std::lock_guard<std::recursive_mutex> clientLock(g_clientMutex);
-    if (!g_account || !g_account->on) { g_gameLine = "-"; return; }
+    if (!g_account || !g_raOn.load(std::memory_order_relaxed)) { g_gameLine = "-"; return; }
     if (g_hashing || g_loading) { g_gameLine = "LOADING..."; return; }
     if (!g_loaded)
     {
@@ -506,7 +513,7 @@ void RC_CCONV GameLoaded(int result, const char* error, rc_client_t*, void*)
 void LoadGame()
 {
     std::lock_guard<std::recursive_mutex> clientLock(g_clientMutex);
-    if (!g_client || !g_account || !g_account->on || g_loaded || g_loading || g_hash.empty()) return;
+    if (!g_client || !g_account || !g_raOn.load(std::memory_order_relaxed) || g_loaded || g_loading || g_hash.empty()) return;
     if (!rc_client_get_user_info(g_client)) return; // (after the login)
     g_loading = true;
     g_gameLine = "LOADING...";
@@ -531,12 +538,16 @@ void RC_CCONV LoggedIn(int result, const char* error, rc_client_t*, void*)
         const rc_client_user_t* u = rc_client_get_user_info(g_client);
         if (u && g_account)
         {
+#ifdef __vita__
+            g_pendingUser = u->username ? u->username : "";
+            g_pendingToken = u->token ? u->token : "";
+            g_pendingAccountState = 1;
+            g_loginError.clear();
+            g_needSave.store(true, std::memory_order_release);
+#else
             g_account->user = u->username ? u->username : g_account->user;
             g_account->token = u->token ? u->token : "";
             g_loginError.clear();
-#ifdef __vita__
-            g_needSave.store(true, std::memory_order_release);
-#else
             if (g_save) g_save();
 #endif
             Say("RETROACHIEVEMENTS: LOGGED IN AS " + Shown(u->display_name ? u->display_name : u->username, 30));
@@ -559,10 +570,13 @@ void RC_CCONV LoggedIn(int result, const char* error, rc_client_t*, void*)
     // (A token the server no longer takes: logged out, to log in again with the password.)
     if ((result == RC_INVALID_CREDENTIALS || result == RC_EXPIRED_TOKEN) && g_account)
     {
-        g_account->token.clear();
 #ifdef __vita__
+        g_pendingUser.clear();
+        g_pendingToken.clear();
+        g_pendingAccountState = 2;
         g_needSave.store(true, std::memory_order_release);
 #else
+        g_account->token.clear();
         if (g_save) g_save();
 #endif
     }
@@ -779,6 +793,12 @@ void EndSession()
         g_client = nullptr;
         g_account = nullptr;
         g_raOn.store(false, std::memory_order_release);
+#ifdef __vita__
+        g_pendingAccountState = 0;
+        g_pendingUser.clear();
+        g_pendingToken.clear();
+        g_needSave.store(false, std::memory_order_relaxed);
+#endif
     }
     g_save = nullptr;
     g_closeOnEnd = false;
@@ -815,10 +835,30 @@ void Pump(bool paused)
 {
     if (!g_client) return;
 #ifdef __vita__
-    if (g_needSave.exchange(false, std::memory_order_acquire) && g_save)
+    if (g_needSave.exchange(false, std::memory_order_acquire))
     {
-        std::lock_guard<std::recursive_mutex> clientLock(g_clientMutex);
-        g_save();
+        bool shouldSave = false;
+        {
+            std::lock_guard<std::recursive_mutex> clientLock(g_clientMutex);
+            if (g_account)
+            {
+                if (g_pendingAccountState == 1)
+                {
+                    if (!g_pendingUser.empty()) g_account->user = g_pendingUser;
+                    g_account->token = g_pendingToken;
+                    shouldSave = true;
+                }
+                else if (g_pendingAccountState == 2)
+                {
+                    g_account->token.clear();
+                    shouldSave = true;
+                }
+            }
+            g_pendingAccountState = 0;
+            g_pendingUser.clear();
+            g_pendingToken.clear();
+        }
+        if (shouldSave && g_save) g_save();
     }
     // Periodically run rc_client_idle (at ~2 Hz when paused/cheats/unloaded) without taking
     // g_clientMutex every single frame on the UI thread (prevents lock contention with Worker/EvalWorker).
@@ -923,6 +963,12 @@ void Logout()
     if (g_loaded || g_loading) rc_client_unload_game(g_client);
     g_loaded = g_loading = false;
     rc_client_logout(g_client);
+#ifdef __vita__
+    g_pendingAccountState = 0;
+    g_pendingUser.clear();
+    g_pendingToken.clear();
+    g_needSave.store(false, std::memory_order_relaxed);
+#endif
     if (g_account)
     {
         g_account->token.clear();
@@ -941,6 +987,12 @@ std::string AccountLine()
     if (const rc_client_user_t* u = rc_client_get_user_info(g_client))
         return Shown(u->display_name ? u->display_name : u->username, 18);
     if (!g_loginError.empty()) return g_loginClock ? "CHECK THE CLOCK" : "LOGIN FAILED";
+#ifdef __vita__
+    if (g_pendingAccountState == 1 && !g_pendingToken.empty())
+        return Shown(!g_pendingUser.empty() ? g_pendingUser.c_str() : (g_account ? g_account->user.c_str() : ""), 18);
+    if (g_pendingAccountState == 2)
+        return "NOT LOGGED IN";
+#endif
     if (g_account && !g_account->token.empty()) return Shown(g_account->user.c_str(), 18);
     return "NOT LOGGED IN";
 }
@@ -955,6 +1007,10 @@ std::string Detail()
 bool LoggedIn()
 {
     std::lock_guard<std::recursive_mutex> clientLock(g_clientMutex);
+#ifdef __vita__
+    if (g_pendingAccountState == 1) return !g_pendingToken.empty();
+    if (g_pendingAccountState == 2) return false;
+#endif
     return g_account && !g_account->token.empty();
 }
 

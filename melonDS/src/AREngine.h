@@ -14,6 +14,8 @@
 
     You should have received a copy of the GNU General Public License along
     with melonDS. If not, see http://www.gnu.org/licenses/.
+
+    Modified 2026 for ssrecomp / FullDex / PS Vita single-screen port.
 */
 
 #ifndef ARENGINE_H
@@ -33,6 +35,7 @@ public:
     std::vector<ARCode> Cheats {};
 private:
     friend class ARM;
+    friend class GPU;
     void RunCheats();
     void RunCheat(const ARCode& arcode);
 

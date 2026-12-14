@@ -119,6 +119,12 @@ u16 rc_ephemeral_slots[kRcFastCacheSize];
 u8 rc_ephemeral_mark[kRcFastCacheSize];
 u32 rc_ephemeral_count = 0;
 
+struct RcArPatch { u32 addr; u8 orig; };
+std::vector<RcArPatch> rc_ar_sec0_patches;
+std::vector<u8> rc_ar_bypass_chunk;
+bool rc_ar_has_bypass = false;
+bool rc_ar_sec0_dirty = false; // full fallback only if >256 chunks reachable
+
 void ClearFastChains()
 {
     memset(rc_fast_cache, 0, sizeof(rc_fast_cache));
@@ -813,6 +819,10 @@ void rc_reset()
     for (u32& g : rc_itcm_page_gen) { if (++g == 0) g = 1; }
     rc_direct_fn.assign(rc_num_chunks, nullptr);
     rc_bios_irq_fn = nullptr;
+    rc_ar_sec0_patches.clear();
+    rc_ar_bypass_chunk.clear();
+    rc_ar_has_bypass = false;
+    rc_ar_sec0_dirty = false;
     ClearFastChains();
     rc_built_mem_epoch = ~0u;
     rc_seen_inval_epoch = rc_code_inval_epoch;
@@ -990,7 +1000,7 @@ static bool TryHandleDSProtect(ARMv5* cpu, u32 addr, bool thumb, u32& retVal)
 bool RecompRun(ARMv5* cpu)
 {
     if (__builtin_expect(chunkLastFrame.empty(), 0)) rc_reset();
-    if (__builtin_expect(cpu->TraceHook || rc_single || cpu->NDS.ARM9Timestamp >= cpu->NDS.ARM9Target, 0))
+    if (__builtin_expect(rc_ar_sec0_dirty || cpu->TraceHook || rc_single || cpu->NDS.ARM9Timestamp >= cpu->NDS.ARM9Target, 0))
     {
         rc_stats.interpreted++;
         return false;
@@ -1076,6 +1086,12 @@ bool RecompRun(ARMv5* cpu)
             }
         }
     retry_meta:;
+        if (__builtin_expect(rc_ar_has_bypass && id && rc_ar_bypass_chunk[id - 1], 0))
+        {
+            rc_stats.dispatches += localDispatches;
+            rc_stats.interpreted++;
+            return ran;
+        }
         RcChunkMeta& m = chunkMetaPtr[id - 1];
         if (m.kind == 0)
         {
@@ -1392,6 +1408,249 @@ extern "C" void rc_handle_itcm_code_write(ARMv5* arm9, u32 addr)
     }
 }
 
+static bool IsDirectS0CallerSection(u32 s)
+{
+    if (s == 0 || s == 1 || s == 2 || s == 3 || s == 4 || s == 12 || s == 14 || s == 27 || s == 29 || s == 60 || s == 97)
+        return true;
+    const char* n = rc_sections[s].name;
+    return n && (strcmp(n, "field") == 0 || strcmp(n, "OVY_1") == 0 || strcmp(n, "OVY_2") == 0 ||
+                 strcmp(n, "OVY_12") == 0 || strcmp(n, "OVY_27") == 0 || strcmp(n, "pokegear") == 0);
+}
+
+static void RebuildArSection0Bypass(ARMv5* arm9)
+{
+    if (rc_ar_sec0_patches.empty())
+    {
+        if (rc_ar_has_bypass || rc_ar_sec0_dirty)
+        {
+            rc_ar_has_bypass = false;
+            rc_ar_sec0_dirty = false;
+            if (!rc_ar_bypass_chunk.empty())
+                std::fill(rc_ar_bypass_chunk.begin(), rc_ar_bypass_chunk.end(), 0);
+            ClearFastChains();
+            if (++rc_code_inval_epoch == 0) memset(noChunk, 0, sizeof(noChunk));
+            if (arm9) { arm9->RcDirectFn = nullptr; arm9->RcFastCache = nullptr; }
+        }
+        return;
+    }
+
+    if (rc_ar_bypass_chunk.size() != rc_num_chunks)
+        rc_ar_bypass_chunk.assign(rc_num_chunks, 0);
+    else
+        std::fill(rc_ar_bypass_chunk.begin(), rc_ar_bypass_chunk.end(), 0);
+
+    // Seed with every section 0 chunk containing a patched byte.
+    std::vector<u32> frontier;
+    u32 totalBypassed = 0;
+    const u32 s0First = rc_sections[0].firstChunk;
+    const u32 s0End = s0First + rc_sections[0].numChunks;
+    for (const RcArPatch& p : rc_ar_sec0_patches)
+    {
+        for (u32 cid = s0First; cid < s0End; ++cid)
+        {
+            const RcChunk& c = rc_chunks[cid];
+            if (p.addr >= c.start && p.addr < c.end && !rc_ar_bypass_chunk[cid])
+            {
+                rc_ar_bypass_chunk[cid] = 1;
+                frontier.push_back(cid);
+                totalBypassed++;
+            }
+        }
+    }
+
+    // Backwards BFS over direct-branch caller sections so unguarded `b rc_dir_s0_*` branches
+    // (and same-section `b rc_dir_s{s}_*` branches) can never bypass the patched section 0
+    // chunk while keeping 99.8%+ of Track A ASM at 60 FPS.
+    // Crucially, only match targets in section 0 or the caller's OWN section `s`, because
+    // mutually exclusive overlays share virtual addresses (e.g. 0x021E5900) and cannot
+    // directly branch into a different overlay section.
+    bool overflow = false;
+    for (int hop = 0; hop < 8 && !frontier.empty() && !overflow; ++hop)
+    {
+        std::vector<u32> nextFrontier;
+        for (u32 s = 0; s < rc_num_sections && !overflow; ++s)
+        {
+            if (!IsDirectS0CallerSection(s) || !rc_sections[s].image) continue;
+            const u8* const img = rc_sections[s].image;
+            const u32 secBase = rc_sections[s].base;
+            const u32 secSize = rc_sections[s].size;
+            const u32 cFirst = rc_sections[s].firstChunk;
+            const u32 cEnd = cFirst + rc_sections[s].numChunks;
+
+            for (u32 cid = cFirst; cid < cEnd; ++cid)
+            {
+                if (rc_ar_bypass_chunk[cid]) continue;
+                const RcChunk& c = rc_chunks[cid];
+                if (c.start < secBase || c.end > secBase + secSize) continue;
+                bool hits = false;
+                if (c.thumb)
+                {
+                    for (u32 a = c.start; a + 2u <= c.end && !hits; a += 2u)
+                    {
+                        const u32 off = a - secBase;
+                        const u16 h0 = (u16)(img[off] | ((u16)img[off + 1u] << 8));
+                        u32 tgt = 0;
+                        bool hasTgt = false;
+                        if ((h0 & 0xF800u) == 0xF000u && a + 4u <= c.end)
+                        {
+                            const u16 h1 = (u16)(img[off + 2u] | ((u16)img[off + 3u] << 8));
+                            if ((h1 & 0xE800u) == 0xE800u)
+                            {
+                                const s32 hi = (s32)((h0 & 0x7FFu) << 21) >> 9;
+                                tgt = a + 4u + (u32)hi + ((u32)(h1 & 0x7FFu) << 1);
+                                if (!(h1 & 0x1000u)) tgt &= ~3u;
+                                hasTgt = true;
+                                a += 2u;
+                            }
+                        }
+                        else if ((h0 & 0xF800u) == 0xE000u)
+                        {
+                            const s32 disp = (s32)((h0 & 0x7FFu) << 21) >> 20;
+                            tgt = a + 4u + (u32)disp;
+                            hasTgt = true;
+                        }
+                        else if ((h0 & 0xF000u) == 0xD000u && (h0 & 0x0F00u) < 0x0E00u)
+                        {
+                            const s32 disp = (s32)((s8)(h0 & 0xFFu)) << 1;
+                            tgt = a + 4u + (u32)disp;
+                            hasTgt = true;
+                        }
+                        if (hasTgt && (tgt < c.start || tgt >= c.end))
+                        {
+                            for (u32 fid : frontier)
+                            {
+                                const RcChunk& fc = rc_chunks[fid];
+                                if ((fc.section == 0u || fc.section == s) && tgt >= fc.start && tgt < fc.end)
+                                {
+                                    hits = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                else
+                {
+                    for (u32 a = c.start; a + 4u <= c.end && !hits; a += 4u)
+                    {
+                        const u32 off = a - secBase;
+                        u32 w = 0;
+                        memcpy(&w, img + off, 4u);
+                        if (((w >> 25) & 7u) == 5u)
+                        {
+                            const s32 disp = ((s32)(w << 8) >> 6);
+                            const u32 tgt = a + 8u + (u32)disp;
+                            if (tgt < c.start || tgt >= c.end)
+                            {
+                                for (u32 fid : frontier)
+                                {
+                                    const RcChunk& fc = rc_chunks[fid];
+                                    if ((fc.section == 0u || fc.section == s) && tgt >= fc.start && tgt < fc.end)
+                                    {
+                                        hits = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if (hits)
+                {
+                    rc_ar_bypass_chunk[cid] = 1;
+                    nextFrontier.push_back(cid);
+                    if (++totalBypassed > 256u) { overflow = true; break; }
+                }
+            }
+        }
+        frontier.swap(nextFrontier);
+    }
+
+    rc_ar_sec0_dirty = overflow;
+    rc_ar_has_bypass = !overflow && totalBypassed > 0;
+    ClearFastChains();
+    if (++rc_code_inval_epoch == 0) memset(noChunk, 0, sizeof(noChunk));
+    if (arm9) { arm9->RcDirectFn = nullptr; arm9->RcFastCache = nullptr; }
+    fprintf(stderr, "[cheats] AR section-0 bypass: %u chunk(s) (%s)\n",
+            totalBypassed, overflow ? "full-interp fallback" : "surgical 60fps");
+    fflush(stderr);
+}
+
+extern "C" void rc_notify_ar_write(ARMv5* arm9, u32 addr, u32 width)
+{
+    if (!arm9) return;
+    const u32 a = kMainBase + (addr & 0x003FFFFFu);
+    if (rc_num_sections > 0 && rc_sections[0].image &&
+        a >= rc_sections[0].base && a < rc_sections[0].base + rc_sections[0].size)
+    {
+        const u32 secBase = rc_sections[0].base;
+        const u32 secSize = rc_sections[0].size;
+        const u8* const img = rc_sections[0].image;
+        const u8* const ram = arm9->NDS.MainRAM;
+        const u32 mask = arm9->NDS.MainRAMMask;
+        bool changed = false;
+        for (u32 i = 0; i < width; ++i)
+        {
+            const u32 ba = a + i;
+            const u32 off = ba - secBase;
+            if (off >= secSize) break;
+            const u8 cur = ram[ba & mask];
+            const u8 orig = img[off];
+            size_t found = rc_ar_sec0_patches.size();
+            for (size_t j = 0; j < rc_ar_sec0_patches.size(); ++j)
+                if (rc_ar_sec0_patches[j].addr == ba) { found = j; break; }
+            if (cur != orig)
+            {
+                if (found == rc_ar_sec0_patches.size())
+                {
+                    rc_ar_sec0_patches.push_back({ba, orig});
+                    changed = true;
+                }
+            }
+            else if (found < rc_ar_sec0_patches.size())
+            {
+                rc_ar_sec0_patches[found] = rc_ar_sec0_patches.back();
+                rc_ar_sec0_patches.pop_back();
+                changed = true;
+            }
+        }
+        if (changed)
+            RebuildArSection0Bypass(arm9);
+        return;
+    }
+
+    // Overlay / non-section-0 code page write: invalidate only the touched 4KB code page
+    // so Track A guarded direct calls & indirect cache fall back to interpreter for that chunk only.
+    if (a >= kLowBase && a < kMainEnd)
+    {
+        const u32 cp = CodePage(a);
+        if (!pageChunks[cp].empty())
+        {
+            const u32 page = (a >> 12) & 0x7FFu;
+            rc_ram_page_gen[page]++;
+            rc_ram_page_active[page] = 0;
+            RestoreFastWriteRamPage(arm9, page);
+            InvalidatePageChains(a);
+            arm9->RcDirectFn = nullptr;
+            arm9->RcFastCache = nullptr;
+        }
+    }
+}
+
+extern "C" void rc_ar_restore_code(ARMv5* arm9)
+{
+    if (rc_ar_sec0_patches.empty() && !rc_ar_has_bypass && !rc_ar_sec0_dirty) return;
+    if (arm9)
+    {
+        u8* const ram = arm9->NDS.MainRAM;
+        const u32 mask = arm9->NDS.MainRAMMask;
+        for (const RcArPatch& p : rc_ar_sec0_patches)
+            ram[p.addr & mask] = p.orig;
+    }
+    rc_ar_sec0_patches.clear();
+    RebuildArSection0Bypass(arm9);
+}
+
 extern "C" void* rc_asm_resolve_pc(ARMv5* cpu, u32 target_thumb)
 {
     const u32 stop = cpu->StopExecution;
@@ -1449,6 +1708,8 @@ extern "C" void* rc_asm_resolve_pc(ARMv5* cpu, u32 target_thumb)
             id = viewBios[biosOff >> 1];
     }
     if (__builtin_expect(!id, 0))
+        return nullptr;
+    if (__builtin_expect(rc_ar_has_bypass && rc_ar_bypass_chunk[id - 1], 0))
         return nullptr;
     const RcChunk& chunk = rc_chunks[id - 1];
     if (__builtin_expect((bool)chunk.thumb != thumb, 0))

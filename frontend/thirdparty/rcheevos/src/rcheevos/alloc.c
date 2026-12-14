@@ -177,7 +177,11 @@ void rc_preparse_reserve_memrefs(rc_preparse_state_t* preparse, rc_memrefs_t* me
       if (!new_memref_list)
         return;
 
+#ifdef __vita__
+      new_memref_list->capacity = rc_preparse_array_size(num_memrefs - available, 256);
+#else
       new_memref_list->capacity = rc_preparse_array_size(num_memrefs - available, 16);
+#endif
       new_memref_list->items = (rc_memref_t*)malloc(new_memref_list->capacity * sizeof(rc_memref_t));
       new_memref_list->allocated = 1;
       memref_list->next = new_memref_list;
@@ -199,7 +203,11 @@ void rc_preparse_reserve_memrefs(rc_preparse_state_t* preparse, rc_memrefs_t* me
       if (!new_modified_memref_list)
         return;
 
+#ifdef __vita__
+      new_modified_memref_list->capacity = rc_preparse_array_size(num_modified_memrefs - available, 256);
+#else
       new_modified_memref_list->capacity = rc_preparse_array_size(num_modified_memrefs - available, 8);
+#endif
       new_modified_memref_list->items = (rc_modified_memref_t*)malloc(new_modified_memref_list->capacity * sizeof(rc_modified_memref_t));
       new_modified_memref_list->allocated = 1;
       modified_memref_list->next = new_modified_memref_list;

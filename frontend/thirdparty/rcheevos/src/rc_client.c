@@ -2356,6 +2356,14 @@ static void rc_client_fetch_game_sets_callback(const rc_api_server_response_t* s
     for (set_index = 0; set_index < fetch_game_sets_response.num_sets; ++set_index) {
       rc_api_achievement_set_definition_t* set = &fetch_game_sets_response.sets[set_index];
       rc_client_subset_info_t* subset;
+#ifdef __vita__
+      /* Fulldex only displays Core achievements (no subsets or leaderboards); skipping huge
+       * multi-MB specialty subsets avoids multi-second/hang parsing & saves RAM/CPU on Vita. */
+      if (set->type != RC_ACHIEVEMENT_SET_TYPE_CORE)
+        continue;
+      RC_CLIENT_LOG_INFO_FORMATTED(load_state->client, "Vita parsing core set %u (%u achievements, skipping %u leaderboards)",
+        set->id, set->num_achievements, set->num_leaderboards);
+#endif
 
       subset = (rc_client_subset_info_t*)rc_buffer_alloc(&load_state->game->buffer, sizeof(rc_client_subset_info_t));
       memset(subset, 0, sizeof(*subset));
@@ -2366,7 +2374,9 @@ static void rc_client_fetch_game_sets_callback(const rc_api_server_response_t* s
       subset->public_.title = rc_buffer_strcpy(&load_state->game->buffer, set->title);
 
       rc_client_copy_achievements(load_state, subset, set->achievements, set->num_achievements);
+#ifndef __vita__
       rc_client_copy_leaderboards(load_state, subset, set->leaderboards, set->num_leaderboards);
+#endif
 
       if (set->type == RC_ACHIEVEMENT_SET_TYPE_CORE) {
         if (!first_subset)
@@ -2394,12 +2404,17 @@ static void rc_client_fetch_game_sets_callback(const rc_api_server_response_t* s
       load_state->game->public_.console_id = fetch_game_sets_response.console_id;
       rc_mutex_unlock(&load_state->client->state.mutex);
 
+#ifndef __vita__
       if (fetch_game_sets_response.rich_presence_script && fetch_game_sets_response.rich_presence_script[0]) {
         result = rc_runtime_activate_richpresence(&load_state->game->runtime, fetch_game_sets_response.rich_presence_script, NULL, 0);
         if (result != RC_OK) {
           RC_CLIENT_LOG_WARN_FORMATTED(load_state->client, "Parse error %d processing rich presence", result);
         }
       }
+#endif
+#ifdef __vita__
+      RC_CLIENT_LOG_INFO_FORMATTED(load_state->client, "Vita finished parsing core set for game %u", fetch_game_sets_response.id);
+#endif
 
       if (load_state->client->callbacks.post_process_game_sets_response) {
         load_state->client->callbacks.post_process_game_sets_response(server_response,

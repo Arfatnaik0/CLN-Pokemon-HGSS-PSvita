@@ -73,7 +73,8 @@ uint8_t* rc_buffer_reserve(rc_buffer_t* buffer, size_t amount)
        * to the chunk header, and the remaining will be used for data.
        */
       const size_t chunk_header_size = sizeof(rc_buffer_chunk_t);
-      const size_t alloc_size = (chunk_header_size + amount + 0xFF) & ~0xFF;
+      const size_t min_alloc = (chunk_header_size + amount + 0xFF) & ~0xFF;
+      const size_t alloc_size = min_alloc < 16384 ? 16384 : min_alloc;
       chunk->next = (rc_buffer_chunk_t*)malloc(alloc_size);
       if (!chunk->next)
         break;

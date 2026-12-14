@@ -1,12 +1,24 @@
 <?xml version="1.0" encoding="utf-8"?>
-<livearea style="ad0" format-ver="01.00" content-rev="4">
+<livearea style="ad1" format-ver="01.00" content-rev="9">
   <livearea-background>
     <image>bg.png</image>
   </livearea-background>
-  <frame id="frame1" multi="o" autoflip="0">
+  <frame id="frame3" multi="o" autoflip="0">
+    <liveitem default="on">
+      <target>psla:-lang</target>
+      <image align="left" valign="bottom" origin="frame" width="200" height="60">lang.png</image>
+    </liveitem>
+  </frame>
+  <frame id="frame6" multi="o" autoflip="0">
     <liveitem default="on">
       <target>psla:eboot</target>
-      <image align="right" valign="bottom" origin="frame" width="320" height="184">startup.png</image>
+      <image align="right" valign="bottom" origin="frame" width="340" height="102">hit.png</image>
+    </liveitem>
+  </frame>
+  <frame id="frame7" multi="o" autoflip="0">
+    <liveitem default="on">
+      <target>psla:eboot</target>
+      <image align="right" valign="bottom" origin="frame" width="340" height="108">hit.png</image>
     </liveitem>
   </frame>
 </livearea>

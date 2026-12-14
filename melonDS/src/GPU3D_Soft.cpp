@@ -45,6 +45,7 @@ namespace VitaPlatform { bool HasCore3(); }
 
 extern bool rc_3d_render_skip; // ssrecomp: GPU.cpp
 extern bool rc_wide_replaces_ds3d; // PS Vita: GPU.cpp
+extern bool rc_wide_render_skip;   // PS Vita: GPU.cpp
 extern bool rc_top_hidden_skip_3d; // PS Vita: GPU.cpp
 std::atomic<uint8_t> rc_3d_const_fill_mode{0}; // 0=variable, 1=all-zero, 2=all-sentinel 0x1F010101
 #if defined(__ANDROID__) && defined(OGLRENDERER_ENABLED)
@@ -3457,7 +3458,9 @@ void SoftRenderer::RenderFrame(GPU& gpu)
             wideSkip = true;
         }
 #ifdef __vita__
-        else if (rc_wide_replaces_ds3d && (!VitaGLWide::IsEnabled() || Wide.FrontVitaGL) && gpu.GPU3D.RenderNumPolygons > 0)
+        else if (rc_wide_replaces_ds3d &&
+                 (!VitaGLWide::IsEnabled() || (Wide.Owner == &gpu.GPU3D && !rc_wide_render_skip)) &&
+                 gpu.GPU3D.RenderNumPolygons > 0)
 #else
         else if (rc_wide_replaces_ds3d && gpu.GPU3D.RenderNumPolygons > 0)
 #endif

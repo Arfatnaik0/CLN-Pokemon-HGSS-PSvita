@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright 2026 ssrecomp / FullDex / PS Vita port contributors.
+// Modified 2026 for the PS Vita single-screen port.
 // ssrecomp: widescreen, full-resolution rendering of the 3D scene.
 //
 // The DS draws its 3D scene 256x192 pixels large through a 4:3 view. For a wide display
@@ -42,6 +43,8 @@ extern WideState Wide;
 // Blocks until the widescreen picture being drawn in the background is finished (the frontend
 // calls it before shutting down).
 void WideWait();
+// Resets widescreen capture/list/VitaGL state on console reset without tearing down worker threads.
+void WideReset();
 // Ends its drawing threads (the frontend calls it before shutting down, after WideWait).
 void WideShutdown();
 // Before the graphics chip's renderer goes (GPU3D_WideGpu.h): pictures in its memory are

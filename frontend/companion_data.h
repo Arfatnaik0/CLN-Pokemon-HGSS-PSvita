@@ -213,12 +213,19 @@ inline Profile ProfileFor(const std::string& code, int revision)
     const std::string family=code.size()>=3?code.substr(0,3):code;
     // (The US carts, whose addresses are known; then each game's other carts and revisions, the
     // same save layout found in memory by looking.)
+#ifndef VITA_BSS_SHIFT
+#define VITA_BSS_SHIFT 0
+#endif
+#ifndef VITA_MAIN_SHIFT
+#define VITA_MAIN_SHIFT 0
+#endif
+    const uint32_t hgssSavePtr = 0x021D2228u + (uint32_t)(VITA_BSS_SHIFT);
     if((code=="IPKE" || code=="IPGE") && revision==0)
-        p={true,false,0x021D2228,0x10,0x90,0x644,0x12B8,0x1234,0x64,0x6909,493,{165,50,101,12,40,64,24,30}};
-    // (Other HeartGold and SoulSilver revisions tested (rev 10) keep the save and the field where
-    // the US carts do: the same addresses tried first, the save looked for if they do not hold.)
+        p={true,false,hgssSavePtr,0x10,0x90,0x644,0x12B8,0x1234,0x64,0x6909,493,{165,50,101,12,40,64,24,30}};
+    // (Other HeartGold and SoulSilver revisions tested (rev 10 / ES / FR) keep the save and the
+    // field at the language-shifted BSS addresses, with FindSave fallback if they do not hold.)
     else if(family=="IPK" || family=="IPG")
-        p={true,false,0x021D2228,0x10,0x90,0x644,0x12B8,0x1234,0x64,0x6909,493,{165,50,101,12,40,64,24,30}};
+        p={true,false,hgssSavePtr,0x10,0x90,0x644,0x12B8,0x1234,0x64,0x6909,493,{165,50,101,12,40,64,24,30}};
     else if(code=="CPUE" && revision==1)
         p={true,false,0x021C0794,0x14,0x98,0x630,0x1328,0x1280,0x68,0x8073,493,{165,50,100,12,40,64,15,30}};
     else if(family=="CPU")
@@ -366,8 +373,9 @@ inline Snapshot Read(const Profile& p,const Reader& read)
     {
         auto trainer=bytes(base+p.trainer,0x20);if(!trainer.empty())s.badges=trainer[0x1A]|(p.hgss?trainer[0x1F]<<8:0);
         if(trainer.size()>=0x18)s.money=U32(trainer.data()+0x14); // (PKHeX SAV4: the trainer's money, at 0x14 in its block)
-        const bool hg=p.pointer==0x021D2228;
-        uint32_t field=p.pointer?pointer(hg?0x021D4158:0x021C07DC):0,avatar=MainRange(field,0x44)?pointer(field+(hg?0x40:0x3C)):0;
+        const bool hg=p.hgss;
+        const uint32_t hgFieldPtr = 0x021D4158u + (uint32_t)(VITA_BSS_SHIFT);
+        uint32_t field=p.pointer?pointer(hg?hgFieldPtr:0x021C07DCu):0,avatar=MainRange(field,0x44)?pointer(field+(hg?0x40:0x3C)):0;
         uint32_t object=MainRange(avatar,0x34)?pointer(avatar+0x30):0;
         auto coordinates=MainRange(object,0x70)?bytes(object+0x64,12):Bytes{};
         uint32_t location=MainRange(field,0x24)?pointer(field+(hg?0x20:0x1C)):0;
@@ -378,13 +386,17 @@ inline Snapshot Read(const Profile& p,const Reader& read)
     const int setBytes=p.gen5?84:64;
     auto dex=bytes(base+p.dex,p.gen5?8+setBytes*5:0x340);
     if(!dex.empty()&&U32(dex.data())==0xBEEFCAFE){s.dexReady=true;s.seen.resize(p.maxSpecies+1);s.caught.resize(p.maxSpecies+1);auto bit=[&](int at,int id){return (dex[at+(id-1)/8]>>((id-1)%8))&1;};for(int id=1;id<=p.maxSpecies;id++){bool seen=p.gen5?false:bit(4+64,id);bool caught=bit(p.gen5?8:4,id);if(p.gen5)for(int set=1;set<=4;set++)seen=seen||bit(8+set*setBytes,id);s.seen[id]=seen||caught;s.caught[id]=caught;}}
-    // Only battle layouts mapped in the source reference are enabled.
+    // Live battle reader for Platinum and HeartGold/SoulSilver (BattleContext::battleMons at +0x2D40, stride 0xC0).
     uint32_t battle=0;
-    if(!p.gen5 && p.pointer==0x021C0794)
+    if(!p.gen5 && (p.hgss || p.pointer==0x021C0794))
     {
-        uint32_t fs=pointer(0x021C07DC),manager=MainRange(fs,4)?pointer(fs):0;
+        const uint32_t fsPtr = p.hgss ? (0x021D4158u + (uint32_t)(VITA_BSS_SHIFT)) : 0x021C07DCu;
+        uint32_t fs=pointer(fsPtr),manager=MainRange(fs,4)?pointer(fs):0;
         uint32_t child=MainRange(manager,8)?pointer(manager+4):0;
-        if(MainRange(child,0x20)&&pointer(child)==pointer(0x020EA358))
+        const bool inBattle = p.hgss
+            ? (MainRange(child,0x20) && pointer(child)==(0x0203E3A9u + (uint32_t)(VITA_MAIN_SHIFT)) && pointer(child+0x0C)==12u)
+            : (MainRange(child,0x20) && pointer(child)==pointer(0x020EA358u));
+        if(inBattle)
         {
             uint32_t system=pointer(child+0x1C);
             if(MainRange(system,0x34)){battle=pointer(system+0x30);s.trainerBattle=(pointer(system+0x2C)&1)!=0;}

@@ -22,11 +22,10 @@ struct HttpCall
 // False when there was no answer at all (no network, bad address); a reply of any status is true.
 bool HttpRequest(const HttpCall& call, int& status, std::string& body, std::string& error);
 const char* SystemName();
-#ifdef __SWITCH__
+#if defined(__SWITCH__) || defined(__vita__)
 // The console's network, opened once and closed as the program ends (achievements_http.cpp).
 bool EnsureNetwork();
-// Final, idempotent shutdown from libnx's userAppExit hook. This must also run
-// when the C runtime has no room to register another atexit callback.
+// Final, idempotent shutdown on exit.
 void ShutdownNetwork();
 #endif
 }

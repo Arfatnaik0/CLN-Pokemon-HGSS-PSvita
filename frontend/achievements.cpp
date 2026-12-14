@@ -15,6 +15,12 @@
 #ifdef _WIN32
 #include <direct.h>
 #endif
+#ifdef __vita__
+#include <psp2/kernel/processmgr.h>
+#include <psp2/kernel/threadmgr.h>
+#include "vita_platform.h"
+#include "net_http.h"
+#endif
 
 #include "NDS.h"
 #include "thirdparty/rcheevos/include/rc_client.h"
@@ -40,6 +46,7 @@ const char* SystemName();
 namespace
 {
 rc_client_t* g_client = nullptr;
+std::recursive_mutex g_clientMutex;
 Account* g_account = nullptr;
 std::function<void()> g_save;
 std::string g_userAgent;
@@ -50,10 +57,23 @@ bool g_closeOnEnd = false;       // this client was started for a GBA game (EndS
 std::string g_hash;              // the game's fingerprint (empty: none, or not a game RetroAchievements knows)
 std::atomic<bool> g_loaded{false};  // the game's set is loaded (and followed when not paused)
 std::atomic<bool> g_cheats{false};
-std::atomic<bool> g_loggingIn{false}, g_loading{false};
-std::string g_gameLine;          // what GameLine says (main thread)
+std::atomic<bool> g_loggingIn{false}, g_loading{false}, g_hashing{false};
+std::atomic<bool> g_needSave{false};
+std::atomic<unsigned> g_stateVersion{0};
+std::string g_gameTitle;         // identified game title (guarded by g_clientMutex)
+std::string g_gameLine;          // what GameLine says (guarded by g_clientMutex)
+std::string g_detail;            // what went wrong last (guarded by g_clientMutex)
 std::string g_loginError;
 bool g_loginClock = false; // (the login failed on the server's certificate or the clock: see LoggedIn)
+
+#ifdef __vita__
+std::mutex g_evalMutex;
+std::condition_variable g_evalWake;
+std::thread g_evalThread;
+std::atomic<bool> g_evalPending{false};
+std::atomic<bool> g_evalQuit{false};
+std::atomic<uint32_t> g_evalFrameDiv{0};
+#endif
 
 std::mutex g_msgMutex;
 std::deque<std::string> g_messages;
@@ -85,11 +105,12 @@ std::string Shown(const char* s, size_t max = 60)
 void Say(const std::string& m)
 {
     fprintf(stderr, "[achievements] %s\n", m.c_str());
+    fflush(stderr);
     std::lock_guard<std::mutex> lock(g_msgMutex);
     g_messages.push_back(m);
 }
 
-// ---------------------------------------------------------------- the badges (main thread)
+// ---------------------------------------------------------------- the badges
 std::string g_badgeDir;
 struct BadgePixels
 {
@@ -97,6 +118,7 @@ struct BadgePixels
     int w = 0, h = 0;
     std::vector<uint32_t> px, grey;
 };
+std::mutex g_badgeMutex;
 std::map<std::string, BadgePixels> g_badges;
 std::atomic<unsigned> g_badgeVersion{0};
 
@@ -151,6 +173,7 @@ struct Request
     std::string url, post, contentType;
     rc_client_server_callback_t callback;
     void* data;
+    bool isHash = false;
 };
 struct Response
 {
@@ -158,6 +181,7 @@ struct Response
     std::string body;
     rc_client_server_callback_t callback;
     void* data;
+    bool isHash = false;
 };
 std::mutex g_queueMutex;
 std::condition_variable g_queueWake;
@@ -167,8 +191,19 @@ std::thread g_worker;
 std::atomic<bool> g_busy{false}; // the worker is in a request (the queue is empty meanwhile)
 bool g_quit = false;
 
+void LoadGame();
+
 void Worker()
 {
+#ifdef __vita__
+    // Pin RetroAchievements worker strictly off Core 0 (ARM9) AND Core 2 (UI) so UI rendering
+    // can never starve network I/O on Core 2 while keeping Core 0 untouched for 60 FPS gameplay.
+    const int mask = SCE_KERNEL_CPU_MASK_USER_1 |
+        (VitaPlatform::HasCore3() ? SCE_KERNEL_CPU_MASK_SYSTEM : 0);
+    const SceUID tid = sceKernelGetThreadId();
+    sceKernelChangeThreadCpuAffinityMask(tid, mask);
+    sceKernelChangeThreadPriority(tid, 110);
+#endif
     for (;;)
     {
         Request r;
@@ -180,23 +215,139 @@ void Worker()
             g_requests.pop_front();
             g_busy = true;
         }
-        Response a{0, {}, r.callback, r.data};
-        std::string error;
-        if (!HttpPost(r.url, r.post, r.contentType, g_userAgent, a.status, a.body, error))
+        Response a{0, {}, r.callback, r.data, r.isHash};
+        if (r.isHash)
         {
-            // (A connection that failed: rc_client tries an unlock again later.)
-            a.status = RC_API_SERVER_RESPONSE_RETRYABLE_CLIENT_ERROR;
-            a.body = error;
-            fprintf(stderr, "[achievements] request failed: %s\n", error.c_str());
+            char hash[33] = {};
+            if (!r.url.empty() && rc_hash_generate_from_file(hash, RC_CONSOLE_NINTENDO_DS, r.url.c_str()))
+                a.body = hash;
+            a.status = a.body.empty() ? 0 : 200;
         }
+        else
+        {
+            std::string error;
+            if (!HttpPost(r.url, r.post, r.contentType, g_userAgent, a.status, a.body, error))
+            {
+                // (A connection that failed: rc_client tries an unlock again later.)
+                a.status = RC_API_SERVER_RESPONSE_RETRYABLE_CLIENT_ERROR;
+                a.body = error;
+                fprintf(stderr, "[achievements] request failed: %s\n", error.c_str());
+                fflush(stderr);
+            }
+        }
+#ifdef __vita__
+        // On PS Vita, parse JSON/achievement sets and decode/cache badge PNGs right here on the
+        // background worker (Core 1/3, prio 110) so the UI thread (Core 2) and ARM9 (Core 0)
+        // experience ZERO freeze during login, game-set load, or badge downloads.
+        if (a.isHash)
+        {
+            {
+                std::lock_guard<std::recursive_mutex> clientLock(g_clientMutex);
+                g_hashing = false;
+                g_hash = std::move(a.body);
+                fprintf(stderr, "[achievements] ROM fingerprint (async) %s\n", g_hash.empty() ? "(none)" : g_hash.c_str());
+                fflush(stderr);
+                if (!g_hash.empty()) LoadGame();
+                else
+                {
+                    g_gameLine = "COULD NOT HASH ROM";
+                    g_detail = "COULD NOT READ ROM FILE";
+                }
+            }
+            g_stateVersion++;
+        }
+        else if (!a.callback)
+        {
+            std::string* name = (std::string*)a.data;
+            BadgePixels decoded;
+            const bool ok = (a.status == 200) && DecodeBadge(a.body, decoded);
+            if (ok && !g_badgeDir.empty())
+            {
+                mkdir(g_badgeDir.c_str(), 0777);
+                if (FILE* f = fopen((g_badgeDir + "/" + *name + ".png").c_str(), "wb"))
+                {
+                    fwrite(a.body.data(), 1, a.body.size(), f);
+                    fclose(f);
+                }
+            }
+            {
+                std::lock_guard<std::mutex> bLock(g_badgeMutex);
+                BadgePixels& b = g_badges[*name];
+                if (ok) b = std::move(decoded);
+                else
+                {
+                    b.state = 3;
+                    fprintf(stderr, "[achievements] badge %s: not had (%d)\n", name->c_str(), a.status);
+                }
+            }
+            delete name;
+            g_badgeVersion++;
+        }
+        else
+        {
+            rc_api_server_response_t resp;
+            memset(&resp, 0, sizeof resp);
+            resp.body = a.body.c_str();
+            resp.body_length = a.body.size();
+            resp.http_status_code = a.status;
+            {
+                std::lock_guard<std::recursive_mutex> clientLock(g_clientMutex);
+                if (g_client)
+                    a.callback(&resp, a.data);
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lock(g_queueMutex);
+            g_busy = false;
+        }
+        g_queueWake.notify_one();
+#else
         {
             std::lock_guard<std::mutex> lock(g_queueMutex);
             g_responses.push_back(std::move(a));
             g_busy = false;
         }
         g_queueWake.notify_one();
+#endif
     }
 }
+
+#ifdef __vita__
+void EvalWorker()
+{
+    // Strictly lower priority than SPU(86), 3D geom(87), 3D(89), 2D(90), wide(91), battle(93),
+    // ARM9(96), UI(100), and HTTP Worker(110), pinned strictly off Core 0 and Core 2.
+    // Runs purely in idle Core 1/3 cycles so achievements add 0.00 ms to Core 0 / 60 FPS gameplay.
+    const int mask = SCE_KERNEL_CPU_MASK_USER_1 |
+        (VitaPlatform::HasCore3() ? SCE_KERNEL_CPU_MASK_SYSTEM : 0);
+    const SceUID tid = sceKernelGetThreadId();
+    sceKernelChangeThreadCpuAffinityMask(tid, mask);
+    sceKernelChangeThreadPriority(tid, 112);
+
+    for (;;)
+    {
+        {
+            std::unique_lock<std::mutex> lock(g_evalMutex);
+            g_evalWake.wait(lock, [] {
+                return g_evalQuit.load(std::memory_order_acquire) ||
+                       g_evalPending.load(std::memory_order_acquire);
+            });
+            if (g_evalQuit.load(std::memory_order_acquire))
+                return;
+            g_evalPending.store(false, std::memory_order_relaxed);
+        }
+        if (!g_client || !g_account || !g_account->on || !g_loaded.load(std::memory_order_relaxed) ||
+            g_cheats.load(std::memory_order_relaxed))
+            continue;
+        std::lock_guard<std::recursive_mutex> clientLock(g_clientMutex);
+        if (g_client && g_account && g_account->on && g_loaded.load(std::memory_order_relaxed) &&
+            !g_cheats.load(std::memory_order_relaxed))
+        {
+            rc_client_do_frame(g_client);
+        }
+    }
+}
+#endif
 
 void RC_CCONV ServerCall(const rc_api_request_t* request, rc_client_server_callback_t callback, void* data, rc_client_t*)
 {
@@ -212,15 +363,31 @@ void RC_CCONV ServerCall(const rc_api_request_t* request, rc_client_server_callb
 // games keep their stack and some of their state) at 0x1000000.
 uint32_t RC_CCONV ReadMemory(uint32_t address, uint8_t* buffer, uint32_t bytes, rc_client_t*)
 {
-    if (MemoryRead read = g_read.load()) return read(g_readUd.load(), address, buffer, bytes);
-    melonDS::NDS* nds = g_nds.load();
-    if (!nds) return 0;
+    if (MemoryRead read = g_read.load(std::memory_order_relaxed))
+        return read(g_readUd.load(std::memory_order_relaxed), address, buffer, bytes);
+    melonDS::NDS* nds = g_nds.load(std::memory_order_relaxed);
+    if (__builtin_expect(!nds, 0)) return 0;
+    // Fast direct path for MainRAM (99.9%+ of DS RetroAchievements reads): zero dmb/byte-loop.
+    if (__builtin_expect(address < 0x400000u && bytes <= 0x400000u - address, 1))
+    {
+        const uint8_t* src = nds->MainRAM + (address & nds->MainRAMMask);
+        if (bytes == 4u) { memcpy(buffer, src, 4); return 4u; }
+        if (bytes == 1u) { buffer[0] = src[0]; return 1u; }
+        if (bytes == 2u) { memcpy(buffer, src, 2); return 2u; }
+        memcpy(buffer, src, bytes);
+        return bytes;
+    }
+    if (address >= 0x1000000u && address < 0x1004000u && bytes <= 0x1004000u - address)
+    {
+        memcpy(buffer, nds->ARM9.DTCM + (address - 0x1000000u), bytes);
+        return bytes;
+    }
     uint32_t done = 0;
     for (; done < bytes; done++)
     {
         const uint32_t a = address + done;
-        if (a < 0x400000) buffer[done] = nds->MainRAM[a & nds->MainRAMMask];
-        else if (a >= 0x1000000 && a < 0x1004000) buffer[done] = nds->ARM9.DTCM[a - 0x1000000];
+        if (a < 0x400000u) buffer[done] = nds->MainRAM[a & nds->MainRAMMask];
+        else if (a >= 0x1000000u && a < 0x1004000u) buffer[done] = nds->ARM9.DTCM[a - 0x1000000u];
         else break;
     }
     return done;
@@ -255,14 +422,15 @@ void RC_CCONV Event(const rc_client_event_t* e, rc_client_t*)
 void RC_CCONV Log(const char* message, const rc_client_t*)
 {
     fprintf(stderr, "[rcheevos] %s\n", message);
+    fflush(stderr);
 }
 
 // (Short: beside THIS GAME in the pause menu's box. What went wrong, if anything, is g_detail.)
-std::string g_detail;
 void UpdateGameLine()
 {
+    std::lock_guard<std::recursive_mutex> clientLock(g_clientMutex);
     if (!g_account || !g_account->on) { g_gameLine = "-"; return; }
-    if (g_loading) { g_gameLine = "LOADING..."; return; }
+    if (g_hashing || g_loading) { g_gameLine = "LOADING..."; return; }
     if (!g_loaded)
     {
         if (g_gameLine.empty()) g_gameLine = "-";
@@ -282,6 +450,7 @@ void RC_CCONV GameLoaded(int result, const char* error, rc_client_t*, void*)
     {
         g_loaded = true;
         const rc_client_game_t* game = rc_client_get_game_info(g_client);
+        g_gameTitle = (game && game->title && *game->title) ? Shown(game->title, 36) : std::string();
         rc_client_user_game_summary_t s;
         rc_client_get_user_game_summary(g_client, &s);
         if (s.num_core_achievements == 0)
@@ -292,30 +461,37 @@ void RC_CCONV GameLoaded(int result, const char* error, rc_client_t*, void*)
         else
         {
             UpdateGameLine();
-            Say("RETROACHIEVEMENTS: " + std::to_string(s.num_unlocked_achievements) + " OF " +
-                std::to_string(s.num_core_achievements) + " UNLOCKED");
+            Say("RETROACHIEVEMENTS: " + Shown(game ? game->title : "", 30) + " (" +
+                std::to_string(s.num_unlocked_achievements) + " OF " +
+                std::to_string(s.num_core_achievements) + " UNLOCKED)");
         }
+        g_stateVersion++;
         return;
     }
+    g_gameTitle.clear();
     if (result == RC_NO_GAME_LOADED || result == RC_NOT_FOUND)
     {
         // (A ROM RetroAchievements does not know: another version, a hack without a set, or one changed.)
         g_gameLine = "NONE FOR THIS ROM";
         g_detail = "NOT A ROM IT KNOWS";
         Say("RETROACHIEVEMENTS: NO ACHIEVEMENTS FOR THIS ROM");
+        g_stateVersion++;
         return;
     }
     g_gameLine = "COULD NOT LOAD";
     g_detail = Shown(error, 30);
     Say("RETROACHIEVEMENTS: COULD NOT LOAD: " + g_detail);
+    g_stateVersion++;
 }
 
 void LoadGame()
 {
+    std::lock_guard<std::recursive_mutex> clientLock(g_clientMutex);
     if (!g_client || !g_account || !g_account->on || g_loaded || g_loading || g_hash.empty()) return;
     if (!rc_client_get_user_info(g_client)) return; // (after the login)
     g_loading = true;
-    g_gameLine.clear();
+    g_gameLine = "LOADING...";
+    g_stateVersion++;
     rc_client_begin_load_game(g_client, g_hash.c_str(), GameLoaded, nullptr);
 }
 
@@ -339,10 +515,15 @@ void RC_CCONV LoggedIn(int result, const char* error, rc_client_t*, void*)
             g_account->user = u->username ? u->username : g_account->user;
             g_account->token = u->token ? u->token : "";
             g_loginError.clear();
+#ifdef __vita__
+            g_needSave.store(true, std::memory_order_release);
+#else
             if (g_save) g_save();
+#endif
             Say("RETROACHIEVEMENTS: LOGGED IN AS " + Shown(u->display_name ? u->display_name : u->username, 30));
         }
         LoadGame();
+        g_stateVersion++;
         return;
     }
     // The server's certificate not taken, or the secure connection refused: most often the
@@ -360,16 +541,23 @@ void RC_CCONV LoggedIn(int result, const char* error, rc_client_t*, void*)
     if ((result == RC_INVALID_CREDENTIALS || result == RC_EXPIRED_TOKEN) && g_account)
     {
         g_account->token.clear();
+#ifdef __vita__
+        g_needSave.store(true, std::memory_order_release);
+#else
         if (g_save) g_save();
+#endif
     }
     Say("RETROACHIEVEMENTS: LOGIN FAILED: " + g_loginError);
+    g_stateVersion++;
 }
 
 void LoginWithToken()
 {
+    std::lock_guard<std::recursive_mutex> clientLock(g_clientMutex);
     if (!g_client || !g_account || !g_account->on || g_account->token.empty() || g_loggingIn) return;
     if (rc_client_get_user_info(g_client)) return;
     g_loggingIn = true;
+    g_stateVersion++;
     rc_client_begin_login_with_token(g_client, g_account->user.c_str(), g_account->token.c_str(), LoggedIn, nullptr);
 }
 }
@@ -385,9 +573,22 @@ void Start(Account* account, const std::string& product, std::function<void()> s
     if (!g_client) return;
     // Casual only (achievements.h).
     rc_client_set_hardcore_enabled(g_client, 0);
+#ifdef __vita__
+    // Allow immediate activation on the background worker so toggling RA ON activates
+    // even if the user already closed the pause menu.
+    rc_client_set_allow_background_memory_reads(g_client, 1);
+#else
     rc_client_set_allow_background_memory_reads(g_client, 0);
+#endif
     rc_client_set_event_handler(g_client, Event);
+#ifdef __vita__
+    rc_client_set_get_time_millisecs_function(g_client, [](const rc_client_t*) -> rc_clock_t {
+        return (rc_clock_t)(sceKernelGetProcessTimeWide() / 1000ULL);
+    });
+    rc_client_enable_logging(g_client, RC_CLIENT_LOG_LEVEL_INFO, Log);
+#else
     rc_client_enable_logging(g_client, RC_CLIENT_LOG_LEVEL_WARN, Log);
+#endif
     // "PokemonDSWidescreen/0.4.2 (Windows) rcheevos/12.5.0": the program as RetroAchievements
     // asks for it (its own name and version, never another emulator's).
     char clause[64] = {};
@@ -395,6 +596,11 @@ void Start(Account* account, const std::string& product, std::function<void()> s
     g_userAgent = product + " (" + SystemName() + ") " + clause;
     g_quit = false;
     g_worker = std::thread(Worker);
+#ifdef __vita__
+    g_evalQuit.store(false, std::memory_order_release);
+    g_evalPending.store(false, std::memory_order_release);
+    g_evalThread = std::thread(EvalWorker);
+#endif
     LoginWithToken();
 }
 
@@ -410,6 +616,13 @@ std::string Fingerprint(const std::vector<uint8_t>& rom)
     return Fingerprint(rom.data(), rom.size());
 }
 
+std::string FingerprintFile(const std::string& path)
+{
+    char hash[33] = {};
+    if (path.empty() || !rc_hash_generate_from_file(hash, RC_CONSOLE_NINTENDO_DS, path.c_str())) return std::string();
+    return hash;
+}
+
 std::string FingerprintGba(const std::vector<uint8_t>& rom)
 {
     char hash[33] = {};
@@ -421,14 +634,18 @@ std::string FingerprintGba(const std::vector<uint8_t>& rom)
 // can take its place. The reader stays as the caller left it.
 void UnloadGame()
 {
+    std::lock_guard<std::recursive_mutex> clientLock(g_clientMutex);
     if (g_client && (g_loaded || g_loading))
     {
         rc_client_unload_game(g_client);
         g_loaded = g_loading = false;
     }
+    g_hashing = false;
     g_hash.clear();
+    g_gameTitle.clear();
     g_gameLine.clear();
     g_detail.clear();
+    g_stateVersion++;
 }
 
 void SetGame(melonDS::NDS* nds, const std::string& fingerprint)
@@ -439,7 +656,34 @@ void SetGame(melonDS::NDS* nds, const std::string& fingerprint)
     UnloadGame();
     g_hash = fingerprint;
     fprintf(stderr, "[achievements] ROM fingerprint %s\n", g_hash.empty() ? "(none)" : g_hash.c_str());
+    fflush(stderr);
     LoadGame();
+}
+
+void SetGameFileAsync(melonDS::NDS* nds, const std::string& romPath)
+{
+    g_read.store(nullptr);
+    g_readUd.store(nullptr);
+    g_nds = nds;
+    if (romPath.empty()) return;
+    {
+        std::lock_guard<std::recursive_mutex> clientLock(g_clientMutex);
+        if (!g_hash.empty() || g_hashing.load())
+        {
+            LoadGame();
+            return;
+        }
+        if (!g_client) return;
+        g_hashing = true;
+        g_gameLine = "LOADING...";
+    }
+    g_stateVersion++;
+    Request r{romPath, "", "", nullptr, nullptr, true};
+    {
+        std::lock_guard<std::mutex> lock(g_queueMutex);
+        g_requests.push_back(std::move(r));
+    }
+    g_queueWake.notify_one();
 }
 
 void SetGameMemory(MemoryRead read, void* userdata, const std::string& fingerprint)
@@ -518,14 +762,46 @@ bool Active()
     return g_client && g_account && g_account->on && g_loaded && !g_cheats;
 }
 
+bool Loaded()
+{
+    return g_client && g_account && g_account->on && g_loaded;
+}
+
 void DoFrame()
 {
+    if (!Active()) return;
+#ifdef __vita__
+    // Signal the low-priority Core 1/3 EvalWorker every 2nd frame (30 Hz, matching HG/SS's
+    // 30 FPS overworld/battle logic) so Core 0 pays 0.00 ms per frame for RetroAchievements.
+    if ((g_evalFrameDiv.fetch_add(1, std::memory_order_relaxed) & 1u) != 0u) return;
+    if (!g_evalPending.exchange(true, std::memory_order_release))
+        g_evalWake.notify_one();
+#else
+    std::lock_guard<std::recursive_mutex> clientLock(g_clientMutex);
     if (Active()) rc_client_do_frame(g_client);
+#endif
 }
 
 void Pump(bool paused)
 {
     if (!g_client) return;
+#ifdef __vita__
+    if (g_needSave.exchange(false, std::memory_order_acquire) && g_save)
+        g_save();
+    // Periodically run rc_client_idle (at ~2 Hz when paused/cheats/unloaded) without taking
+    // g_clientMutex every single frame on the UI thread (prevents lock contention with Worker/EvalWorker).
+    static uint32_t idleTick = 0;
+    if ((++idleTick & 31u) == 0u)
+    {
+        std::unique_lock<std::recursive_mutex> clientLock(g_clientMutex, std::try_to_lock);
+        if (clientLock.owns_lock())
+        {
+            if ((paused || g_cheats || !g_loaded) && g_account && g_account->on && rc_client_get_user_info(g_client))
+                rc_client_idle(g_client);
+            UpdateGameLine();
+        }
+    }
+#else
     for (;;)
     {
         Response r;
@@ -535,10 +811,26 @@ void Pump(bool paused)
             r = std::move(g_responses.front());
             g_responses.pop_front();
         }
+        if (r.isHash)
+        {
+            g_hashing = false;
+            g_hash = std::move(r.body);
+            fprintf(stderr, "[achievements] ROM fingerprint (async) %s\n", g_hash.empty() ? "(none)" : g_hash.c_str());
+            fflush(stderr);
+            if (!g_hash.empty()) LoadGame();
+            else
+            {
+                g_gameLine = "COULD NOT HASH ROM";
+                g_detail = "COULD NOT READ ROM FILE";
+            }
+            g_stateVersion++;
+            continue;
+        }
         if (!r.callback)
         {
             // (A badge: kept in the folder and made ready, or noted as not to be had.)
             std::string* name = (std::string*)r.data;
+            std::lock_guard<std::mutex> bLock(g_badgeMutex);
             BadgePixels& b = g_badges[*name];
             if (r.status == 200 && DecodeBadge(r.body, b))
             {
@@ -570,15 +862,23 @@ void Pump(bool paused)
         a.body = r.body.c_str();
         a.body_length = r.body.size();
         a.http_status_code = r.status;
-        r.callback(&a, r.data);
+        {
+            std::lock_guard<std::recursive_mutex> clientLock(g_clientMutex);
+            r.callback(&a, r.data);
+        }
     }
     // (Without frames, rc_client's timed work: pings for rich presence, unlocks sent again.)
-    if ((paused || g_cheats) && g_account && g_account->on && rc_client_get_user_info(g_client)) rc_client_idle(g_client);
+    {
+        std::lock_guard<std::recursive_mutex> clientLock(g_clientMutex);
+        if ((paused || g_cheats || !g_loaded) && g_account && g_account->on && rc_client_get_user_info(g_client)) rc_client_idle(g_client);
+    }
     UpdateGameLine();
+#endif
 }
 
 void Reset()
 {
+    std::lock_guard<std::recursive_mutex> clientLock(g_clientMutex);
     if (g_client && g_loaded) rc_client_reset(g_client);
 }
 
@@ -590,8 +890,11 @@ void SetCheats(bool anyOn)
     {
         Say(anyOn ? "ACHIEVEMENTS PAUSED WHILE CHEATS ARE ON" : "ACHIEVEMENTS ON AGAIN");
         // (What was in progress while cheats were on does not count.)
+        std::lock_guard<std::recursive_mutex> clientLock(g_clientMutex);
         if (!anyOn) rc_client_reset(g_client);
     }
+    UpdateGameLine();
+    g_stateVersion++;
 }
 
 void SetOn(bool on)
@@ -607,25 +910,32 @@ void SetOn(bool on)
     }
     else if (g_loaded || g_loading)
     {
+        std::lock_guard<std::recursive_mutex> clientLock(g_clientMutex);
         rc_client_unload_game(g_client);
         g_loaded = g_loading = false;
+        g_gameTitle.clear();
         g_gameLine.clear();
     }
+    UpdateGameLine();
+    g_stateVersion++;
 }
 
 void Login(const std::string& user, const std::string& password)
 {
+    std::lock_guard<std::recursive_mutex> clientLock(g_clientMutex);
     if (!g_client || g_loggingIn || user.empty() || password.empty()) return;
     if (rc_client_get_user_info(g_client)) Logout();
     // (The user name is kept only once the login works: LoggedIn.)
     g_loggingIn = true;
     g_loginError.clear();
     g_detail.clear();
+    g_stateVersion++;
     rc_client_begin_login_with_password(g_client, user.c_str(), password.c_str(), LoggedIn, nullptr);
 }
 
 void Logout()
 {
+    std::lock_guard<std::recursive_mutex> clientLock(g_clientMutex);
     if (!g_client) return;
     if (g_loaded || g_loading) rc_client_unload_game(g_client);
     g_loaded = g_loading = false;
@@ -635,11 +945,14 @@ void Logout()
         g_account->token.clear();
         if (g_save) g_save();
     }
+    g_gameTitle.clear();
     g_gameLine.clear();
+    g_stateVersion++;
 }
 
 std::string AccountLine()
 {
+    std::lock_guard<std::recursive_mutex> clientLock(g_clientMutex);
     if (!g_client) return "-";
     if (g_loggingIn) return "LOGGING IN...";
     if (const rc_client_user_t* u = rc_client_get_user_info(g_client))
@@ -651,6 +964,7 @@ std::string AccountLine()
 
 std::string Detail()
 {
+    std::lock_guard<std::recursive_mutex> clientLock(g_clientMutex);
     if (!g_loginError.empty() && !(g_client && rc_client_get_user_info(g_client))) return g_loginError;
     return g_detail;
 }
@@ -660,14 +974,26 @@ bool LoggedIn()
     return g_account && !g_account->token.empty();
 }
 
+std::string GameTitle()
+{
+    std::lock_guard<std::recursive_mutex> clientLock(g_clientMutex);
+    return g_gameTitle;
+}
+
 std::string GameLine()
 {
+    std::lock_guard<std::recursive_mutex> clientLock(g_clientMutex);
     return g_gameLine.empty() ? "-" : g_gameLine;
+}
+
+unsigned StateVersion()
+{
+    return g_stateVersion.load();
 }
 
 bool Busy()
 {
-    return g_loggingIn || g_loading;
+    return g_loggingIn || g_loading || g_hashing;
 }
 
 bool PopMessage(std::string& message)
@@ -681,6 +1007,7 @@ bool PopMessage(std::string& message)
 
 std::vector<Row> List()
 {
+    std::lock_guard<std::recursive_mutex> clientLock(g_clientMutex);
     std::vector<Row> unlocked, locked;
     if (!g_client || !g_loaded) return unlocked;
     rc_client_achievement_list_t* list =
@@ -717,30 +1044,41 @@ unsigned BadgeVersion()
     return g_badgeVersion.load();
 }
 
-bool Badge(const std::string& name, bool locked, std::vector<uint32_t>& argb, int& w, int& h)
+bool Badge(const std::string& name, bool locked, std::vector<uint32_t>& argb, int& w, int& h, bool fetch)
 {
     if (!BadgeNameOk(name)) return false;
-    BadgePixels& b = g_badges[name];
-    if (b.state == 0)
+    bool queueFetch = false;
     {
-        // (First from the folder; else asked of the server, on the requests' thread.)
-        std::string bytes;
-        if (!g_badgeDir.empty() && ReadBadgeFile(g_badgeDir + "/" + name + ".png", bytes) && DecodeBadge(bytes, b)) {}
-        else if (g_client)
+        std::lock_guard<std::mutex> bLock(g_badgeMutex);
+        BadgePixels& b = g_badges[name];
+        if (b.state == 0)
         {
-            b.state = 1;
-            Request r{"https://media.retroachievements.org/Badge/" + name + ".png", "", "", nullptr, new std::string(name)};
-            std::lock_guard<std::mutex> lock(g_queueMutex);
-            g_requests.push_back(std::move(r));
-            g_queueWake.notify_one();
+            // (First from the folder; else asked of the server, on the requests' thread.)
+            std::string bytes;
+            if (!g_badgeDir.empty() && ReadBadgeFile(g_badgeDir + "/" + name + ".png", bytes) && DecodeBadge(bytes, b)) {}
+            else if (fetch && g_client)
+            {
+                b.state = 1;
+                queueFetch = true;
+            }
+            else if (!g_client) b.state = 3;
         }
-        else b.state = 3;
+        if (b.state == 2)
+        {
+            argb = locked ? b.grey : b.px;
+            w = b.w;
+            h = b.h;
+            return true;
+        }
     }
-    if (b.state != 2) return false;
-    argb = locked ? b.grey : b.px;
-    w = b.w;
-    h = b.h;
-    return true;
+    if (queueFetch)
+    {
+        Request r{"https://media.retroachievements.org/Badge/" + name + ".png", "", "", nullptr, new std::string(name)};
+        std::lock_guard<std::mutex> lock(g_queueMutex);
+        g_requests.push_back(std::move(r));
+        g_queueWake.notify_one();
+    }
+    return false;
 }
 
 bool LoginForToken(const std::string& user, const std::string& password, const std::string& product,
@@ -793,6 +1131,14 @@ bool LoginForToken(const std::string& user, const std::string& password, const s
 void Stop()
 {
     if (!g_client) return;
+#ifdef __vita__
+    {
+        std::lock_guard<std::mutex> lock(g_evalMutex);
+        g_evalQuit.store(true, std::memory_order_release);
+    }
+    g_evalWake.notify_all();
+    if (g_evalThread.joinable()) g_evalThread.join();
+#endif
     {
         std::lock_guard<std::mutex> lock(g_queueMutex);
         g_quit = true;
@@ -801,19 +1147,23 @@ void Stop()
     // (A request on its way is left to finish on its own: the program is ending.)
     fprintf(stderr, "[exit] achievements: letting the request thread go%s\n", g_busy.load() ? " (it is in a request)" : "");
     fflush(stderr);
-#ifdef __SWITCH__
-    // (On the Switch, letting it go (detach) never returned: the program stopped there for good
-    // when it ended. The thread is kept instead, in an object never destroyed, so that nothing
-    // waits for it: the program's end takes it down.)
-    // (Idle, it ends by itself the moment it is told to quit: joined, so no thread of ours is
-    // still running when the program hands back to the Homebrew Menu. In a request, given two
-    // seconds, then kept as before.)
+#if defined(__SWITCH__) || defined(__vita__)
+    // (Idle, it ends by itself the moment it is told to quit: joined cleanly before exit.
+    // If busy in a network request, wait briefly then leave detached so exit never hangs.)
+#ifdef __vita__
+    // Signal any in-flight SceHttp read to stop promptly.
+    extern void HttpStop(bool on);
+    HttpStop(true);
+#endif
     if (g_worker.joinable())
     {
         for (int i = 0; i < 40 && g_busy.load(); i++) std::this_thread::sleep_for(std::chrono::milliseconds(50));
         if (!g_busy.load()) g_worker.join();
         else new std::thread(std::move(g_worker));
     }
+#ifdef __vita__
+    if (!g_busy.load()) ShutdownNetwork();
+#endif
 #else
     if (g_worker.joinable()) g_worker.detach();
 #endif

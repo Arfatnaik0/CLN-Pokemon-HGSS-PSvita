@@ -72,7 +72,7 @@ set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-set(VITA_VERSION "00.95" CACHE STRING "Vita PARAM.SFO APP_VER")
+set(VITA_VERSION "01.00" CACHE STRING "Vita PARAM.SFO APP_VER")
 set(VITA_CPU_MHZ "444" CACHE STRING "Vita CPU clock in MHz")
 set_property(CACHE VITA_CPU_MHZ PROPERTY STRINGS 333 444)
 if(NOT VITA_CPU_MHZ MATCHES "^(333|444)$")
@@ -298,8 +298,16 @@ if(SSR_VITA_ARM7_ASM AND EXISTS "${SSR_ARM7_DIR}/sources_arm7.cmake")
     romhacks_lzma
     SDL2::SDL2main
     SDL2::SDL2-static
+    curl
+    mbedtls
+    mbedx509
+    mbedcrypto
+    zstd
+    z
     SceRtc_stub
     SceNet_stub
+    SceNetCtl_stub
+    SceSysmodule_stub
     m
   )
 else()
@@ -317,8 +325,16 @@ else()
     romhacks_lzma
     SDL2::SDL2main
     SDL2::SDL2-static
+    curl
+    mbedtls
+    mbedx509
+    mbedcrypto
+    zstd
+    z
     SceRtc_stub
     SceNet_stub
+    SceNetCtl_stub
+    SceSysmodule_stub
     m
   )
 endif()

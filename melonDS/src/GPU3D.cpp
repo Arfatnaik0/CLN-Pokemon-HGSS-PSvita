@@ -1055,6 +1055,15 @@ void GPU3D::Reset() noexcept
     WideSkipDSGeom = false;
     WideSkippedLastFrame = false;
     HiddenSkipDSGeom = false;
+    VBlankCount = 0;
+    LastFlushVBlank = 0;
+    InterpPending = false;
+    InterpDeferred = false;
+    InterpShowReal = false;
+    RawCurrent.clear();
+    RawPrevious.clear();
+    if (Wide.Owner == this)
+        WideReset();
 
     RenderXPos = 0;
 
@@ -4748,6 +4757,8 @@ void GPU3D::BuildInterpolatedFrame() noexcept
         WideReplay(*this, true, InterpVertexRAM.data(), InterpPolygonRAM.data(), InterpRenderPolygonRAM.data(),
             InterpNumPolygons, matched);
     InterpPending = InterpNumPolygons && matched * 2 >= frameSize;
+    // Empty 3D frame (e.g. menu / transition with 0 polygons): nothing to interpolate or log.
+    if (frameSize == 0) return;
     // ssrecomp: why an in-between frame was left out, in game.log (the first 400; and every one
     // with SSR_INTERP_LOG): too few polygons found in both frames.
     if (!InterpPending)

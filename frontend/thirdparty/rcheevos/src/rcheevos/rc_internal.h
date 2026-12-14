@@ -38,9 +38,12 @@ typedef struct rc_modified_memref_list_t {
   uint8_t allocated;
 } rc_modified_memref_list_t;
 
+struct rc_memref_hash_t;
+
 typedef struct rc_memrefs_t {
   rc_memref_list_t memrefs;
   rc_modified_memref_list_t modified_memrefs;
+  struct rc_memref_hash_t* hash;
 } rc_memrefs_t;
 
 typedef struct rc_trigger_with_memrefs_t {

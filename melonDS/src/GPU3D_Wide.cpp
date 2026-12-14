@@ -348,6 +348,30 @@ struct WideAccess
     static inline bool SentOk = false; // the graphics chip took the picture (set by its job, see Draw)
     static inline u64 LateFrames = 0; // frames that went on without the graphics chip's picture (see OnRender)
 
+    // Resets widescreen capture/list/VitaGL state on console reset without destroying worker threads.
+    static void ResetState()
+    {
+        Wait();
+        ListHelper::Join(2);
+        WideGpuSendJoin(-1);
+        Dirty = NeedReal = PendingPublish = false;
+        Drawing = DrawingOnGL = DrawingOnWideGpu = DrawingOnVitaGL = false;
+        NumReal = NumInterp = 0;
+        ListHelper::Cur.clear();
+        ListHelper::Prev.clear();
+        ListHelper::Paired = false;
+        ListHelper::Shared.Matched = 0;
+        HeldPrev.clear();
+        HeldNow.clear();
+        Wide.Front = nullptr;
+        Wide.FrontVitaGL = false;
+        Wide.FrontW = Wide.FrontH = 0;
+        Wide.FrontSerial++;
+#ifdef __vita__
+        VitaGLWide::Reset();
+#endif
+    }
+
     // Ends the drawing threads (at the end of the program; a new pool is made if needed).
     static void Shutdown()
     {
@@ -2953,6 +2977,7 @@ struct WideAccess
 };
 
 void WideWait() { WideAccess::Wait(); }
+void WideReset() { WideAccess::ResetState(); }
 void WideWaitForTextures()
 {
     if (WideAccess::Drawing && !WideAccess::DrawingOnWideGpu) WideAccess::Wait();

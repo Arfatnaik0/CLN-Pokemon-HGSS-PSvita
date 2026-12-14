@@ -64,7 +64,7 @@ void* watch_thread_entry(void*)
         sceKernelDelayThread(1000000);
         const uint32_t progress = VitaDiag::progress.load(std::memory_order_relaxed);
         observedProgress |= progress != 0;
-        if (!observedProgress || progress != previous)
+        if (!observedProgress || progress != previous || VitaDiag::paused.load(std::memory_order_relaxed) != 0)
             unchanged = 0;
         else if (++unchanged == 3 || (unchanged > 3 && unchanged % 5 == 0))
         {

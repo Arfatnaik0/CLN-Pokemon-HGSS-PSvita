@@ -2463,9 +2463,19 @@ struct Settings : OptionalFeatures
             else if (k == "ff_low_res") ffLowRes = v == "1";
             else if (k == "fast_button") fastButtonToggle = v == "toggle";
             else if (k == "fast_lock") fastLock = v == "1";
-            else if (k == "fast_speed") fastSpeed = std::clamp(atoi(v.c_str()),2,8);
+            else if (k == "fast_speed") fastSpeed = std::clamp(atoi(v.c_str()), 2,
+#ifdef __vita__
+                4
+#else
+                8
+#endif
+            );
             else if (k == "slow_divisor") slowDivisor = v=="4"?4:v=="2"?2:1;
+#ifdef __vita__
+            else if (k == "rewind_mb") rewindMb = 0; // Disabled on Vita (avoids 64-128 MB heap OOM & 1 Hz savestate stutters)
+#else
             else if (k == "rewind_mb") rewindMb = v=="128"?128:v=="64"?64:0;
+#endif
             else if (k == "companion_overlay") companionOverlay=v=="1";
             else if (k == "party_hud") partyHud=v=="1";
             else if (k == "status_bar") statusBar=v=="1";
@@ -2564,11 +2574,9 @@ struct Settings : OptionalFeatures
         f << "battle_buttons=" << (battleButtons == 0 ? "corner" : battleButtons == 2 ? "panel" : "strip") << "\n";
         controls.Save(f);
         f << "both_versions=" << (bothVersions ? 1 : 0) << "\n";
-#ifndef __vita__
         f << "ra=" << (ra.on ? 1 : 0) << "\n";
         if (!ra.user.empty()) f << "ra_user=" << ra.user << "\n";
         if (!ra.token.empty()) f << "ra_token=" << ra.token << "\n";
-#endif
 #ifdef SSR_PC_LAUNCHER
         if (windowW > 0 && windowH > 0) f << "window=" << windowW << "x" << windowH << "\n";
 #endif
@@ -2609,7 +2617,7 @@ static const char* LayoutName(LayoutMode m)
 static void StartTyping(const char* guide = "", bool password = false)
 {
     (void)guide; (void)password;
-#ifndef __SWITCH__
+#if !defined(__SWITCH__) && !defined(__vita__)
     SDL_StartTextInput();
 #endif
 }
@@ -2817,8 +2825,7 @@ int main(int argc, char** argv)
     const int companionRevision = romSize > 0x1E ? romPtr[0x1E] : -1;
     const Companion::Profile companionProfile = Companion::ProfileFor(gameCode, companionRevision);
     const bool largeMainRAM = !AchievementsOn && Bw2Map::WantsLargeRAM(romPtr, romSize);
-    const std::string romFingerprint = !opt.headless && !opt.lockstep && Achievements::Available() && AchievementsOn
-        ? Achievements::Fingerprint(romPtr, romSize) : std::string();
+    std::string romFingerprint;
 
     auto nds = MakeConsoleOwned(std::move(ownedRom), romSize, largeMainRAM, sav, opt.headless);
     if (!nds) return 1;
@@ -2951,7 +2958,7 @@ int main(int argc, char** argv)
         nds->ARM9.TraceHook = TraceCompare;
     }
     // (RETROACHIEVEMENTS finds the game's set by the ROM's fingerprint: taken while the ROM is here.)
-    const std::string romFingerprint = !opt.headless && !opt.lockstep ? Achievements::Fingerprint(rom) : std::string();
+    std::string romFingerprint = !opt.headless && !opt.lockstep ? Achievements::Fingerprint(rom) : std::string();
     // The cartridge has its own copy now; Black 2's ROM is about 300 MB, which counts on the Switch.
     const int companionRevision=rom.size()>0x1E?rom[0x1E]:-1;
     const Companion::Profile companionProfile=Companion::ProfileFor(gameCode,companionRevision);
@@ -3126,6 +3133,7 @@ int main(int argc, char** argv)
 #endif
     if (!opt.headless) cfg.Load(opt.config);
 #ifdef __vita__
+    cfg.bothVersions = false; // (Hidden from Vita Cheats menu; prevents silently pausing RetroAchievements.)
     VitaPlatform::InitButtonPrompts(cfg.byLabel);
 #endif
     gameMusic.Music = cfg.music;
@@ -3146,7 +3154,14 @@ int main(int argc, char** argv)
             Achievements::SetBadgeFolder((cs == std::string::npos ? std::string(".") : cfgPath.substr(0, cs)) + "/ra-badges");
         }
         Achievements::Start(&cfg.ra, std::string("PokemonDSWidescreen/") + SSR_RA_VERSION, [&cfg, cfgPath]() { cfg.Save(cfgPath); });
+#ifdef __vita__
+        if (cfg.ra.on && !opt.rom.empty())
+            Achievements::SetGameFileAsync(nds.get(), opt.rom);
+        else
+            Achievements::SetGame(nds.get(), romFingerprint);
+#else
         Achievements::SetGame(nds.get(), romFingerprint);
+#endif
         Achievements::SetCheats(cheats.On() > 0 || (cfg.bothVersions && exclusives.Supported()));
     }
 #ifdef __SWITCH__
@@ -3277,6 +3292,7 @@ int main(int argc, char** argv)
     SDL_Texture* tex[2] = { nullptr, nullptr };
     SDL_Texture* overlayTex = nullptr;
     int overlayTexW = 0, overlayTexH = 0;
+    bool overlayTexFresh = true;
     bool canvasStale = true; // (the canvas drawn again since its texture was filled: see menuKeep)
     // Dedicated tiny FPS badge texture (avoids updating 960x544 overlayTex every frame on vitaGL,
     // which triggers a 25ms CDRAM-to-CDRAM copy whenever vgl_framecount - last_frame <= 4).
@@ -6218,6 +6234,11 @@ int main(int argc, char** argv)
     // COMPANION's pictures (Menu::CompanionView) from the latest read: the pause menu's previews and the
     // live companion (the window beside the game, the HUD, the status bar).
     auto fillCompanionView = [&](Menu::CompanionView& cv) {
+#ifdef __vita__
+        std::vector<uint32_t> savedMap;
+        int savedMapW = cv.mapW, savedMapH = cv.mapH;
+        if (!cv.map.empty()) savedMap.swap(cv.map);
+#endif
         cv = Menu::CompanionView();
         const auto& snap = companionSnapshot;
         if (!snap.ready) return;
@@ -6275,7 +6296,16 @@ int main(int argc, char** argv)
         cv.area = snap.locationLive ? "" : "Where you last went through a door";
         if (companionMetadata.regionMap.Ready())
         {
+#ifdef __vita__
+            if (savedMapW == companionMetadata.regionMap.width &&
+                savedMapH == companionMetadata.regionMap.height &&
+                savedMap.size() == companionMetadata.regionMap.pixels.size())
+                cv.map.swap(savedMap);
+            else
+                cv.map = companionMetadata.regionMap.pixels;
+#else
             cv.map = companionMetadata.regionMap.pixels;
+#endif
             cv.mapW = companionMetadata.regionMap.width;
             cv.mapH = companionMetadata.regionMap.height;
             const auto marker = companionMetadata.PlayerMarker(snap);
@@ -6367,7 +6397,11 @@ int main(int argc, char** argv)
     // or more where the frames of one picture take longer than a refresh.
     int ffRefreshes = 1;
     // World detail choices: the most lines the widescreen 3D is drawn at (192 is the DS's own).
+#ifdef __vita__
+    static const int detailLines[] = { 192, 288, 384, 544 };
+#else
     static const int detailLines[] = { 192, 288, 384, 540, 720, 1080, 1440, 2160 };
+#endif
     const int detailCount = (int)(sizeof(detailLines) / sizeof(detailLines[0]));
     auto detailIndex = [&]() {
         int i = 0;
@@ -6398,8 +6432,8 @@ int main(int argc, char** argv)
             if (c.category.empty()) return true;
         return false;
     };
-#ifdef __SWITCH__
-    const bool ctlHasKeyboard = false; // (the Switch: a controller only)
+#if defined(__SWITCH__) || defined(__vita__)
+    const bool ctlHasKeyboard = false; // (Switch & PS Vita: controller only)
 #else
     const bool ctlHasKeyboard = true;
 #endif
@@ -6449,7 +6483,11 @@ int main(int argc, char** argv)
 #endif
     TouchPad* touchPadForMenu = nullptr; // (the on-screen controls, for CONTROLS' preview: set once they exist)
     auto buildMenu = [&]() {
+#ifdef __vita__
+        menu.columns = menuPage == PAGE_MAIN ? 3 : 0; // (the first page: six glass tiles in a 3x2 grid)
+#else
         menu.columns = menuPage == PAGE_MAIN ? 4 : 0; // (the first page: eight glass tiles)
+#endif
         menu.style = 0; // (a list; settings pages set 1 below)
         menu.pageIcon = -1;
         menu.padLabels.clear();
@@ -6664,8 +6702,10 @@ int main(int argc, char** argv)
                 menu.items.back().disabled = off;
             };
             tile(M_RESUME, "RESUME", "", Glass::I_PLAY);
+#ifndef __vita__
             tile(M_HUB_SAVE, "SAVE", "", Glass::I_SAVE);
             tile(M_HUB_LOAD, "LOAD", "", Glass::I_LOAD);
+#endif
             tile(M_CHEATS, "CHEATS", cheats.On() ? std::to_string(cheats.On()) + " ON" : "", Glass::I_CHEATS); // (straight to CHEATS: OTHER VERSION POKEMON is on its page)
             tile(M_COMPANION, "COMPANION", "", Glass::I_POKEBALL);
             tile(M_RA, "ACHIEVEMENTS", Achievements::Available() && cfg.ra.on ? "ON" : "", Glass::I_TROPHY, !Achievements::Available());
@@ -6744,6 +6784,14 @@ int main(int argc, char** argv)
                 it.sub = sub;
                 it.desc = desc;
             };
+#ifdef __vita__
+            link(M_DISPLAY, "DISPLAY", Glass::I_MONITOR, "", "FPS counter, screen filter",
+                 "Show the frames per second counter or a retro screen filter over the picture.");
+            link(M_PLAYBACK, "PLAYBACK", Glass::I_FAST, fastLock ? "FAST FORWARD ON" : std::to_string(cfg.fastSpeed) + "X", "Fast forward, reset",
+                 "Fast forward and its speed, slow motion, turbo A, and resetting the game.");
+            link(M_SOUND, "SOUND", Glass::I_SPEAKER, cfg.volume == 0 ? std::string("OFF") : std::to_string(cfg.volume) + "%", "Volume, music, effects",
+                 "The game's volume, its music and sound effects each on their own.");
+#else
             static const char* const layouts[] = { "WIDESCREEN", "BIG + SMALL", "BIG TOP", "BIG BOTTOM", "SIDE BY SIDE", "STACKED", "TOP ONLY", "BOTTOM ONLY" };
 #ifndef __SWITCH__
             const int lc = layoutChoice();
@@ -6758,7 +6806,7 @@ int main(int argc, char** argv)
             static const char* const res[] = { "192P", "288P", "384P", "540P", "720P", "1080P", "1440P", "2160P" };
 #endif
             const int ri = detailIndex();
-            link(M_GRAPHICS, "GRAPHICS", Glass::I_SPARKLE, std::string(ri >= 0 && ri < 8 ? res[ri] : "") + "  \xC2\xB7  " + (cfg.fps60 ? "60 FPS" : "30 FPS"),
+            link(M_GRAPHICS, "GRAPHICS", Glass::I_SPARKLE, std::string(ri >= 0 && ri < detailCount ? res[ri] : "") + "  \xC2\xB7  " + (cfg.fps60 ? "60 FPS" : "30 FPS"),
                  "Frame rate, widescreen, 3D resolution", "How the game is drawn: its frame rate, the widescreen world, how sharp the 3D is and what does the work.");
             link(M_PLAYBACK, "PLAYBACK", Glass::I_FAST, fastLock ? "FAST FORWARD ON" : std::to_string(cfg.fastSpeed) + "X", "Fast forward, rewind, reset",
                  "Fast forward and its speed, slow motion, turbo A, rewind, and resetting the game.");
@@ -6768,6 +6816,7 @@ int main(int argc, char** argv)
             if (padName.size() > 11 && padName.compare(padName.size() - 11, 11, " CONTROLLER") == 0) padName.resize(padName.size() - 11);
             link(M_CONTROLMENU, "CONTROLS", Glass::I_PAD, padName, "Keys and buttons, shortcuts, touch",
                  "Your keys and controller buttons, Fulldex's shortcuts, the START button and the touch controls.");
+#endif
         }
         else if (menuPage == PAGE_HUB_QUIT)
         {
@@ -6799,6 +6848,7 @@ int main(int argc, char** argv)
             // A settings page (ui_settings.h): Back in the header, the rows in two sections, and a
             // preview of the chosen row with a picture of each choice made from the paused game.
             settingsPage(Glass::I_MONITOR);
+#ifndef __vita__
             section("SCREEN & LAYOUT", Glass::I_MONITOR);
 #if defined(__ANDROID__) && defined(SSR_PC_LAUNCHER)
             picker(M_SECOND_SCREEN, "SECOND SCREEN", Glass::I_SCREENS, Menu::P_SECOND,
@@ -6820,8 +6870,8 @@ int main(int argc, char** argv)
                    { "WIDESCREEN", "BIG + SMALL (AUTO)", "BIG TOP", "BIG BOTTOM", "SIDE BY SIDE", "STACKED", "TOP ONLY", "BOTTOM ONLY" }, layoutChoice(),
                    "How the DS's two screens are shown. Widescreen is Fulldex's own wide view.",
                    "Big + Small (Auto) brings the touch screen forward while you use it.", { 0, 7, 1, 6, 2, 3, 4, 5 });
-#if !defined(SSR_PHONE)
-            // (Always full screen on the Switch and phones. Borderless: a window the size of the
+#if !defined(SSR_PHONE) && !defined(__vita__)
+            // (Always full screen on the Switch, PS Vita and phones. Borderless: a window the size of the
             // screen, so other windows come up at once.)
             toggle(M_FULLSCREEN, "BORDERLESS FULLSCREEN", Glass::I_FULLSCREEN, Menu::P_FULLSCREEN, cfg.fullscreen,
                    "Fill the whole screen, with no window border.", "Borderless, so other windows still come up at once.");
@@ -6829,7 +6879,9 @@ int main(int argc, char** argv)
 #endif
             toggle(M_SMOOTH, "SMOOTH SCALING", Glass::I_GRID, Menu::P_SMOOTH, cfg.smooth,
                    "Soften the pixels when the picture is made larger.", "Off keeps every pixel sharp, as the DS drew it.");
+#endif
             section("OVERLAYS & INFORMATION", Glass::I_LAYERS);
+#ifndef __vita__
             // (Black and Black 2; SoulSilver has a layout of its own. Black 2 has no STRIP.)
             {
                 const bool none = !funcWatchOn || pt.on;
@@ -6841,6 +6893,7 @@ int main(int argc, char** argv)
                        "Platinum, HeartGold and SoulSilver keep their own buttons.", art);
                 menu.items.back().disabled = none;
             }
+#endif
             toggle(M_SHOWFPS, "FPS COUNTER", Glass::I_GAUGE, Menu::P_FPS, cfg.showFps,
                    "Show the frames per second in a corner of the screen.", "Shows 60 when the game runs at full speed.");
             // (COMPANION WINDOW, HUD and STATUS BAR: at the top of COMPANION, as WHILE YOU PLAY.)
@@ -6886,11 +6939,16 @@ int main(int argc, char** argv)
             // screen, which is 60 either way, hence the tip.)
             toggle(M_FPS60, "FPS", Glass::I_GAUGE, Menu::P_MOTION, cfg.fps60,
                    "How smoothly the game moves. The original games run at 30 frames a second. 60 adds an extra frame between each one, so walking, the camera and battles look twice as smooth.",
+#ifdef __vita__
+                   "30 is recommended on PS Vita for locked 60 Hz pacing. 60 doubles 3D geometry work on heavy scenes.");
+#else
                    "The extra frame is drawn from the game's own 3D, halfway between two real frames. The FPS counter shows 60 either way.");
+#endif
             menu.items.back().choices = { "30", "60" };
             menu.items.back().value = cfg.fps60 ? "60" : "30";
             toggle(M_WIDE, "WIDESCREEN WORLD", Glass::I_RATIO, Menu::P_WIDE, cfg.wide,
                    "Draw the 3D world wider than the DS could, to fill a wide screen.", "Off shows the DS's own 4:3 picture.");
+#ifndef __vita__
             // (Black, White, Black 2 and White 2. The game sets its memory up for it as it
             // starts, so a change waits for the next start.)
             toggle(M_WIDEMAP, "WIDE MAP LOADING", Glass::I_GLOBE, Menu::P_NONE, cfg.wideMap,
@@ -6898,6 +6956,7 @@ int main(int argc, char** argv)
                    "Black, White, Black 2 and White 2. Applies the next time the game starts.");
             if (!bw2map.Supported()) { menu.items.back().disabled = true; menu.items.back().value = "-"; menu.items.back().choice = -1; }
             else if (cfg.wideMap != bw2map.on) menu.items.back().tip = "Changed: applies the next time the game starts.";
+#endif
 #ifdef __SWITCH__
             picker(M_WIDELINES, "WORLD DETAIL", Glass::I_GRID, Menu::P_RES, { "192", "288", "384", "540", "720", "1080", "1440", "2160" }, detailIndex(),
                    "How many lines the 3D world is drawn with. 192 is the DS's own.", "More lines look sharper but need more power.");
@@ -6905,6 +6964,14 @@ int main(int argc, char** argv)
             for (int i = 0; i < detailCount; i++) menu.items.back().art.push_back(i == 0 ? 0 : i == resAtOpen ? 100 : 200);
             toggle(M_AUTODETAIL, "LOWER DETAIL WHEN BUSY", Glass::I_EXPAND, Menu::P_NONE, cfg.autoDetail,
                    "Draw fewer lines for a moment when a scene is too busy to keep up.", "So the game never slows down in big moves.");
+#elif defined(__vita__)
+            picker(M_WIDELINES, "3D RESOLUTION", Glass::I_GRID, Menu::P_RES, { "192P (DS)", "288P", "384P", "544P (VITA)" }, detailIndex(),
+                   "Software 3D fallback resolution. With vitaGL GPU 3D active, the world renders natively at PS Vita 960x544.",
+                   "192P is fastest for software fallback; vitaGL hardware 3D always uses full 544P.");
+            menu.items.back().art.clear();
+            for (int i = 0; i < detailCount; i++) menu.items.back().art.push_back(i == 0 ? 0 : i == resAtOpen ? 100 : 200);
+            toggle(M_AUTODETAIL, "LOWER RES WHEN BUSY", Glass::I_EXPAND, Menu::P_NONE, cfg.autoDetail,
+                   "Drop software 3D lines for a moment when a scene is busy.", "Helps keep 60 FPS during heavy effects.");
 #else
             // (The same setting, named as on a PC's other games: the lines the 3D world is drawn
             // with, as a screen resolution.)
@@ -6918,7 +6985,9 @@ int main(int argc, char** argv)
             toggle(M_AUTODETAIL, "LOWER RES WHEN BUSY", Glass::I_EXPAND, Menu::P_NONE, cfg.autoDetail,
                    "Drop the resolution for a moment when a scene is too busy to keep up.", "So the game never slows down in big moves.");
 #endif
+#if (SSR_WORLD_ON_GPU && !defined(__SWITCH__)) || SSR_MENU_GPU3D || (!defined(__SWITCH__) && !defined(SSR_PHONE) && !defined(__vita__)) || SSR_MENU_EMULATION
             section("PERFORMANCE", Glass::I_CHIP);
+#endif
 #if SSR_WORLD_ON_GPU && !defined(__SWITCH__)
             // ON: the widescreen world drawn by the graphics card (OpenGL), not the processor.
             toggle(M_WIDEGPU, "WORLD ON GPU", Glass::I_CHIP, Menu::P_NONE, cfg.wideGpu,
@@ -6931,7 +7000,7 @@ int main(int argc, char** argv)
                    "Draw the DS's 3D with the graphics card instead of the processor.", "Turn off if the picture looks wrong.");
             if (cfg.gpu3d && !UseGpu3D) menu.items.back().tip = "Not available on this device right now: game.log says why.";
 #endif
-#if !defined(__SWITCH__) && !defined(SSR_PHONE)
+#if !defined(__SWITCH__) && !defined(SSR_PHONE) && !defined(__vita__)
             // ON: 360 lines while fast forwarding, for more frames a second.
             toggle(M_FFLOWRES, "FAST FORWARD LOW RES", Glass::I_FAST, Menu::P_NONE, cfg.ffLowRes,
                    "Draw the 3D at 360 lines while fast forwarding.", "More frames a second in fast forward.");
@@ -6993,11 +7062,19 @@ int main(int argc, char** argv)
             picker(M_FAST_BUTTON, "FAST FORWARD BUTTON", Glass::I_PAD, Menu::P_NONE, { "HOLD", "TOGGLE" }, cfg.fastButtonToggle ? 1 : 0,
                    "Hold: release to stop. Toggle: press once to start and again to stop.", "Applies to the keyboard, controller and on-screen fast forward button.");
             {
+#ifdef __vita__
+                static const int speeds[] = { 2, 3, 4 };
+                int i = 0;
+                while (i < 2 && speeds[i] < cfg.fastSpeed) i++;
+                picker(M_FAST_SPEED, "FAST SPEED", Glass::I_GAUGE, Menu::P_NONE, { "2X", "3X", "4X" }, i,
+                       "How much faster fast forward runs.", "Toggle with L + R during gameplay.");
+#else
                 static const int speeds[] = { 2, 3, 4, 8 };
                 int i = 0;
                 while (i < 3 && speeds[i] < cfg.fastSpeed) i++;
                 picker(M_FAST_SPEED, "FAST SPEED", Glass::I_GAUGE, Menu::P_NONE, { "2X", "3X", "4X", "8X" }, i,
                        "How much faster fast forward runs.", "Higher speeds need a faster device.");
+#endif
             }
             toggle(M_SMART_FAST, "SMART FAST", Glass::I_SPARKLE, Menu::P_NONE, cfg.smartFast,
                    "Fast forward only while walking around and through battle animations, not while text is shown or you choose.",
@@ -7007,6 +7084,7 @@ int main(int argc, char** argv)
             section("ASSIST", Glass::I_REWIND);
             toggle(M_TURBO_A, "TURBO A", Glass::I_PAD, Menu::P_NONE, cfg.turboA,
                    "Holding A presses it again and again.", "Speeds through text and repeated choices.");
+#ifndef __vita__
             picker(M_REWIND_MB, "REWIND MEMORY", Glass::I_REWIND, Menu::P_NONE, { "OFF", "64 MB", "128 MB" }, cfg.rewindMb == 128 ? 2 : cfg.rewindMb == 64 ? 1 : 0,
                    "Keep recent moments in memory so you can step back.", "More memory goes further back.");
             if (rewindHistory.Size())
@@ -7018,6 +7096,7 @@ int main(int argc, char** argv)
                 it.desc = "Step back to the most recent moment kept in memory.";
                 it.tip = "Your in-game save is kept as it is.";
             }
+#endif
             // (RESET GAME: here now that the QUIT GAME tile asks only "are you sure?".)
             section("GAME", Glass::I_POWER);
             add(M_RESET, "RESET GAME", "");
@@ -7724,6 +7803,7 @@ int main(int argc, char** argv)
                 it.desc = d;
                 it.tip = c.group >= 0 ? "Only one in its folder can be on at a time. " + careful : careful;
             };
+#ifndef __vita__
             section("FIND", Glass::I_CHEATS);
             add(M_CSEARCH, "SEARCH", cheatQuery.empty() ? "" : Cheats::Fit(cheatQuery, 18));
             menu.items.back().kind = Menu::K_LINK;
@@ -7749,6 +7829,7 @@ int main(int argc, char** argv)
                        "Wild Pokémon of both versions appear, so ones only found in the other version can be caught here.",
                        "Turn it off to play this version as it came.");
             }
+#endif
             if (cheatWhere == -4)
             {
                 section(("RESULTS: " + Cheats::Fit(cheatQuery, 24)).c_str(), Glass::I_GLOBE);
@@ -7765,8 +7846,9 @@ int main(int argc, char** argv)
             }
             else if (cheats.items.empty())
             {
+                section("CODES", Glass::I_CHEATS);
                 add(M_NOTHING, "NONE FOUND FOR THIS GAME", "", true);
-                menu.items.back().desc = "No codes were found for this game. Database Info says where Fulldex looked.";
+                menu.items.back().desc = "Put usrcheat.dat, " + cheats.code + ".txt or " + cheats.code + ".mch in " + cheats.folder + ".";
             }
             else
             {
@@ -7819,12 +7901,14 @@ int main(int argc, char** argv)
         {
             add(M_NOTHING, "GAME", cheats.code, true);
             add(M_NOTHING, "CODES FOUND", std::to_string(cheats.items.size()), true);
+            if (!cheats.folder.empty())
+                for(const auto& l:Cheats::Lines("FOLDER: "+Cheats::Shown(cheats.folder,4096)))add(M_NOTHING,l.c_str(),"",true);
             for (const auto& source:cheats.sources)
                 for(const auto& l:Cheats::Lines("LOADED: "+Cheats::Shown(source,4096)))add(M_NOTHING,l.c_str(),"",true);
             for(const auto& issue:cheats.messages)
                 for(const auto& l:Cheats::Lines(issue))add(M_NOTHING,l.c_str(),"",true);
             if (cheats.sources.empty())
-                for(const auto& l:Cheats::Lines("NO CHEAT FILE LOADED. PUT USRCHEAT.DAT OR THIS GAME'S CODE FILE IN THE CHEATS FOLDER."))add(M_NOTHING,l.c_str(),"",true);
+                for(const auto& l:Cheats::Lines("NO CHEAT FILE LOADED. PUT USRCHEAT.DAT, "+cheats.code+".TXT OR "+cheats.code+".MCH IN THE CHEATS FOLDER."))add(M_NOTHING,l.c_str(),"",true);
             add(M_BACK, "BACK", "");
         }
         else if (menuPage == PAGE_BACKUPS)
@@ -7892,7 +7976,14 @@ int main(int argc, char** argv)
                     it.icon = Glass::I_TROPHY;
                     it.desc = achList[i].description + (achList[i].progress.empty() ? "" : " So far: " + achList[i].progress + ".");
                     it.tip = "Choose it for its details.";
+#ifdef __vita__
+                    const int rowIdx = (int)menu.items.size() - 1;
+                    const int focusIdx = menu.selected >= 0 ? menu.selected : 0;
+                    const bool allowFetch = std::abs(rowIdx - focusIdx) <= 10;
+                    if (Achievements::Badge(achList[i].badge, !achList[i].unlocked, it.thumb, it.thumbW, it.thumbH, allowFetch)) it.icon = -1;
+#else
                     if (Achievements::Badge(achList[i].badge, !achList[i].unlocked, it.thumb, it.thumbW, it.thumbH)) it.icon = -1; // (its badge, grey until earned)
+#endif
                 }
             }
         }
@@ -7962,16 +8053,22 @@ int main(int argc, char** argv)
                 menu.items.back().desc = Achievements::LoggedIn() ? "Log this console out of your account." : "Type your user name and password on the keyboard on screen.";
                 menu.items.back().tip = "Your password is used to log in once and is not kept.";
                 section("THIS GAME", Glass::I_TROPHY);
-                add(M_RA_GAME, "GAME", cfg.ra.on ? Achievements::GameLine() : "-", true);
+                const std::string raTitle = Achievements::GameTitle();
+                const std::string raStatus = Achievements::GameLine();
+                add(M_RA_GAME, "GAME", cfg.ra.on ? (!raTitle.empty() ? Cheats::Fit(raTitle, 24) : raStatus) : "-", true);
                 menu.items.back().kind = Menu::K_PLAIN;
                 menu.items.back().icon = Glass::I_PLAY;
-                menu.items.back().desc = cfg.ra.on ? "Whether RetroAchievements knows this game, and its achievements." : "Turn RetroAchievements on to see this game's achievements.";
-                if (cfg.ra.on && Achievements::Active())
+                menu.items.back().desc = !cfg.ra.on ? "Turn RetroAchievements on to see this game's achievements."
+                                       : !raTitle.empty() ? (raTitle + " - " + raStatus + ".")
+                                       : "Whether RetroAchievements knows this game, and its achievements.";
+                if (cfg.ra.on && Achievements::Loaded())
                 {
-                    add(M_RA_LIST, "ACHIEVEMENTS", "");
+                    add(M_RA_LIST, "ACHIEVEMENTS", raStatus);
                     menu.items.back().kind = Menu::K_LINK;
                     menu.items.back().icon = Glass::I_TROPHY;
-                    menu.items.back().desc = "Every achievement for this game: those to earn and those earned.";
+                    menu.items.back().desc = Achievements::Active()
+                        ? "Every achievement for this game: those to earn and those earned."
+                        : "Achievements are paused while cheats are on. Turn cheats off to earn unlocks.";
                 }
             }
         }
@@ -8236,9 +8333,9 @@ int main(int argc, char** argv)
         if(saved && cfg.statePreviews)
         {
             statePreview.Clear();
-            uint32_t pixels[256*384];
-            for(int i=0;i<2;i++)memcpy(pixels+i*256*192,nds->GPU.Framebuffer[nds->GPU.FrontBuffer][i].get(),256*192*4);
-            SDL_Surface* image=SDL_CreateRGBSurfaceWithFormatFrom(pixels,256,384,32,256*4,SDL_PIXELFORMAT_ARGB8888);
+            std::vector<uint32_t> pixels(256 * 384);
+            for(int i=0;i<2;i++)memcpy(pixels.data()+i*256*192,nds->GPU.Framebuffer[nds->GPU.FrontBuffer][i].get(),256*192*4);
+            SDL_Surface* image=SDL_CreateRGBSurfaceWithFormatFrom(pixels.data(),256,384,32,256*4,SDL_PIXELFORMAT_ARGB8888);
             if(image){SDL_SaveBMP(image,(path+".bmp").c_str());SDL_FreeSurface(image);}
         }
         say(saved?"STATE SAVED":"SAVE STATE FAILED - PREVIOUS STATE KEPT");
@@ -8248,6 +8345,7 @@ int main(int argc, char** argv)
         rewindHistory.Clear();
         pk_nds_call_reset();
 #ifdef __vita__
+        if (audio) clearAudio();
         nds->HLE7Enabled = !opt.lockstep && !(std::getenv("SSR_ARM7_LLE") && std::getenv("SSR_ARM7_LLE")[0] == '1');
 #endif
         nds->Reset(); nds->SetupDirectBoot("game.nds"); nds->Start();
@@ -8983,6 +9081,12 @@ int main(int argc, char** argv)
         bool backdropJustRead = false;
         if (menu.open && (canvas.backdrop.empty() || backdropStale) && j.outW > 0 && j.outH > 0)
         {
+#ifdef __vita__
+            // PS Vita: SDL_RenderReadPixels stalls SGX543MP4+ and blurs 960x544 in software
+            // (~450-585 ms freeze on menu open + 4.2 MB RAM). Use translucent dark glass
+            // directly over the paused game frame for instant, zero-stall menu entry.
+            canvas.backdrop.assign(1, 0);
+#else
             backdropJustRead = true;
             std::vector<uint32_t> shot((size_t)j.outW * j.outH);
             if (SDL_RenderReadPixels(renderer, nullptr, SDL_PIXELFORMAT_ARGB8888, shot.data(), j.outW * 4) == 0)
@@ -8992,12 +9096,14 @@ int main(int argc, char** argv)
             }
             else
                 canvas.backdrop.assign(1, 0); // (not readable: the menu keeps the plain darkened game)
+#endif
         }
         else if (!menu.open && !canvas.backdrop.empty())
         {
             canvas.backdrop.clear();
             canvas.sharp.clear();
         }
+#ifndef __vita__
         // The live companion's frost (frostCanvas), then what is on it (liveCanvas), each from its
         // texture, filled again where it was drawn again.
         if (j.liveUsed && !backdropJustRead && frostCanvas.w == j.outW && frostCanvas.h == j.outH && frostCanvas.Dirty())
@@ -9025,6 +9131,7 @@ int main(int argc, char** argv)
             frostStale.clear();
             if (frostTex) SDL_RenderCopy(renderer, frostTex, &dr, &dr);
         }
+#endif
         if (j.liveUsed && !backdropJustRead && liveCanvas.w == j.outW && liveCanvas.h == j.outH && liveCanvas.Dirty())
         {
             if (!liveTex || liveTexW != j.outW || liveTexH != j.outH)
@@ -9037,6 +9144,37 @@ int main(int argc, char** argv)
                 liveTexStale = true;
             }
             const SDL_Rect dr = { liveCanvas.x0d, liveCanvas.y0d, liveCanvas.x1d - liveCanvas.x0d, liveCanvas.y1d - liveCanvas.y0d };
+#ifdef __vita__
+            if (liveTex && liveTexStale)
+            {
+                for (const LivePart& part : liveParts)
+                {
+                    if (part.x1 <= part.x0 || part.y1 <= part.y0) continue;
+                    const SDL_Rect pr = { part.x0, part.y0, part.x1 - part.x0, part.y1 - part.y0 };
+                    SDL_UpdateTexture(liveTex, &pr, liveCanvas.px.data() + (size_t)pr.y * j.outW + pr.x, j.outW * 4);
+                }
+            }
+            else if (liveTex)
+                for (SDL_Rect r : liveStale)
+                {
+                    SDL_Rect c;
+                    if (!SDL_IntersectRect(&r, &dr, &c)) continue;
+                    SDL_UpdateTexture(liveTex, &c, liveCanvas.px.data() + (size_t)c.y * j.outW + c.x, j.outW * 4);
+                }
+            liveTexStale = false;
+            liveStale.clear();
+            if (liveTex)
+            {
+                // Draw only each tight non-empty HUD/companion card rect instead of the full
+                // combined bounding box, cutting SGX543MP4+ alpha-blend overdraw by ~70-85%.
+                for (const LivePart& part : liveParts)
+                {
+                    if (part.x1 <= part.x0 || part.y1 <= part.y0) continue;
+                    const SDL_Rect pr = { part.x0, part.y0, part.x1 - part.x0, part.y1 - part.y0 };
+                    SDL_RenderCopy(renderer, liveTex, &pr, &pr);
+                }
+            }
+#else
             if (liveTex && liveTexStale)
                 SDL_UpdateTexture(liveTex, &dr, liveCanvas.px.data() + (size_t)dr.y * j.outW + dr.x, j.outW * 4);
             else if (liveTex)
@@ -9049,6 +9187,7 @@ int main(int argc, char** argv)
             liveTexStale = false;
             liveStale.clear();
             if (liveTex) SDL_RenderCopy(renderer, liveTex, &dr, &dr);
+#endif
         }
         if (j.overlayUsed && !backdropJustRead)
         {
@@ -9057,6 +9196,7 @@ int main(int argc, char** argv)
                 if (overlayTex) SDL_DestroyTexture(overlayTex);
                 overlayTex = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, j.outW, j.outH);
                 canvasStale = true;
+                overlayTexFresh = true;
                 SDL_SetTextureBlendMode(overlayTex, SDL_BLENDMODE_BLEND);
                 overlayTexW = j.outW;
                 overlayTexH = j.outH;
@@ -9064,7 +9204,13 @@ int main(int argc, char** argv)
             if (canvas.Dirty())
             {
                 const SDL_Rect dr = { canvas.x0d, canvas.y0d, canvas.x1d - canvas.x0d, canvas.y1d - canvas.y0d };
-                if (canvasStale) SDL_UpdateTexture(overlayTex, &dr, canvas.px.data() + (size_t)dr.y * j.outW + dr.x, j.outW * 4);
+                if (canvasStale)
+                {
+                    const bool hasSub = !overlayTexFresh && canvas.ux1 > canvas.ux0 && canvas.uy1 > canvas.uy0;
+                    const SDL_Rect ur = hasSub ? SDL_Rect { canvas.ux0, canvas.uy0, canvas.ux1 - canvas.ux0, canvas.uy1 - canvas.uy0 } : dr;
+                    SDL_UpdateTexture(overlayTex, &ur, canvas.px.data() + (size_t)ur.y * j.outW + ur.x, j.outW * 4);
+                    overlayTexFresh = false;
+                }
                 canvasStale = false;
                 SDL_RenderCopy(renderer, overlayTex, &dr, &dr);
             }
@@ -9454,9 +9600,9 @@ int main(int argc, char** argv)
                     }
                     static uint64_t lastDisp = 0, lastInterp = 0, lastGuard = 0, lastSlow = 0, lastIndMiss = 0;
                     static uint64_t lastSlowR = 0, lastSlowW = 0, lastSlowGx = 0, lastSlowLdm = 0, lastSlowStm = 0, lastSyncLp = 0;
-                    const uint64_t dDisp = rc_stats.dispatches - lastDisp;
-                    const uint64_t dInt = rc_stats.interpreted - lastInterp;
-                    const uint64_t dGuard = rc_stats.guardFails - lastGuard;
+                    const uint64_t dDisp = rc_stats.dispatches >= lastDisp ? rc_stats.dispatches - lastDisp : rc_stats.dispatches;
+                    const uint64_t dInt = rc_stats.interpreted >= lastInterp ? rc_stats.interpreted - lastInterp : rc_stats.interpreted;
+                    const uint64_t dGuard = rc_stats.guardFails >= lastGuard ? rc_stats.guardFails - lastGuard : rc_stats.guardFails;
                     const uint64_t dSlow = rc_asm_slow_op_count - lastSlow;
                     const uint64_t dIndMiss = rc_asm_ind_miss_count - lastIndMiss;
                     const uint64_t dSlowR = rc_diag_slow_r - lastSlowR;
@@ -9589,7 +9735,18 @@ int main(int argc, char** argv)
             };
             while (SDL_PollEvent(&ev))
             {
+#ifdef __vita__
+                // Ignore analog stick jitter and rear touchpad noise so menuKeep is not defeated
+                // every frame (avoids continuous 55ms redraw + 40ms vitaGL texture-upload stalls).
+                const bool axisNoise = (ev.type == SDL_JOYAXISMOTION || ev.type == SDL_CONTROLLERAXISMOTION ||
+                                        ev.type == SDL_JOYBALLMOTION || ev.type == SDL_JOYHATMOTION);
+                const bool rearTouch = (ev.type == SDL_FINGERDOWN || ev.type == SDL_FINGERMOTION || ev.type == SDL_FINGERUP) &&
+                                       ev.tfinger.touchId > 1;
+                if (!rearTouch && (!axisNoise || (menuPage == PAGE_KEYS && std::abs(ev.caxis.value) > 4096)))
+                    menuEvents++;
+#else
                 menuEvents++; // (the pause menu is drawn again after any input: see menuKeep)
+#endif
 #if !defined(__SWITCH__) && !defined(SSR_PHONE)
                 if ((ev.type == SDL_MOUSEMOTION && ev.motion.which != SDL_TOUCH_MOUSEID) ||
                     (ev.type == SDL_MOUSEBUTTONDOWN && ev.button.which != SDL_TOUCH_MOUSEID))
@@ -9857,8 +10014,10 @@ int main(int argc, char** argv)
                         else if (act == Controls::B) nav.back = true;
                     }
                     else if (act == Controls::SWAP) focus.manualFlip = !focus.manualFlip;
+#ifndef __vita__
                     else if (act == Controls::SAVE) saveQuick();
                     else if (act == Controls::LOAD) loadQuick();
+#endif
                     else if (act >= 0) {} // (a DS button, or fast forward: read as held, below)
                     else if (k == SDLK_TAB) layout = LayoutNext(layout);
                     else if (k == SDLK_F2) focus.mode = (focus.mode + 1) % 3;
@@ -10484,6 +10643,7 @@ int main(int argc, char** argv)
                 if(dir == 0 && menu.style != 1) {cheatDetail=id-M_CHEAT0;goPage(PAGE_CDETAIL,M_CDETAIL_TOGGLE);hit=-1;}
                 else
                 {
+                    rc_ar_restore_code(&nds->ARM9);
                     cheats.Toggle((size_t)(id-M_CHEAT0));
                     cheats.Apply(nds->AREngine);
                     Achievements::SetCheats(cheats.On()>0 || exclusives.on);
@@ -10514,7 +10674,10 @@ int main(int argc, char** argv)
             case M_CINFO: goPage(PAGE_CINFO,-1);hit=-1;break;
             case M_CDETAIL_TOGGLE:
                 if(cheatDetail>=0 && cheatDetail<(int)cheats.items.size())
-                {cheats.Toggle((size_t)cheatDetail);cheats.Apply(nds->AREngine);Achievements::SetCheats(cheats.On()>0 || exclusives.on);}
+                {
+                    rc_ar_restore_code(&nds->ARM9);
+                    cheats.Toggle((size_t)cheatDetail);cheats.Apply(nds->AREngine);Achievements::SetCheats(cheats.On()>0 || exclusives.on);
+                }
                 break;
             case M_BACKUPS:
                 saveBackups=SaveBackups::List(opt.save);restoreChoice=-1;goPage(PAGE_BACKUPS,-1);hit=-1;break;
@@ -10564,8 +10727,13 @@ int main(int argc, char** argv)
                 cfg.fastButtonToggle = !cfg.fastButtonToggle; cfg.Save(opt.config); fastButton.Block(); break;
             case M_FAST_SPEED:
             {
+#ifdef __vita__
+                static const int speeds[]={2,3,4};int i=0;while(i<2&&speeds[i]<cfg.fastSpeed)i++;
+                cfg.fastSpeed=speeds[(i+(dir<0?2:1))%3];cfg.Save(opt.config);break;
+#else
                 static const int speeds[]={2,3,4,8};int i=0;while(i<3&&speeds[i]<cfg.fastSpeed)i++;
                 cfg.fastSpeed=speeds[(i+(dir<0?3:1))%4];cfg.Save(opt.config);break;
+#endif
             }
             case M_SMART_FAST:cfg.smartFast=!cfg.smartFast;cfg.Save(opt.config);break;
             case M_SLOW_MOTION:cfg.slowDivisor=dir<0?(cfg.slowDivisor==1?4:cfg.slowDivisor==4?2:1):(cfg.slowDivisor==1?2:cfg.slowDivisor==2?4:1);cfg.Save(opt.config);break;
@@ -10641,12 +10809,20 @@ int main(int argc, char** argv)
                 hit = -1;
                 break;
             case M_RA:
+#ifdef __vita__
+                if (!opt.rom.empty())
+                    Achievements::SetGameFileAsync(nds.get(), opt.rom);
+#endif
                 goPage(PAGE_RA, -1);
                 hit = -1;
                 break;
             case M_RA_ON:
                 // (WIDE MAP LOADING follows at the next start: the console is made with it.)
                 Achievements::SetOn(!cfg.ra.on);
+#ifdef __vita__
+                if (cfg.ra.on && !opt.rom.empty())
+                    Achievements::SetGameFileAsync(nds.get(), opt.rom);
+#endif
                 if (bw2map.Supported() && cfg.wideMap) say(cfg.ra.on ? "WIDE MAP LOADING OFF FROM THE NEXT START" : "WIDE MAP LOADING BACK FROM THE NEXT START");
                 break;
             case M_RA_LIST:
@@ -10780,7 +10956,7 @@ int main(int argc, char** argv)
                 cfg.fps60 = !cfg.fps60;
                 nds->GPU.GPU3D.InterpolationEnabled = cfg.fps60;
                 break;
-#if !defined(__SWITCH__) && !defined(SSR_PHONE)
+#if !defined(__SWITCH__) && !defined(SSR_PHONE) && !defined(__vita__)
             case M_FULLSCREEN:
                 cfg.fullscreen = !cfg.fullscreen;
                 if (window)
@@ -10926,7 +11102,7 @@ int main(int argc, char** argv)
             case M_FFMUTE:
                 cfg.ffMute = !cfg.ffMute;
                 break;
-#if !defined(__SWITCH__) && !defined(SSR_PHONE)
+#if !defined(__SWITCH__) && !defined(SSR_PHONE) && !defined(__vita__)
             case M_FFLOWRES:
                 cfg.ffLowRes = !cfg.ffLowRes;
                 break;
@@ -10945,6 +11121,15 @@ int main(int argc, char** argv)
                 hit = -1;
                 break;
             case M_RESET_YES:
+#ifdef __vita__
+                if (ahead) emuThread.Wait();
+                aheadCount = 0;
+                aheadHead = 0;
+                aheadRendered = false;
+                for (int i = 0; i < 3; i++) aheadJobs[i].valid = false;
+                audioStretch.Reset();
+                nextTick = SDL_GetPerformanceCounter();
+#endif
                 resetGame();
                 say("GAME RESET");
                 menu.open = false;
@@ -10991,11 +11176,43 @@ int main(int argc, char** argv)
             cfg.Write(text);
             if (text.str() != savedSettings) { cfg.Save(opt.config); savedSettings = text.str(); }
         }
-        if (menu.open && menuPage == PAGE_RA && !raTyping && frame % 20 == 0) buildMenu();
+        {
+            static unsigned raStateSeen = 0;
+            const unsigned raCur = Achievements::StateVersion();
+            if (menu.open && (menuPage == PAGE_RA || menuPage == PAGE_RA_LIST || menuPage == PAGE_RA_DETAIL) && !raTyping &&
+                (raCur != raStateSeen || (Achievements::Busy() && frame % 20 == 0)))
+            {
+                raStateSeen = raCur;
+                buildMenu();
+                menuEvents++;
+            }
+        }
         {
             // (ACHIEVEMENTS: a badge come from the server since the page was made: made again, with it.)
             static unsigned badgesSeen = 0;
+#ifdef __vita__
+            static int lastAchSel = -1;
+            if (menu.open && menuPage == PAGE_RA_LIST && menu.selected != lastAchSel)
+            {
+                lastAchSel = menu.selected;
+                const int lo = std::max(0, menu.selected - 4);
+                const int hi = std::min((int)menuIds.size() - 1, menu.selected + 8);
+                std::vector<uint32_t> tmp; int tw = 0, th = 0;
+                for (int ri = lo; ri <= hi; ri++)
+                {
+                    const int mid = menuIds[ri];
+                    if (mid >= M_ACH0 && mid - M_ACH0 < (int)achList.size())
+                    {
+                        const auto& row = achList[mid - M_ACH0];
+                        Achievements::Badge(row.badge, !row.unlocked, tmp, tw, th, true);
+                    }
+                }
+            }
+            if (!menu.open || menuPage != PAGE_RA_LIST) lastAchSel = -1;
+            if (menu.open && (menuPage == PAGE_RA_LIST || menuPage == PAGE_RA_DETAIL) && Achievements::BadgeVersion() != badgesSeen && frame % 20 == 0)
+#else
             if (menu.open && (menuPage == PAGE_RA_LIST || menuPage == PAGE_RA_DETAIL) && Achievements::BadgeVersion() != badgesSeen && frame % 10 == 0)
+#endif
             {
                 badgesSeen = Achievements::BadgeVersion();
                 buildMenu();
@@ -11027,12 +11244,33 @@ int main(int argc, char** argv)
         }
         const bool fastRequested = fastButton.Requested(cfg.fastButtonToggle, fastDown, fastLock);
         bool paused = menu.open || (!fastRequested && cfg.slowDivisor>1 && frame%cfg.slowDivisor!=0);
+#ifdef __vita__
+        VitaDiag::paused.store(paused ? 1u : 0u, std::memory_order_relaxed);
+        static bool prevMenuOpen = false;
+        if (menu.open != prevMenuOpen)
+        {
+            if (menu.open)
+            {
+                overlayTexFresh = true;
+                menu.tilesLastSelected = -1;
+            }
+            else
+            {
+                audioStretch.Reset();
+                if (audio) clearAudio();
+                nextTick = SDL_GetPerformanceCounter();
+            }
+            prevMenuOpen = menu.open;
+        }
+#endif
         int speed = 1;
         ffRefreshes = 1;
         if (!paused && !swallowMenuButtons)
         {
+#ifndef __vita__
             if (saveEdge) saveQuick();
             if (loadEdge) loadQuick();
+#endif
             PadState toGame = ps;
 #ifdef __vita__
             if (vitaFastCombo) { toGame.btn[PAD_LB] = false; toGame.btn[PAD_RB] = false; }
@@ -12231,6 +12469,21 @@ int main(int argc, char** argv)
 #ifdef __vita__
             while (aheadCount)
                 presentDue(true);
+            // Pace the paused/menu loop to ~60 Hz so Vita does not spin at 236 FPS
+            // (which causes 4x nav auto-repeat and vitaGL CDRAM texture-update stalls).
+            {
+                const uint64_t now = SDL_GetPerformanceCounter();
+                const uint64_t ft = (uint64_t)(paceTime * perfFreq);
+                if (now < nextTick)
+                {
+                    const double left = (double)(nextTick - now) / perfFreq;
+                    if (left > 0.0005) SleepPrecise(std::min(left, 0.025));
+                }
+                else if (now - nextTick > ft)
+                {
+                    nextTick = now;
+                }
+            }
 #else
             while (aheadCount)
                 if (!presentDue(false)) SleepPrecise(std::max(0.0002, secondsToTick()));
@@ -12241,7 +12494,12 @@ int main(int argc, char** argv)
             const int result=pk_nds_call_status(pokeActionJob);
             if(result){if(result<0)say("PC ACTION CANCELLED - GAME SCENE CHANGED");pokeActionJob=0;}
         }
+#ifdef __vita__
+        // Throttle live companion polling to 0.5 Hz on Vita to keep 60 FPS headroom.
+        if(!paused && companionProfile.supported && liveCompanionWanted() && frame%120==0)readCompanion();
+#else
         if(!paused && companionProfile.supported && liveCompanionWanted() && frame%30==0)readCompanion();
+#endif
         if(!paused && cfg.rewindMb && !opt.lockstep && frame%60==0)
         {
             try
@@ -13030,10 +13288,23 @@ int main(int argc, char** argv)
         if (menu.open)
         {
             char mk[160];
+#ifdef __vita__
+            const uint32_t toastKey = (frame < toastUntil) ? toastUntil : 0u;
+            snprintf(mk, sizeof(mk), "%d %d %d%d%d%d%d%d %dx%d %llx %lu %d %lu %u", menuPage, menu.selected, nav.up, nav.down, nav.left, nav.right, nav.accept,
+                nav.back, outW, outH, (unsigned long long)canvas.BackdropSig(), (unsigned long)canvas.dsTop.size(), capturing, (unsigned long)menu.items.size(), toastKey);
+            const bool needPeriodicRefresh =
+                (menuPage == PAGE_KEYS && capturing >= 0) ||
+                ((menuPage == PAGE_RA || menuPage == PAGE_RA_LIST || menuPage == PAGE_RA_DETAIL) && Achievements::Busy());
+            const bool timeOk = !needPeriodicRefresh || (SDL_GetTicks() - menuDrawnTicks < 500);
+            menuKeep = menuDrawnKey == mk && menuDrawnEvents == menuEvents && timeOk && canvas.w == outW && canvas.h == outH &&
+                canvas.Dirty();
+#else
             snprintf(mk, sizeof(mk), "%d %d %d%d%d%d%d%d %dx%d %llx %lu %d %lu", menuPage, menu.selected, nav.up, nav.down, nav.left, nav.right, nav.accept,
                 nav.back, outW, outH, (unsigned long long)canvas.BackdropSig(), (unsigned long)canvas.dsTop.size(), capturing, (unsigned long)menu.items.size());
-            menuKeep = menuDrawnKey == mk && menuDrawnEvents == menuEvents && SDL_GetTicks() - menuDrawnTicks < 500 && canvas.w == outW && canvas.h == outH &&
+            const bool timeOk = SDL_GetTicks() - menuDrawnTicks < 500;
+            menuKeep = menuDrawnKey == mk && menuDrawnEvents == menuEvents && timeOk && canvas.w == outW && canvas.h == outH &&
                 canvas.Dirty() && frame >= toastUntil;
+#endif
             if (!menuKeep) { menuDrawnKey = mk; menuDrawnEvents = menuEvents; menuDrawnTicks = SDL_GetTicks(); }
         }
         else menuDrawnKey.clear();
@@ -13248,9 +13519,13 @@ int main(int argc, char** argv)
             // 12% of the height) instead of under the L button.
             const bool controls = touchPadUsed && touchPad.visible;
             const int tx = controls ? (outW - tw) / 2 : 0, ty = controls ? outH * 13 / 100 : 0;
-            // Fading out over its last second.
+            // Fading out over its last second (on Vita while paused, keep solid so menuKeep avoids 60-frame redraw storms).
             const uint32_t left = toastUntil - frame;
+#ifdef __vita__
+            const uint32_t fade = (menu.open || left >= 60) ? 255 : left * 255 / 60;
+#else
             const uint32_t fade = left >= 60 ? 255 : left * 255 / 60;
+#endif
             canvas.Fill(tx, ty, tw, 13 * sc, ((0xC0 * fade / 255) << 24));
             canvas.Text(tx + 4 * sc, ty + 3 * sc, toast, sc, (fade << 24) | 0xFFFFFF);
             overlayUsed = true;
@@ -13348,9 +13623,16 @@ int main(int argc, char** argv)
                 liveCanvas.x0d = outW; liveCanvas.y0d = outH; liveCanvas.x1d = liveCanvas.y1d = 0;
                 lg.want.clear();
                 lg.panels.clear();
+#ifndef __vita__
                 lg.contentOnly = true;
                 draw();
                 lg.contentOnly = false;
+#else
+                // PS Vita has no LiveGlass readback: draw dark translucent cards directly into
+                // liveCanvas in a single layer (eliminates 2.1 MB frostCanvas/frostTex + 2nd GPU pass).
+                lg.contentOnly = false;
+                draw();
+#endif
                 if (!part.panels.empty() || !lg.panels.empty()) panelsNew = true;
                 part.want = lg.want;
                 part.panels = lg.panels;
@@ -13391,7 +13673,11 @@ int main(int argc, char** argv)
                     for (const auto& it : v.bag) { str(it.name); num(it.quantity); }
                     num(v.seen); num(v.caught); num(v.dexTotal); num(v.badges); num((long long)v.dex.size());
                     str(v.place); str(v.area); num(v.mapW); num(v.mapH); num(v.balls); num(v.money);
+#ifdef __vita__
+                    num((long long)std::floor(v.markerX * v.mapW)); num((long long)std::floor(v.markerY * v.mapH));
+#else
                     num((long long)std::floor(v.markerX * v.mapW * 4)); num((long long)std::floor(v.markerY * v.mapH * 4));
+#endif
                     for (const auto& m : v.battle) mon(m);
                     for (const auto& l : v.battleLines) str(l);
                     mon(v.foe); str(v.mine);
@@ -13418,8 +13704,13 @@ int main(int argc, char** argv)
                 // (The minimap: which map, and where on it you are, to a quarter of its pixels.)
                 const int top = hudTop + (int)liveView.party.size() * ((int)std::lround(46 * hk) + (int)std::lround(6 * hk)) + (int)std::lround(4 * hk);
                 char mk[112];
+#ifdef __vita__
+                snprintf(mk, sizeof(mk), "%d %d %.3f %dx%d %u %d %d", top, (int)hudMap, hk, liveView.mapW, liveView.mapH, liveView.map.empty() ? 0u : liveView.map[liveView.map.size() / 3],
+                    (int)std::floor(liveView.markerX * liveView.mapW), (int)std::floor(liveView.markerY * liveView.mapH));
+#else
                 snprintf(mk, sizeof(mk), "%d %d %.3f %dx%d %u %d %d", top, (int)hudMap, hk, liveView.mapW, liveView.mapH, liveView.map.empty() ? 0u : liveView.map[liveView.map.size() / 3],
                     (int)std::floor(liveView.markerX * liveView.mapW * 4), (int)std::floor(liveView.markerY * liveView.mapH * 4));
+#endif
                 drawPart(1, mk, [&] { if (hudMap) MiniMap(liveCanvas, liveView, (int)std::lround(16 * hk), top, (int)std::lround(132 * hk), hk); });
                 hudMark(2);
             }
@@ -13431,6 +13722,7 @@ int main(int argc, char** argv)
                 hudMark(3);
             }
             if (!cfg.companionOverlay) livePanel[2] = 0;
+#ifndef __vita__
             // (The glass to read back, and to frost: every part's.)
             lg.want.clear();
             lg.panels.clear();
@@ -13458,6 +13750,12 @@ int main(int argc, char** argv)
                 hudFrost++;
             }
             liveUsed = liveCanvas.Dirty() || frostCanvas.Dirty();
+#else
+            lg.want.clear();
+            lg.panels.clear();
+            lg.wanted.clear();
+            liveUsed = liveCanvas.Dirty();
+#endif
             if (hudPerf && ++hudFrames == 300)
             {
                 fprintf(stderr, "[hud] in 300 frames: parts drawn %d times; in all: party or window %.2f, map %.2f, status bar %.2f ms a frame; "
@@ -13505,6 +13803,9 @@ int main(int argc, char** argv)
 #ifdef __SWITCH__
                 if (capturing < 0 && keySel == Controls::MENU && cfg.controls.pad[Controls::MENU] < 0)
                     hint = cfg.startMenu ? "+ OPENS IT (START BUTTON)" : "+ AND - OPEN IT";
+#elif defined(__vita__)
+                if (capturing < 0 && keySel == Controls::MENU && cfg.controls.pad[Controls::MENU] < 0)
+                    hint = cfg.startMenu ? "START OPENS IT (START BUTTON)" : "START + SELECT OPEN IT";
 #endif
                 // (The preview's controller: the one connected, its buttons held now lit.)
                 menu.padStyle = Controls::KindOf(pads.Current());

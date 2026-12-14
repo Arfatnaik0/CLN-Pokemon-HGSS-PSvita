@@ -1,5 +1,6 @@
 /*
     Copyright 2016-2025 melonDS team
+    Modified 2026 for the PS Vita single-screen port (AOT code-patch notification).
 
     This file is part of melonDS.
 
@@ -31,6 +32,35 @@ using Platform::LogLevel;
 
 AREngine::AREngine(melonDS::NDS& nds) : NDS(nds)
 {
+}
+
+namespace
+{
+inline void ARWrite32(melonDS::NDS& nds, u32 addr, u32 val)
+{
+    const bool isRam = (addr & 0xFF000000u) == 0x02000000u;
+    const u32 aligned = addr & ~3u;
+    const u32 old = isRam ? *(const u32*)&nds.MainRAM[aligned & nds.MainRAMMask] : 0;
+    nds.ARM7Write32(addr, val);
+    if (isRam && old != val) rc_notify_ar_write(&nds.ARM9, aligned, 4u);
+}
+
+inline void ARWrite16(melonDS::NDS& nds, u32 addr, u16 val)
+{
+    const bool isRam = (addr & 0xFF000000u) == 0x02000000u;
+    const u32 aligned = addr & ~1u;
+    const u16 old = isRam ? *(const u16*)&nds.MainRAM[aligned & nds.MainRAMMask] : 0;
+    nds.ARM7Write16(addr, val);
+    if (isRam && old != val) rc_notify_ar_write(&nds.ARM9, aligned, 2u);
+}
+
+inline void ARWrite8(melonDS::NDS& nds, u32 addr, u8 val)
+{
+    const bool isRam = (addr & 0xFF000000u) == 0x02000000u;
+    const u8 old = isRam ? nds.MainRAM[addr & nds.MainRAMMask] : 0;
+    nds.ARM7Write8(addr, val);
+    if (isRam && old != val) rc_notify_ar_write(&nds.ARM9, addr, 1u);
+}
 }
 
 #define case16(x) \
@@ -84,15 +114,15 @@ void AREngine::RunCheat(const ARCode& arcode)
         switch (op)
         {
         case16(0x00): // 32-bit write
-            NDS.ARM7Write32((a & 0x0FFFFFFF) + offset, b);
+            ARWrite32(NDS, (a & 0x0FFFFFFF) + offset, b);
             break;
 
         case16(0x10): // 16-bit write
-            NDS.ARM7Write16((a & 0x0FFFFFFF) + offset, b & 0xFFFF);
+            ARWrite16(NDS, (a & 0x0FFFFFFF) + offset, b & 0xFFFF);
             break;
 
         case16(0x20): // 8-bit write
-            NDS.ARM7Write8((a & 0x0FFFFFFF) + offset, b & 0xFF);
+            ARWrite8(NDS, (a & 0x0FFFFFFF) + offset, b & 0xFF);
             break;
 
         case16(0x30): // IF b > u32[a]
@@ -245,7 +275,7 @@ void AREngine::RunCheat(const ARCode& arcode)
             break;
 
         case 0xC6: // u32[b] = offset
-            NDS.ARM7Write32(b, offset);
+            ARWrite32(NDS, b, offset);
             break;
 
         case 0xD0: // ENDIF
@@ -325,17 +355,17 @@ void AREngine::RunCheat(const ARCode& arcode)
             break;
 
         case 0xD6: // u32[b+offset] = datareg / offset += 4
-            NDS.ARM7Write32(b + offset, datareg);
+            ARWrite32(NDS, b + offset, datareg);
             offset += 4;
             break;
 
         case 0xD7: // u16[b+offset] = datareg / offset += 2
-            NDS.ARM7Write16(b + offset, datareg & 0xFFFF);
+            ARWrite16(NDS, b + offset, datareg & 0xFFFF);
             offset += 2;
             break;
 
         case 0xD8: // u8[b+offset] = datareg / offset += 1
-            NDS.ARM7Write8(b + offset, datareg & 0xFF);
+            ARWrite8(NDS, b + offset, datareg & 0xFF);
             offset += 1;
             break;
 
@@ -363,8 +393,8 @@ void AREngine::RunCheat(const ARCode& arcode)
                 u32 bytesleft = b;
                 while (bytesleft >= 8)
                 {
-                    NDS.ARM7Write32(dstaddr, *code++); dstaddr += 4;
-                    NDS.ARM7Write32(dstaddr, *code++); dstaddr += 4;
+                    ARWrite32(NDS, dstaddr, *code++); dstaddr += 4;
+                    ARWrite32(NDS, dstaddr, *code++); dstaddr += 4;
                     bytesleft -= 8;
                 }
                 if (bytesleft > 0)
@@ -373,13 +403,13 @@ void AREngine::RunCheat(const ARCode& arcode)
                     code += 2;
                     if (bytesleft >= 4)
                     {
-                        NDS.ARM7Write32(dstaddr, *(u32*)leftover); dstaddr += 4;
+                        ARWrite32(NDS, dstaddr, *(u32*)leftover); dstaddr += 4;
                         leftover += 4;
                         bytesleft -= 4;
                     }
                     while (bytesleft > 0)
                     {
-                        NDS.ARM7Write8(dstaddr, *leftover++); dstaddr++;
+                        ARWrite8(NDS, dstaddr, *leftover++); dstaddr++;
                         bytesleft--;
                     }
                 }
@@ -395,14 +425,14 @@ void AREngine::RunCheat(const ARCode& arcode)
                 u32 bytesleft = b;
                 while (bytesleft >= 4)
                 {
-                    NDS.ARM7Write32(dstaddr, NDS.ARM7Read32(srcaddr));
+                    ARWrite32(NDS, dstaddr, NDS.ARM7Read32(srcaddr));
                     srcaddr += 4;
                     dstaddr += 4;
                     bytesleft -= 4;
                 }
                 while (bytesleft > 0)
                 {
-                    NDS.ARM7Write8(dstaddr, NDS.ARM7Read8(srcaddr));
+                    ARWrite8(NDS, dstaddr, NDS.ARM7Read8(srcaddr));
                     srcaddr++;
                     dstaddr++;
                     bytesleft--;

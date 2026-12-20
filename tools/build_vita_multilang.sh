@@ -34,12 +34,14 @@ if command -v ccache >/dev/null 2>&1; then
 fi
 
 build_lang_self() {
-  local game="$1"      # HG or SS
-  local lang="$2"      # EN, ES, FR
+  local game="$1"      # HG, SS, or PT
+  local lang="$2"      # EN, ES, FR, DE, IT
   local rom="$3"
   local layout="$4"
   local main_shift="$5"
   local field_shift="$6"
+  local bss_shift="${7:-$field_shift}"
+  local early_shift="${8:-0}"
 
   local gl="${game,,}"
   local ll="${lang,,}"
@@ -47,7 +49,7 @@ build_lang_self() {
   local arm7_dir="gen_vita_arm7_${gl}_${ll}"
   local build_dir="build-vita-${gl}-${ll}"
 
-  # Reuse existing default dirs for EN to avoid redundant codegen
+  # Reuse existing default dirs for HG/SS EN to avoid redundant codegen
   if [[ "$game" == "HG" && "$lang" == "EN" ]]; then
     gen_dir="gen"
     arm7_dir="gen_vita_arm7"
@@ -59,7 +61,7 @@ build_lang_self() {
   fi
 
   echo "============================================================"
-  echo "[multilang] Building ${game}_${lang} (main_shift=${main_shift}, field_shift=${field_shift})"
+  echo "[multilang] Building ${game}_${lang} (main=${main_shift}, field=${field_shift}, bss=${bss_shift}, early=${early_shift})"
   echo "============================================================"
 
   if [[ ! -f "${rom}" ]]; then
@@ -103,7 +105,8 @@ build_lang_self() {
       -DVITA_LANG="${lang}" \
       -DVITA_MAIN_SHIFT="${main_shift}" \
       -DVITA_FIELD_SHIFT="${field_shift}" \
-      -DVITA_BSS_SHIFT="${field_shift}" \
+      -DVITA_BSS_SHIFT="${bss_shift}" \
+      -DVITA_EARLY_SHIFT="${early_shift}" \
       -DVITA_BUILD_SELF_ONLY=ON \
       -DSSR_GENERATED_DIR="${PWD}/${gen_dir}" \
       -DSSR_ARM7_DIR="${PWD}/${arm7_dir}"
@@ -114,6 +117,8 @@ build_lang_self() {
   local elf="${build_dir}/pokeheartgold_vita"
   if [[ "$game" == "SS" ]]; then
     elf="${build_dir}/pokesoulsilver_vita"
+  elif [[ "$game" == "PT" ]]; then
+    elf="${build_dir}/pokeplatinum_vita"
   fi
 
   arm-vita-eabi-size "${elf}"
@@ -133,9 +138,9 @@ build_lang_self() {
   fi
 
   local btag
-  btag=$(strings "${elf}" | grep -m1 "vita-perf-pass-42 (${VERSION} lang=%s)" || true)
+  btag=$(strings "${elf}" | grep -m1 "vita-perf-pass-47 (${VERSION} lang=%s)" || true)
   if [[ -z "${btag}" ]]; then
-    echo "ERROR: Missing expected build tag 'vita-perf-pass-42 (${VERSION} lang=%s)' in ${elf}!" >&2
+    echo "ERROR: Missing expected build tag 'vita-perf-pass-47 (${VERSION} lang=%s)' in ${elf}!" >&2
     exit 1
   fi
 }
@@ -183,7 +188,7 @@ PYEOF
 }
 
 package_vpk() {
-  local game="$1" # HG or SS
+  local game="$1" # HG, SS, or PT
   local gl="${game,,}"
   local titleid appname scesys vpk_out
   if [[ "$game" == "HG" ]]; then
@@ -191,6 +196,11 @@ package_vpk() {
     appname="Pokemon HeartGold"
     scesys="vita/sce_sys"
     vpk_out="vpk/Pokemon-HeartGold-${VERSION}.vpk"
+  elif [[ "$game" == "PT" ]]; then
+    titleid="PKMNPT001"
+    appname="Pokemon Platinum"
+    scesys="vita/sce_sys_pt"
+    vpk_out="vpk/Pokemon-Platinum-${VERSION}.vpk"
   else
     titleid="PKMNSS001"
     appname="Pokemon SoulSilver"
@@ -225,10 +235,10 @@ rad = (y1 - y0) // 2
 # Soft drop shadow
 draw.rounded_rectangle([x0, y0 + 3 * S, x1, y1 + 3 * S], radius=rad, fill=(0, 0, 0, 110))
 
-# Translucent dark glass capsule matching HG warm obsidian / SS deep ocean
-bg_fill = (24, 18, 12, 205) if game == "HG" else (12, 20, 34, 205)
-rim = (232, 186, 84, 235) if game == "HG" else (190, 214, 238, 235)
-inner_hi = (255, 240, 195, 55) if game == "HG" else (220, 238, 255, 55)
+# Translucent dark glass capsule matching HG warm obsidian / SS deep ocean / PT Giratina crimson-platinum
+bg_fill = (24, 18, 12, 205) if game == "HG" else ((24, 12, 18, 210) if game == "PT" else (12, 20, 34, 205))
+rim = (232, 186, 84, 235) if game == "HG" else ((228, 92, 108, 240) if game == "PT" else (190, 214, 238, 235))
+inner_hi = (255, 240, 195, 55) if game == "HG" else ((255, 190, 205, 65) if game == "PT" else (220, 238, 255, 55))
 
 draw.rounded_rectangle([x0, y0, x1, y1], radius=rad, fill=bg_fill, outline=rim, width=2 * S)
 draw.rounded_rectangle([x0 + 2 * S, y0 + 2 * S, x1 - 2 * S, y1 - 2 * S], radius=rad - 2 * S, outline=inner_hi, width=1 * S)
@@ -273,12 +283,26 @@ PYEOF
   mkdir -p vpk
   rm -f "${vpk_out}"
 
+  local self_args=()
+  local req_selfs=()
+  if [[ "$game" == "PT" ]]; then
+    for ll in en de fr es it; do
+      self_args+=(-a "build-vita-pt-${ll}/eboot.bin=pt_${ll}.self")
+      req_selfs+=("pt_${ll}.self")
+    done
+  else
+    self_args+=(
+      -a "build-vita-${gl}/eboot.bin=${gl}_en.self"
+      -a "build-vita-${gl}-es/eboot.bin=${gl}_es.self"
+      -a "build-vita-${gl}-fr/eboot.bin=${gl}_fr.self"
+    )
+    req_selfs+=("${gl}_en.self" "${gl}_es.self" "${gl}_fr.self")
+  fi
+
   vita-pack-vpk \
     -s "${sfo}" \
     -b "build-vita-launcher/eboot_${gl}.bin" \
-    -a "build-vita-${gl}/eboot.bin=${gl}_en.self" \
-    -a "build-vita-${gl}-es/eboot.bin=${gl}_es.self" \
-    -a "build-vita-${gl}-fr/eboot.bin=${gl}_fr.self" \
+    "${self_args[@]}" \
     -a "LICENSE=LICENSE" \
     -a "NOTICE=NOTICE" \
     -a "CREDITS_REPOS.md=CREDITS_REPOS.md" \
@@ -308,9 +332,7 @@ PYEOF
   unzip -tq "${vpk_out}"
   for req in \
     eboot.bin \
-    "${gl}_en.self" \
-    "${gl}_es.self" \
-    "${gl}_fr.self" \
+    "${req_selfs[@]}" \
     sce_sys/param.sfo \
     sce_sys/icon0.png \
     sce_sys/livearea/contents/bg.png \
@@ -333,18 +355,24 @@ want_target() {
 }
 
 # 1. Build language .self binaries (runs up to MAX_PARALLEL targets concurrently to saturate multi-core CPUs)
+# Format: GAME|LANG|ROM|LAYOUT|MAIN_SHIFT|FIELD_SHIFT|BSS_SHIFT|EARLY_SHIFT
 SELF_TARGETS=(
-  "HG|EN|ROM/Pokemon - HeartGold Version (Europe).nds|layouts/heartgold-eu.json|0|0"
-  "HG|ES|ROM/4832 - Pokemon - Edicion Oro HeartGold (Spain) [b].nds|layouts/heartgold-es.json|-8|32"
-  "HG|FR|ROM/Pokemon - Version Or HeartGold (France).nds|layouts/heartgold-fr.json|0|32"
-  "SS|EN|ROM/Pokemon - SoulSilver Version (Europe).nds|layouts/soulsilver-us.json|0|0"
-  "SS|ES|ROM/4833 - Pokemon - Edicion Plata SoulSilver (Spain).nds|layouts/soulsilver-es.json|0|64"
-  "SS|FR|ROM/Pokemon - Version Argent SoulSilver (France).nds|layouts/soulsilver-fr.json|0|32"
+  "HG|EN|ROM/Pokemon - HeartGold Version (Europe).nds|layouts/heartgold-eu.json|0|0|0|0"
+  "HG|ES|ROM/4832 - Pokemon - Edicion Oro HeartGold (Spain) [b].nds|layouts/heartgold-es.json|-8|32|32|0"
+  "HG|FR|ROM/Pokemon - Version Or HeartGold (France).nds|layouts/heartgold-fr.json|0|32|32|0"
+  "SS|EN|ROM/Pokemon - SoulSilver Version (Europe).nds|layouts/soulsilver-us.json|0|0|0|0"
+  "SS|ES|ROM/4833 - Pokemon - Edicion Plata SoulSilver (Spain).nds|layouts/soulsilver-es.json|0|64|64|0"
+  "SS|FR|ROM/Pokemon - Version Argent SoulSilver (France).nds|layouts/soulsilver-fr.json|0|32|32|0"
+  "PT|EN|Platinum/Pokemon - Platinum Version (USA) (Rev 1).nds|layouts/platinum-us.json|0|0|0|0"
+  "PT|DE|Platinum/3783 - Pokemon - Platin Edition (DE)(PYRiDiA).nds|layouts/platinum-de.json|164|444|416|112"
+  "PT|FR|Platinum/3784 - Pokemon - Version Platine (FR)(EXiMiUS).nds|layouts/platinum-fr.json|164|488|480|112"
+  "PT|ES|Platinum/3787 - Pokemon - Edicion Platino (ES)(Independent).nds|layouts/platinum-es.json|164|520|512|112"
+  "PT|IT|Platinum/3794 - Pokemon - Versione Platino (IT)(EXiMiUS).nds|layouts/platinum-it.json|164|368|352|112"
 )
 
 ACTIVE_SPECS=()
 for spec in "${SELF_TARGETS[@]}"; do
-  IFS='|' read -r g l _ _ _ _ <<< "${spec}"
+  IFS='|' read -r g l _ _ _ _ _ _ <<< "${spec}"
   if want_target "${g}_${l}"; then
     ACTIVE_SPECS+=("${spec}")
   fi
@@ -360,8 +388,8 @@ if [[ "${#ACTIVE_SPECS[@]}" -gt 0 ]]; then
 
   if [[ "${CONC}" -eq 1 ]]; then
     for spec in "${ACTIVE_SPECS[@]}"; do
-      IFS='|' read -r g l r lay ms fs <<< "${spec}"
-      build_lang_self "${g}" "${l}" "${r}" "${lay}" "${ms}" "${fs}"
+      IFS='|' read -r g l r lay ms fs bs es <<< "${spec}"
+      build_lang_self "${g}" "${l}" "${r}" "${lay}" "${ms}" "${fs}" "${bs}" "${es}"
     done
   else
     echo "[multilang] Building ${#ACTIVE_SPECS[@]} language targets in parallel (concurrency=${CONC}, ninja -j${PER_JOB} each)"
@@ -376,7 +404,7 @@ if [[ "${#ACTIVE_SPECS[@]}" -gt 0 ]]; then
       LABELS=("${LABELS[@]:1}")
       if wait "${pid}"; then
         echo "[multilang] <- finished ${lbl}"
-        grep -E "^\[multilang\] (HG|SS)_" "build-vita-launcher/logs/${lbl}.log" || true
+        grep -E "^\[multilang\] (HG|SS|PT)_" "build-vita-launcher/logs/${lbl}.log" || true
       else
         echo "ERROR: ${lbl} failed! Last 40 lines of log:" >&2
         tail -n 40 "build-vita-launcher/logs/${lbl}.log" >&2
@@ -387,10 +415,10 @@ if [[ "${#ACTIVE_SPECS[@]}" -gt 0 ]]; then
       while [[ "${#PIDS[@]}" -ge "${CONC}" ]]; do
         reap_one
       done
-      IFS='|' read -r g l r lay ms fs <<< "${spec}"
+      IFS='|' read -r g l r lay ms fs bs es <<< "${spec}"
       log="build-vita-launcher/logs/${g}_${l}.log"
       echo "[multilang] -> started ${g}_${l} (log: ${log})"
-      ( JOBS="${PER_JOB}" build_lang_self "${g}" "${l}" "${r}" "${lay}" "${ms}" "${fs}" ) > "${log}" 2>&1 &
+      ( JOBS="${PER_JOB}" build_lang_self "${g}" "${l}" "${r}" "${lay}" "${ms}" "${fs}" "${bs}" "${es}" ) > "${log}" 2>&1 &
       PIDS+=("$!")
       LABELS+=("${g}_${l}")
     done
@@ -404,10 +432,12 @@ fi
 # 2. Build launchers
 if [[ -z "${ONLY}" || "${ONLY}" == "HG" || "${ONLY}" == "launchers" ]]; then build_launcher HG; fi
 if [[ -z "${ONLY}" || "${ONLY}" == "SS" || "${ONLY}" == "launchers" ]]; then build_launcher SS; fi
+if [[ -z "${ONLY}" || "${ONLY}" == "PT" || "${ONLY}" == "launchers" ]]; then build_launcher PT; fi
 
 # 3. Package multi-language VPKs
 if [[ -z "${ONLY}" || "${ONLY}" == "HG" || "${ONLY}" == "launchers" ]]; then package_vpk HG; fi
 if [[ -z "${ONLY}" || "${ONLY}" == "SS" || "${ONLY}" == "launchers" ]]; then package_vpk SS; fi
+if [[ -z "${ONLY}" || "${ONLY}" == "PT" || "${ONLY}" == "launchers" ]]; then package_vpk PT; fi
 
 echo "[multilang] DONE!"
 ls -lh vpk/Pokemon-*-"${VERSION}".vpk 2>/dev/null || true

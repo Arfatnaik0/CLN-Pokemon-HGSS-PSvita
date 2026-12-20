@@ -44,6 +44,9 @@ extern bool rc_top_hidden_skip_3d; // PS Vita: GPU.cpp
 #include "GPU3D.h"
 
 #include "GPU3D_Wide.h"
+#ifdef __vita__
+#include "GPU3D_WideGpu_VitaGL.h"
+#endif
 #if defined(__ARM_NEON) || defined(__ARM_NEON__)
 #include <arm_neon.h>
 #endif
@@ -59,6 +62,10 @@ melonDS::u32 rc_async_g3d_fast_gxstat = 0xFFFFFFFFu;
 
 namespace melonDS
 {
+
+// Pass 47: Set by GPU3D::VBlank() when VitaGL 3D replacement is requested for the next frame
+// (even while warming up FrontVitaGL before WideSkipDSGeom engages).
+bool rc_wide_wants_vitagl = false;
 
 // ssrecomp: implemented in GPU3D_Wide.cpp.
 void WideWait();
@@ -4954,8 +4961,14 @@ void GPU3D::VBlank() noexcept
             const bool noCapOrMain = !(NDS.GPU.GPU2D_A.CaptureCnt & (1u << 31)) &&
                 ((NDS.GPU.GPU2D_A.DispCnt >> 16) & 3) != 3;
             HiddenSkipDSGeom = rc_top_hidden_skip_3d && !InReplay && noCapOrMain;
-            WideSkipDSGeom = !HiddenSkipDSGeom && rc_wide_replaces_ds3d && Wide.Owner == this &&
+            const bool wantWideSkip = !HiddenSkipDSGeom && rc_wide_replaces_ds3d && Wide.Owner == this &&
                 !blendWith3D && noCapOrMain;
+            rc_wide_wants_vitagl = wantWideSkip;
+            WideSkipDSGeom = wantWideSkip
+#ifdef __vita__
+                && (!VitaGLWide::IsEnabled() || Wide.FrontVitaGL)
+#endif
+                ;
 
             // If any post-SWAP_BUFFERS commands were buffered while FlushRequest was set,
             // execute them now that FlushRequest is cleared (worker is idle here).

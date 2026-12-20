@@ -11,7 +11,8 @@ inline std::string BaseGameCode(const std::string& code)
 {
     static const char* const aliases[][2] = {
         { "IRBS", "IRBO" }, { "IRAS", "IRAO" }, { "IRES", "IREO" }, { "IRDS", "IRDO" },
-        { "CPUS", "CPUE" }, { "IPGS", "IPGE" }, { "IPKS", "IPKE" }, { "ADAS", "ADAE" },
+        { "CPUS", "CPUE" }, { "CPUD", "CPUE" }, { "CPUI", "CPUE" }, { "CPUP", "CPUE" },
+        { "IPGS", "IPGE" }, { "IPKS", "IPKE" }, { "ADAS", "ADAE" },
         { "IRBF", "IRBO" }, { "IRAF", "IRAO" }, { "IREF", "IREO" }, { "IRDF", "IRDO" },
         { "IPGF", "IPGE" }, { "IPKF", "IPKE" }, { "CPUF", "CPUE" }, { "IPKI", "IPKE" },
         { "APAF", "APAE" }, { "APAS", "APAE" }, { "APAD", "APAE" }, { "ADAD", "ADAE" }, { "ADAI", "ADAE" }

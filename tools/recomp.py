@@ -82,10 +82,44 @@ ARM_HLE = {
     (0x020F2BA4, 0xE3510000): ('rc_hle_u32_div', (0x012FFF1E, 0xE1500001, 0x31A01000)),
 }
 
+# Canonical Pokemon Platinum (CPUE Rev 1) NitroSDK ARM HLE table (+main_shift for EU).
+ARM_HLE_PT = {
+    (0x01FF8000, 0xE92D4000): ('rc_hle_OS_IrqHandler', (0xE3A0C301, 0xE28CCE21)),
+    (0x01FF8068, 0xE59FC164): ('rc_hle_OS_IrqHandler_ThreadSwitch', (0xE3A03000, 0xE59CC000)),
+    (0x020C3D84, 0xE10F0000): ('rc_hle_OS_EnableInterrupts', (0xE3C01080, 0xE121F001)),
+    (0x020C3D98, 0xE10F0000): ('rc_hle_OS_DisableInterrupts', (0xE3801080, 0xE121F001)),
+    (0x020C3DAC, 0xE10F1000): ('rc_hle_OS_RestoreInterrupts', (0xE3C12080, 0xE1822000)),
+    (0x020C3DC4, 0xE10F0000): ('rc_hle_OS_DisableInterrupts_IrqAndFiq', (0xE38010C0, 0xE121F001)),
+    (0x020C3DD8, 0xE10F1000): ('rc_hle_OS_RestoreInterrupts_IrqAndFiq', (0xE3C120C0, 0xE1822000)),
+    (0x020C3DF0, 0xE10F0000): ('rc_hle_OS_GetCpsrIrq', (0xE2000080, 0xE12FFF1E)),
+    (0x020C3DFC, 0xE10F0000): ('rc_hle_OS_GetProcMode', (0xE200001F, 0xE12FFF1E)),
+    (0x020C99FC, 0xE59F1034): ('rc_hle_CP_SaveContext', (0xE92D0010, 0xE891101C)),
+    (0x020C9A3C, 0xE92D0010): ('rc_hle_CP_RestoreContext', (0xE59F102C, 0xE890101C)),
+    (0x020C4AF0, 0xE3A03000): ('rc_hle_MI_CpuFill16', (0xE1530002, 0xBA000000, 0xEA000000, 0xE18100B3, 0xBA000000, 0xEA000000, 0xE2833002, 0xBAFFFFF7, 0xE12FFF1E)),
+    (0x020C4B18, 0xE3A0C000): ('rc_hle_MI_CpuCopy16', (0xE15C0002, 0xBA000000, 0xEA000000, 0xE19030BC, 0xBA000000, 0xEA000000, 0xE18130BC, 0xBA000000, 0xEA000000, 0xE28CC002, 0xBAFFFFF4, 0xE12FFF1E)),
+    (0x020C4B4C, 0xE081C002): ('rc_hle_MI_CpuFill32', (0xE151000C, 0xBA000000, 0xEA000000, 0xE8A10001, 0xBAFFFFFA, 0xE12FFF1E)),
+    (0x020C4B68, 0xE081C002): ('rc_hle_MI_CpuCopy32', (0xE151000C, 0xBA000000, 0xEA000000, 0xE8B00004, 0xBA000000, 0xEA000000, 0xE8A10004, 0xBAFFFFF7, 0xE12FFF1E)),
+    (0x020C4B90, 0xE080C002): ('rc_hle_MI_Send32', (0xE150000C, 0xBA000000)),
+    (0x020C4BB8, 0xE92D03F0): ('rc_hle_MI_CpuFillFast', (0xE0819002, 0xE1A0C2A2)),
+    (0x020C4C14, 0xE92D07F0): ('rc_hle_MI_CpuCopyFast', (0xE081A002, 0xE1A0C2A2)),
+    (0x020C4C6C, 0xE8B0100C): ('rc_hle_MI_Copy32B', (0xE8A1100C, 0xE8B0100C, 0xE8A1100C, 0xE8B0000C, 0xE8A1000C, 0xE12FFF1E)),
+    (0x020C4C88, 0xE8B0100C): ('rc_hle_MI_Copy36B', (0xE8A1100C, 0xE8B0100C, 0xE8A1100C, 0xE8B0100C, 0xE8A1100C, 0xE12FFF1E)),
+    (0x020C4CA4, 0xE8B0100C): ('rc_hle_MI_Copy48B', (0xE8A1100C, 0xE8B0100C, 0xE8A1100C, 0xE8B0100C, 0xE8A1100C, 0xE8B0100C, 0xE8A1100C, 0xE12FFF1E)),
+    (0x020C4CC8, 0xE8B0100C): ('rc_hle_MI_Copy64B', (0xE8A1100C, 0xE8B0100C, 0xE8A1100C, 0xE8B0100C, 0xE8A1100C, 0xE8B0100C, 0xE8A1100C, 0xE890100D, 0xE8A1100D, 0xE12FFF1E)),
+    (0x020C4CF4, 0xE3520000): ('rc_hle_MI_CpuFill8', (0x0A000000, 0xEA000000, 0xE12FFF1E, 0xE3100001)),
+    (0x020C4DB0, 0xE3520000): ('rc_hle_MI_CpuCopy8', (0x0A000000, 0xEA000000, 0xE12FFF1E, 0xE3110001)),
+    (0x020C2268, 0xE92D40F8): ('rc_hle_OS_WakeupThread', (0xE1A07000, 0xEB0006C8, 0xE5971000)),
+    (0x020B275C, 0xE92D4070): ('rc_hle_NNS_G3dGeBufferData_N', (0xE59F30D0, 0xE1A06000, 0xE593C000)),
+    (0x020E2178, 0xE3510000): ('rc_hle_u32_div', (0x012FFF1E, 0xE1500001, 0x31A01000)),
+}
 
-def hle_match(img, off, opc, a, main_shift=0):
+HLE_GAME = 'hgss'
+
+
+def hle_match(img, off, opc, a, main_shift=0, game=None):
     key_a = (a - main_shift) if a >= 0x02000000 else a
-    entry = ARM_HLE.get((key_a, opc))
+    tbl = ARM_HLE_PT if (game or HLE_GAME) == 'platinum' else ARM_HLE
+    entry = tbl.get((key_a, opc))
     if not entry:
         return None
     name, follow = entry
@@ -221,10 +255,12 @@ def bios_section(melonds_src):
 
 
 def load_sections_from_layout(layout_path, rom_path):
+    global HLE_GAME
     import hashlib
     import json
     from ndsrom import read_rom
     layout = json.load(open(layout_path))
+    HLE_GAME = 'platinum' if 'platinum' in layout.get('game', '').lower() else 'hgss'
     main_image, overlays = read_rom(rom_path)
     sections = []
     for entry in layout['sections']:

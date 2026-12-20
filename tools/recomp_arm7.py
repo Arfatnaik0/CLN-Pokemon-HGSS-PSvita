@@ -105,7 +105,7 @@ ARM7_SIG_HLE = {
     0xE59F3020: [('rc_asm_hle_OS_ResetRequestIrqMask', (0xE3A01000, 0xE1D320B0, 0xE1C310B0, 0xE593100C, 0xE583000C, 0xE1D300B0, 0xE1A00001, 0xE1C320B0, 0xE12FFF1E, 0x04000208))],
     0xE92D40F0: [('rc_asm_hle_MI_UncompressLZ8', (0xE4905004, 0xE1A02425, 0xE3A07000, 0xE315000F, 0x1A000000, 0xEA000000, 0xE3A07001, 0xE3520000, 0xDA000033, 0xE4D0E001, 0xE3A04008))],
 }
-# Address-pinned pure-ASM HLEs that reference HG/SS-specific static RAM globals:
+# Address-pinned pure-ASM HLEs that reference game-specific static RAM globals:
 ARM7_ADDR_HLE = {
     (0x020D1004, 0xE92D43F8): ('rc_asm_hle_OS_SetIrqFunction', (0xE3A08000, 0xE3A0200C, 0xE59F406C, 0xE59F606C)),
     (0x020D108C, 0xE59F207C): ('rc_asm_hle_OS_GetIrqFunction', (0xE3A01000, 0xE3100001, 0x0A000015, 0xE3510008)),
@@ -114,6 +114,15 @@ ARM7_ADDR_HLE = {
     (0x020D46AC, 0xE92D4070): ('rc_asm_hle_MI_SendGXCommandAsync', (0xE1B04002, 0xE1A06000, 0xE1A05001, 0x1A000004, 0xE3530000, 0x08BD8070, 0xE59D0010, 0xE12FFF33, 0xE8BD8070, 0xE59F007C)),
     (0x020D22D8, 0xE92D4001): ('rc_asm_hle_OS_SaveContext', (0xE2800048, 0xE59F1038, 0xE12FFF31, 0xE8BD4001, 0xE2801000, 0xE10F2000, 0xE4812004, 0xE3A000D3, 0xE121F000, 0xE581D040, 0xE121F002)),
     (0x020D2324, 0xE92D4001): ('rc_asm_hle_OS_LoadContext', (0xE2800048, 0xE59F1030, 0xE12FFF31, 0xE8BD4001, 0xE10F1000, 0xE3C1101F, 0xE38110D3, 0xE121F001, 0xE4901004, 0xE16FF001, 0xE590D040)),
+}
+ARM7_ADDR_HLE_PT = {
+    (0x020C144C, 0xE92D43F8): ('rc_asm_hle_OS_SetIrqFunction', (0xE3A08000, 0xE3A0200C, 0xE59F406C, 0xE59F606C)),
+    (0x020C14D4, 0xE59F207C): ('rc_asm_hle_OS_GetIrqFunction', (0xE3A01000, 0xE3100001, 0x0A000015, 0xE3510008)),
+    (0x020C4900, 0xE92D4038): ('rc_asm_hle_GXi_DmaCopy32Async_ISR', (0xE59F0090, 0xE590500C, 0xE3550000, 0x08BD8038, 0xE59F0080, 0xE3550F76, 0xE590100C, 0x23A05F76)),
+    (0x020C4808, 0xE92D4010): ('rc_asm_hle_MI_SendGXCommandAsync', (0xE1A04000, 0xE3520000, 0x1A000004, 0xE3530000, 0x08BD8010, 0xE59D0008, 0xE12FFF33, 0xE8BD8010, 0xE59F00C0)),
+    (0x020C4A0C, 0xE92D4070): ('rc_asm_hle_MI_SendGXCommandAsync', (0xE1B04002, 0xE1A06000, 0xE1A05001, 0x1A000004, 0xE3530000, 0x08BD8070, 0xE59D0010, 0xE12FFF33, 0xE8BD8070, 0xE59F007C)),
+    (0x020C2698, 0xE92D4001): ('rc_asm_hle_OS_SaveContext', (0xE2800048, 0xE59F1038, 0xE12FFF31, 0xE8BD4001, 0xE2801000, 0xE10F2000, 0xE4812004, 0xE3A000D3, 0xE121F000, 0xE581D040, 0xE121F002)),
+    (0x020C26E4, 0xE92D4001): ('rc_asm_hle_OS_LoadContext', (0xE2800048, 0xE59F1030, 0xE12FFF31, 0xE8BD4001, 0xE10F1000, 0xE3C1101F, 0xE38110D3, 0xE121F001, 0xE4901004, 0xE16FF001, 0xE590D040)),
 }
 # ASM HLEs that read/preserve live APSR NZCV on entry (do not wipe entry liveness in flag analysis):
 ASM_EXTRA_KEEPF = {
@@ -136,7 +145,8 @@ def arm7_extra_hle_match(img, off, opc, a, main_shift=0):
     # that code runs before decompression, and partial-slice MI_Cpu* HLEs exit to main SDK PCs.
     if 0x02000000 <= a < 0x02004000:
         return None
-    entry = ARM7_ADDR_HLE.get((a - main_shift, opc))
+    addr_tbl = ARM7_ADDR_HLE_PT if recomp.HLE_GAME == 'platinum' else ARM7_ADDR_HLE
+    entry = addr_tbl.get((a - main_shift, opc))
     if entry:
         name, follow = entry
         need = (len(follow) + 1) * 4
@@ -380,10 +390,13 @@ def compute_global_flag_liveness(sections, arm_tbl, thumb_tbl, main_shift=0):
 
     # Paranoid safety seed: preserve NZCV on RET for ITCM, bios9, and CP_SaveContext/CP_RestoreContext
     # (which OS_SaveContext/OS_LoadContext call via BLX r1 right before MRS r2, cpsr!).
+    cp_ctx_addrs = ((0x020C99FC + main_shift, 0x020C9A3C + main_shift)
+                    if recomp.HLE_GAME == 'platinum'
+                    else (0x020D9BF4 + main_shift, 0x020D9C34 + main_shift))
     for si, nodes in enumerate(sec_nodes):
         is_sys_sec = (sections[si].base < 0x02000000 or sections[si].base >= 0xFFFF0000)
         for k in nodes:
-            if is_sys_sec or (si == 0 and k[1] in (0x020D9BF4 + main_shift, 0x020D9C34 + main_shift)):
+            if is_sys_sec or (si == 0 and k[1] in cp_ctx_addrs):
                 ret_live[si][k] = FL_NZCV
 
     # Our pure-ASM and AAPCS C++ HLEs never read NZCV at entry and callers never read
@@ -656,6 +669,7 @@ def compute_flag_liveness(insns, local, thumb, cend, entry_live, ret_live_sec, i
 
 HOT_DIRECT_CALLERS = {0, 1, 2, 3, 4, 12, 14, 27, 29, 60, 97}
 DIRECT_OVERLAYS = {"field", "OVY_1", "OVY_2", "OVY_12", "OVY_27", "pokegear"}
+DIRECT_OVERLAYS_PT = {"OVY_5", "OVY_6", "OVY_7", "OVY_12", "OVY_14", "OVY_16", "OVY_19", "OVY_21", "OVY_77", "OVY_84"}
 
 
 def scan_tiny_thumb_leaves(main_sec, probed_main):
@@ -681,6 +695,18 @@ def scan_tiny_thumb_leaves(main_sec, probed_main):
                     leaves[a] = ('LDRH_R0', ((h0 >> 6) & 31) * 2)
                 elif (h0 & 0xF83F) == 0x7800 and h1 == 0x4770:
                     leaves[a] = ('LDRB_R0', ((h0 >> 6) & 31))
+                elif (h0 & 0xF83F) == 0x8001 and h1 == 0x4770:
+                    leaves[a] = ('STRH_R1', ((h0 >> 6) & 31) * 2)
+                elif (h0 & 0xF83F) == 0x7001 and h1 == 0x4770:
+                    leaves[a] = ('STRB_R1', ((h0 >> 6) & 31))
+                elif (h0 & 0xFF00) == 0x3000 and h1 == 0x4770:
+                    leaves[a] = ('ADD_R0_IMM', h0 & 0xFF)
+                elif (h0 & 0xFE3F) == 0x1C00 and h1 == 0x4770:
+                    leaves[a] = ('ADD_R0_IMM', (h0 >> 6) & 7)
+                elif (h0 & 0xFF00) == 0x2000 and h1 == 0x4770:
+                    leaves[a] = ('MOV_R0_IMM', h0 & 0xFF)
+                elif h0 == 0x4770 and a in main_sec.named:
+                    leaves[a] = ('BX_LR_NOP', 0)
                 elif a + 6 <= r_end and (h0 & 0xF83F) == 0x6800 and h1 == 0x4008 and struct.unpack_from('<H', img, off + 4)[0] == 0x4770:
                     leaves[a] = ('LDR_AND', ((h0 >> 6) & 31) * 4)
                 elif (a + 8 <= r_end and (h0 & 0xF83F) == 0x6802 and h1 == 0x4311 and
@@ -1450,12 +1476,13 @@ class Arm7Emitter:
             self.stubs.extend(stub)
 
     def _need_smc(self, ins_a):
+        sys_sdk_min = 0x020C0000 if recomp.HLE_GAME == 'platinum' else 0x020D0000
         return (
             self.sec.base < 0x02000000 or
             self.sec.base >= 0xFFFF0000 or
             self.sec.name == 'ds_protect' or
             (0x0225E000 <= ins_a < 0x02262000) or
-            (self.sec.index == 0 and (ins_a < 0x02004000 or ins_a >= 0x020D0000))
+            (self.sec.index == 0 and (ins_a < 0x02004000 or ins_a >= sys_sdk_min))
         )
 
     def _emit_ram_code_check(self, out, page_shift, slow_lbl):
@@ -2124,6 +2151,14 @@ class Arm7Emitter:
                 lkind, limm = leaf
                 self.stats['inlined_leaves'] += 1
                 cv_live = bool(live_after & (recomp_inline.FL_C | recomp_inline.FL_V))
+                if lkind == 'ADD_R0_IMM':
+                    out.append(f'    adds    r0, r0, #0x{limm:X}')
+                    return pending_cyc + ins['cyc'] + m_taken + 5, False
+                elif lkind == 'MOV_R0_IMM':
+                    out.append(f'    movs    r0, #0x{limm:X}')
+                    return pending_cyc + ins['cyc'] + m_taken + 5, False
+                elif lkind == 'BX_LR_NOP':
+                    return pending_cyc + ins['cyc'] + m_taken + 4, False
                 if limm:
                     out.append(f'    add     r12, r0, #0x{limm:X}')
                 else:
@@ -2139,6 +2174,12 @@ class Arm7Emitter:
                     return pending_cyc + ins['cyc'] + m_taken + 6, False
                 elif lkind == 'STR_R1':
                     self.emit_fast_store(out, a, ret_lr, 'r1', 32, False, flags_live)
+                    return pending_cyc + ins['cyc'] + m_taken + 6, False
+                elif lkind == 'STRH_R1':
+                    self.emit_fast_store(out, a, ret_lr, 'r1', 16, False, flags_live)
+                    return pending_cyc + ins['cyc'] + m_taken + 6, False
+                elif lkind == 'STRB_R1':
+                    self.emit_fast_store(out, a, ret_lr, 'r1', 8, False, flags_live)
                     return pending_cyc + ins['cyc'] + m_taken + 6, False
                 elif lkind == 'LDR_AND':
                     self.emit_fast_load(out, a, 'r0', 32, False, True, False, cv_live)
@@ -2577,9 +2618,11 @@ class Arm7Emitter:
             # The field HBlank dispatcher calls two mutable function pointers.
             # Its empty callback is in this same guarded chunk. Match every
             # instruction, including the callback itself, before emitting the shortcut.
-            if (i == 0 and self.thumb and self.addr == 0x021FB594 + self.field_shift and
-                    self.cend == 0x021FB5B2 + self.field_shift and self.sec.name == 'field' and
-                    self.sec.image[self.addr-self.sec.base:self.cend-self.sec.base] ==
+            fld_hb_addr = (0x021EF47C if recomp.HLE_GAME == 'platinum' else 0x021FB594) + self.field_shift
+            fld_hb_sec = 'OVY_5' if recomp.HLE_GAME == 'platinum' else 'field'
+            if (i == 0 and self.thumb and self.addr == fld_hb_addr and
+                    self.cend >= fld_hb_addr + 0x1E and self.sec.name == fld_hb_sec and
+                    self.sec.image[self.addr-self.sec.base:self.addr-self.sec.base+30] ==
                     bytes.fromhex('70b5051c00262c1da968ea68201c9047761c0c350c34022ef6db70bd7047')):
                 chunk_id = self.chunk_idx.lookup_in_sec(self.sec.index, self.addr, True)[0]
                 emit_mov_imm(out, 'r12', chunk_id)
@@ -2646,13 +2689,22 @@ def main():
     probed_main = set()
     if args.apps_table and os.path.exists(args.apps_table):
         txt = open(args.apps_table).read()
-        probed_main = {int(x, 16) for x in re.findall(r'0x(020[0-9A-Fa-f]{5})u', txt)}
+        # Exclude ALL probed MainRAM addresses (both main and DIRECT_OVERLAYS) from direct branch bypass
+        probed_main = {int(x, 16) for x in re.findall(r'0x(02[0-3][0-9A-Fa-f]{5})u', txt)}
 
     arm_tbl, thumb_tbl = recomp.parse_instr_tables(os.path.join(args.melonds_src, 'ARM_InstrTable.h'))
     sections = recomp.load_sections_from_layout(args.layout, args.rom)
     sections.append(recomp.bios_section(args.melonds_src))
     for idx, sec in enumerate(sections):
         sec.index = idx
+
+    global DIRECT_OVERLAYS, HOT_DIRECT_CALLERS
+    if recomp.HLE_GAME == 'platinum':
+        DIRECT_OVERLAYS = set(DIRECT_OVERLAYS_PT)
+        HOT_DIRECT_CALLERS = {
+            sec.index for sec in sections
+            if sec.name in ('main', 'ITCM', 'bios9') or sec.name in DIRECT_OVERLAYS_PT
+        }
 
     chunk_idx = recomp.ChunkIndex(sections)
     all_targets = recomp.collect_all_targets(sections, arm_tbl, thumb_tbl, chunk_idx)
@@ -2750,10 +2802,20 @@ def main():
         cur_insns = 0
         cur_has_direct = False
 
+    if recomp.HLE_GAME == 'platinum':
+        hot_secs = {
+            sec.index for sec in sections
+            if sec.name in ('main', 'ITCM', 'bios9') or sec.name in DIRECT_OVERLAYS_PT
+        }
+        flush_boundaries = set(hot_secs) | {si + 1 for si in hot_secs}
+    else:
+        hot_secs = {0, 1, 2, 3, 4, 12, 14, 27, 29, 60, 121}
+        flush_boundaries = {1, 2, 4, 12, 13, 14, 15, 27, 28, 29, 30, 60, 61, 121}
+
     for sec in sections:
         sec_targets = all_targets[sec.index]
         # Start a fresh file on major hot/cold section boundaries for clean linker placement
-        if sec.index in (1, 2, 4, 12, 13, 14, 15, 27, 28, 29, 30, 60, 61, 121):
+        if sec.index in flush_boundaries:
             flush_file()
         for r_start, r_end, thumb in sec.ranges:
             step = 2 if thumb else 4
@@ -2792,7 +2854,6 @@ def main():
 
     # Emit sources_arm7.cmake splitting COLD_A + HOT + COLD_B so HOT & rc_arm7_rt.S sit dead-center
     # inside the ±32 MB ARM branch reach of the entire binary (zero linker veneers!).
-    hot_secs = {0, 1, 2, 3, 4, 12, 14, 27, 29, 60, 121}
     hot_file_idxs = set()
     for si in hot_secs:
         hot_file_idxs |= sec_files.get(si, set())

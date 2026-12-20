@@ -31,6 +31,24 @@ static const PkNdsFieldGame PLATINUM_US_REV1 = {
     1,
 };
 
+// EU Platinum field profiles (callSet=0; BSS shifted by exact main-size delta vs CPUE Rev 1).
+static const PkNdsFieldGame PLATINUM_DE = {
+    "Platinum (Germany)", 0x021C07DC + 416, 0x020EA358 + 164, 0x00, 0x10, 0x3C, 0x68, 0x1C,
+    0x14, 0x920, 0x920 + 0xCC, 0x1C, 0, 0, 0, 0, 0,
+};
+static const PkNdsFieldGame PLATINUM_FR = {
+    "Platinum (France)", 0x021C07DC + 480, 0x020EA358 + 164, 0x00, 0x10, 0x3C, 0x68, 0x1C,
+    0x14, 0x920, 0x920 + 0xCC, 0x1C, 0, 0, 0, 0, 0,
+};
+static const PkNdsFieldGame PLATINUM_ES = {
+    "Platinum (Spain)", 0x021C07DC + 512, 0x020EA358 + 164, 0x00, 0x10, 0x3C, 0x68, 0x1C,
+    0x14, 0x920, 0x920 + 0xCC, 0x1C, 0, 0, 0, 0, 0,
+};
+static const PkNdsFieldGame PLATINUM_IT = {
+    "Platinum (Italy)", 0x021C07DC + 352, 0x020EA358 + 164, 0x00, 0x10, 0x3C, 0x68, 0x1C,
+    0x14, 0x920, 0x920 + 0xCC, 0x1C, 0, 0, 0, 0, 0,
+};
+
 // HeartGold / SoulSilver (USA): pret/pokeheartgold's .xMAP (the same in both games' builds, compared) and field_system.h, checked on
 // the player's saves headless. FieldSystem: processManager 0, taskman 0x10, mapEvents 0x14 (MapEvents' wildEncounters at
 // 0x920: u8 walking rate, then u8 surfing), location 0x20, playerAvatar 0x40 (PlayerAvatar.state at 0x18), runningFieldMap
@@ -155,6 +173,10 @@ enum { AVATAR_WALKING = 0, AVATAR_CYCLING = 1, AVATAR_SURFING = 2 };
 const PkNdsFieldGame* pk_nds_field_game(const char code[4], int revision)
 {
     if (memcmp(code, "CPUE", 4) == 0 && revision == 1) return &PLATINUM_US_REV1;
+    if (memcmp(code, "CPUD", 4) == 0) return &PLATINUM_DE;
+    if (memcmp(code, "CPUF", 4) == 0) return &PLATINUM_FR;
+    if (memcmp(code, "CPUS", 4) == 0) return &PLATINUM_ES;
+    if (memcmp(code, "CPUI", 4) == 0) return &PLATINUM_IT;
     if ((memcmp(code, "IPKE", 4) == 0 || memcmp(code, "IPGE", 4) == 0) && (revision == 0 || revision == 10)) return &HEARTGOLD_US;
     if (memcmp(code, "IPKS", 4) == 0 && (revision == 0 || revision == 10)) return &HEARTGOLD_ES;
     if (memcmp(code, "IPGS", 4) == 0 && (revision == 0 || revision == 10)) return &SOULSILVER_ES;

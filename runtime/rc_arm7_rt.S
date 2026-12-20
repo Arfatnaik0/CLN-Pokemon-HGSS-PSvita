@@ -165,19 +165,16 @@
 // Same stop/unmasked-IRQ guard, but exits cleanly to RecompRun at \addr via rc_asm_exit_at
 // instead of falling back to slow guest loops (which thrash rc_asm_try_loop when IRQ_GXFIFO
 // is pending with CPSR.I == 0!). Clobbers r11, r12.
-#ifndef VITA_MAIN_SHIFT
-#define VITA_MAIN_SHIFT 0
-#endif
-#ifndef VITA_FIELD_SHIFT
-#define VITA_FIELD_SHIFT 0
-#endif
-#ifndef VITA_BSS_SHIFT
-#define VITA_BSS_SHIFT VITA_FIELD_SHIFT
-#endif
+#include "rc_game_addrs.h"
 
     .macro asm_mov_main_pc reg, addr
     movw    \reg, #((\addr + (VITA_MAIN_SHIFT)) & 0xFFFF)
     movt    \reg, #(((\addr + (VITA_MAIN_SHIFT)) >> 16) & 0xFFFF)
+    .endm
+
+    .macro asm_mov_early_pc reg, addr
+    movw    \reg, #((\addr + (VITA_EARLY_SHIFT)) & 0xFFFF)
+    movt    \reg, #(((\addr + (VITA_EARLY_SHIFT)) >> 16) & 0xFFFF)
     .endm
 
     .macro asm_mov_bss reg, addr
@@ -330,19 +327,19 @@ rc_asm_exit_slice:
     .align 2
 rc_asm_indirect:
     mrs     lr, cpsr
+    ldr     r11, [r9, #OFF_STOP]    @ hoist OFF_STOP load ahead of ALU/branch to hide 3-cycle load-use stall
     str     lr, [sp]
     tst     r12, #1
     biceq   r12, r12, #3
     cmp     r8, #0
     ble     .L_ind_exit_at
-    ldr     r11, [r9, #OFF_STOP]
     cmp     r11, #0
     bne     .L_ind_check_stop
 
 .L_ind_lookup:
     eor     r11, r12, r12, lsr #12
-    ubfx    r11, r11, #1, #12
     movw    lr, #:lower16:rc_asm_fast_cache
+    ubfx    r11, r11, #1, #12
     movt    lr, #:upper16:rc_asm_fast_cache
     add     lr, lr, r11, lsl #5
     ldr     r11, [lr, #0]
@@ -361,11 +358,12 @@ rc_asm_indirect:
     bne     .L_ind_miss
     add     lr, lr, #24
 .L_ind_hit:
-    @ Cache hit! Update CPSR.T (bit 5) only when mode changed, hoist target load, restore APSR, branch!
+    @ Cache hit! Dual-issue CPSR & target loads before ALU to eliminate Cortex-A9 load-use stalls!
     ldr     r11, [r9, #OFF_CPSR]
+    ldr     lr, [lr, #4]
     eor     r12, r11, r12, lsl #5
     tst     r12, #0x20
-    ldr     r12, [lr, #4]
+    mov     r12, lr
     eorne   r11, r11, #0x20
     strne   r11, [r9, #OFF_CPSR]
     ldr     lr, [sp]
@@ -408,18 +406,18 @@ rc_asm_indirect:
     .global rc_asm_indirect_nof
     .align 2
 rc_asm_indirect_nof:
+    ldr     r11, [r9, #OFF_STOP]    @ hoist OFF_STOP load ahead of ALU/branch to hide 3-cycle load-use stall
     tst     r12, #1
     biceq   r12, r12, #3
     cmp     r8, #0
     ble     rc_asm_exit_at
-    ldr     r11, [r9, #OFF_STOP]
     cmp     r11, #0
     bne     .L_ind_nof_check_stop
 
 .L_ind_nof_lookup:
     eor     r11, r12, r12, lsr #12
-    ubfx    r11, r11, #1, #12
     movw    lr, #:lower16:rc_asm_fast_cache
+    ubfx    r11, r11, #1, #12
     movt    lr, #:upper16:rc_asm_fast_cache
     add     lr, lr, r11, lsl #5
     ldr     r11, [lr, #0]
@@ -439,8 +437,8 @@ rc_asm_indirect_nof:
     add     lr, lr, #24
 .L_ind_nof_hit:
     ldr     r11, [r9, #OFF_CPSR]
+    ldr     lr, [lr, #4]            @ dual-issue target load right after CPSR load to hide both load-use stalls
     eor     r12, r11, r12, lsl #5
-    ldr     lr, [lr, #4]            @ hoist host_pc load before CPSR.T branch to hide 3-cycle load-use stall
     tst     r12, #0x20
     eorne   r11, r11, #0x20
     strne   r11, [r9, #OFF_CPSR]
@@ -490,7 +488,7 @@ rc_asm_hle_OS_DisableInterrupts:
 rc_asm_hle_OS_EnableInterrupts:
     cmp     r8, #10
     bxle    lr
-    asm_hle_check_stop_exit 0x020D3A24
+    asm_hle_check_stop_exit RC_ADDR_OS_ENABLE_IRQ
     ldr     r11, [r9, #OFF_CPSR]
     and     r12, r11, #0x1F
     cmp     r12, #0x10
@@ -510,7 +508,7 @@ rc_asm_hle_OS_EnableInterrupts:
 rc_asm_hle_OS_RestoreInterrupts:
     cmp     r8, #12
     bxle    lr
-    asm_hle_check_stop_exit 0x020D3A4C
+    asm_hle_check_stop_exit RC_ADDR_OS_RESTORE_IRQ
     bics    r12, r0, #0x80
     bxne    lr
     ldr     r11, [r9, #OFF_CPSR]
@@ -552,7 +550,7 @@ rc_asm_hle_OS_DisableInterrupts_IrqAndFiq:
 rc_asm_hle_OS_RestoreInterrupts_IrqAndFiq:
     cmp     r8, #12
     bxle    lr
-    asm_hle_check_stop_exit 0x020D3A78
+    asm_hle_check_stop_exit RC_ADDR_OS_RESTORE_IRQ_FIQ
     bics    r12, r0, #0xC0
     bxne    lr
     ldr     r11, [r9, #OFF_CPSR]
@@ -806,10 +804,10 @@ rc_asm_hle_ulmod:
     b       rc_asm_indirect_nof
     .endm
 
-    asm_hle_mi_copy rc_asm_hle_MI_Copy32B, 32, 24, 0x020D490C
-    asm_hle_mi_copy rc_asm_hle_MI_Copy36B, 36, 26, 0x020D4928
-    asm_hle_mi_copy rc_asm_hle_MI_Copy48B, 48, 32, 0x020D4944
-    asm_hle_mi_copy rc_asm_hle_MI_Copy64B, 64, 40, 0x020D4968
+    asm_hle_mi_copy rc_asm_hle_MI_Copy32B, 32, 24, RC_ADDR_MI_COPY32B
+    asm_hle_mi_copy rc_asm_hle_MI_Copy36B, 36, 26, RC_ADDR_MI_COPY36B
+    asm_hle_mi_copy rc_asm_hle_MI_Copy48B, 48, 32, RC_ADDR_MI_COPY48B
+    asm_hle_mi_copy rc_asm_hle_MI_Copy64B, 64, 40, RC_ADDR_MI_COPY64B
 
 // ============================================================================
 // Pure-ASM NEON/GPU HLEs with exact partial-slice progress for MI_CpuFill16,
@@ -905,7 +903,7 @@ rc_asm_hle_ulmod:
     .global rc_asm_hle_MI_CpuFill16
     .align 2
 rc_asm_hle_MI_CpuFill16:
-    asm_hle_check_stop_exit 0x020D4790
+    asm_hle_check_stop_exit RC_ADDR_MI_CPU_FILL16
     cmp     r2, #0
     bxlt    lr
     beq     .L_f16_zero
@@ -916,7 +914,7 @@ rc_asm_hle_MI_CpuFill16:
     bxne    lr
     cmp     r8, #1
     bge     1f
-    asm_mov_main_pc r12, 0x020D4790
+    asm_mov_main_pc r12, RC_ADDR_MI_CPU_FILL16
     b       rc_asm_exit_at
 1:  push    {r4-r7, r11, lr}        @ 24B, 8B aligned
     mov     r5, #0                  @ cur_off = 0
@@ -941,7 +939,7 @@ rc_asm_hle_MI_CpuFill16_Loop:
     bxne    lr
     cmp     r8, #1
     bge     1f
-    asm_mov_main_pc r12, 0x020D4794
+    asm_mov_main_pc r12, RC_ADDR_MI_CPU_FILL16_LOOP
     b       rc_asm_exit_at
 1:  push    {r4-r7, r11, lr}        @ 24B, 8B aligned
     mov     r5, r3                  @ cur_off = r3
@@ -1022,7 +1020,7 @@ rc_asm_hle_MI_CpuFill16_Loop:
     b       rc_asm_indirect_nof
 .L_f16_partial_exit:
     pop     {r4-r7, r11, lr}
-    asm_mov_main_pc r12, 0x020D4794
+    asm_mov_main_pc r12, RC_ADDR_MI_CPU_FILL16_LOOP
     b       rc_asm_exit_at
 .L_f16_fail_pop2:
     add     sp, sp, #8
@@ -1046,7 +1044,7 @@ rc_asm_hle_MI_CpuFill16_Loop:
     .global rc_asm_hle_MI_CpuCopy16
     .align 2
 rc_asm_hle_MI_CpuCopy16:
-    asm_hle_check_stop_exit 0x020D47B8
+    asm_hle_check_stop_exit RC_ADDR_MI_CPU_COPY16
     cmp     r2, #0
     bxlt    lr
     beq     .L_c16_zero
@@ -1064,7 +1062,7 @@ rc_asm_hle_MI_CpuCopy16:
     bxlo    lr
     cmp     r8, #1
     bge     1f
-    asm_mov_main_pc r12, 0x020D47B8
+    asm_mov_main_pc r12, RC_ADDR_MI_CPU_COPY16
     b       rc_asm_exit_at
 1:  push    {r4-r7, r11, lr}        @ 24B, 8B aligned
     mov     r5, #0                  @ cur_off = 0
@@ -1097,7 +1095,7 @@ rc_asm_hle_MI_CpuCopy16_Loop:
     bxlo    lr
     cmp     r8, #1
     bge     1f
-    asm_mov_main_pc r12, 0x020D47BC
+    asm_mov_main_pc r12, RC_ADDR_MI_CPU_COPY16_LOOP
     b       rc_asm_exit_at
 1:  push    {r4-r7, r11, lr}        @ 24B, 8B aligned
     ldr     r5, [r9, #OFF_R12]      @ cur_off
@@ -1191,7 +1189,7 @@ rc_asm_hle_MI_CpuCopy16_Loop:
     b       rc_asm_indirect_nof
 .L_c16_partial_exit:
     pop     {r4-r7, r11, lr}
-    asm_mov_main_pc r12, 0x020D47BC
+    asm_mov_main_pc r12, RC_ADDR_MI_CPU_COPY16_LOOP
     b       rc_asm_exit_at
 .L_c16_fail_pop4:
     add     sp, sp, #16
@@ -1217,7 +1215,7 @@ rc_asm_hle_MI_CpuCopy16_Loop:
     .global rc_asm_hle_MI_CpuFill32
     .align 2
 rc_asm_hle_MI_CpuFill32:
-    asm_hle_check_stop_exit 0x020D47EC
+    asm_hle_check_stop_exit RC_ADDR_MI_CPU_FILL32
     cmp     r2, #0
     bxlt    lr
     beq     .L_f32_zero
@@ -1228,7 +1226,7 @@ rc_asm_hle_MI_CpuFill32:
     bxne    lr
     cmp     r8, #1
     bge     1f
-    asm_mov_main_pc r12, 0x020D47EC
+    asm_mov_main_pc r12, RC_ADDR_MI_CPU_FILL32
     b       rc_asm_exit_at
 1:  push    {r4-r7, r11, lr}        @ 24B, 8B aligned
     add     r5, r1, r2              @ end_dst
@@ -1251,7 +1249,7 @@ rc_asm_hle_MI_CpuFill32_Loop:
     bxne    lr
     cmp     r8, #1
     bge     1f
-    asm_mov_main_pc r12, 0x020D47F0
+    asm_mov_main_pc r12, RC_ADDR_MI_CPU_FILL32_LOOP
     b       rc_asm_exit_at
 1:  push    {r4-r7, r11, lr}        @ 24B, 8B aligned
     ldr     r5, [r9, #OFF_R12]      @ end_dst
@@ -1329,7 +1327,7 @@ rc_asm_hle_MI_CpuFill32_Loop:
     b       rc_asm_indirect_nof
 .L_f32_partial_exit:
     pop     {r4-r7, r11, lr}
-    asm_mov_main_pc r12, 0x020D47F0
+    asm_mov_main_pc r12, RC_ADDR_MI_CPU_FILL32_LOOP
     b       rc_asm_exit_at
 .L_f32_fail_pop2:
     add     sp, sp, #8
@@ -1353,7 +1351,7 @@ rc_asm_hle_MI_CpuFill32_Loop:
     .global rc_asm_hle_MI_CpuCopy32
     .align 2
 rc_asm_hle_MI_CpuCopy32:
-    asm_hle_check_stop_exit 0x020D4808
+    asm_hle_check_stop_exit RC_ADDR_MI_CPU_COPY32
     cmp     r2, #0
     bxlt    lr
     beq     .L_c32_zero
@@ -1371,7 +1369,7 @@ rc_asm_hle_MI_CpuCopy32:
     bxlo    lr
     cmp     r8, #1
     bge     1f
-    asm_mov_main_pc r12, 0x020D4808
+    asm_mov_main_pc r12, RC_ADDR_MI_CPU_COPY32
     b       rc_asm_exit_at
 1:  push    {r4-r7, r11, lr}        @ 24B, 8B aligned
     add     r4, r1, r2              @ end_dst
@@ -1401,7 +1399,7 @@ rc_asm_hle_MI_CpuCopy32_Loop:
     bxlo    lr
     cmp     r8, #1
     bge     1f
-    asm_mov_main_pc r12, 0x020D480C
+    asm_mov_main_pc r12, RC_ADDR_MI_CPU_COPY32_LOOP
     b       rc_asm_exit_at
 1:  push    {r4-r7, r11, lr}        @ 24B, 8B aligned
     ldr     r4, [r9, #OFF_R12]      @ end_dst
@@ -1489,7 +1487,7 @@ rc_asm_hle_MI_CpuCopy32_Loop:
     b       rc_asm_indirect_nof
 .L_c32_partial_exit:
     pop     {r4-r7, r11, lr}
-    asm_mov_main_pc r12, 0x020D480C
+    asm_mov_main_pc r12, RC_ADDR_MI_CPU_COPY32_LOOP
     b       rc_asm_exit_at
 .L_c32_fail_pop4:
     add     sp, sp, #16
@@ -1518,7 +1516,7 @@ rc_asm_hle_MI_CpuCopy32_Loop:
     .global rc_asm_hle_MI_Send32
     .align 2
 rc_asm_hle_MI_Send32:
-    asm_hle_check_stop_exit 0x020D4830
+    asm_hle_check_stop_exit RC_ADDR_MI_SEND32
     movw    r12, #0x0400
     movt    r12, #0x0400
     cmp     r1, r12
@@ -1573,7 +1571,7 @@ rc_asm_hle_MI_Send32:
     @ Yield cleanly at entry if RcLeft <= 0 (eliminates 0x020D4834 loop trap!)
     cmp     r8, #1
     bge     1f
-    asm_mov_main_pc r12, 0x020D4830
+    asm_mov_main_pc r12, RC_ADDR_MI_SEND32
     b       rc_asm_exit_at
 1:  push    {r4-r7, r12, lr}        @ [sp,#16]=cost, [sp,#20]=fallback_lr (24B, 8B aligned)
     bl      .L_hle_resolve_src
@@ -1602,7 +1600,7 @@ rc_asm_hle_MI_Send32:
     sub     r7, r7, r6, lsl #1      @ k * 14
     sub     r8, r8, r7              @ RcLeft <= 0
     pop     {r4-r7, r12, lr}
-    asm_mov_main_pc r12, 0x020D4830            @ resume cleanly at MI_Send32 entry next slice
+    asm_mov_main_pc r12, RC_ADDR_MI_SEND32            @ resume cleanly at MI_Send32 entry next slice
     b       rc_asm_exit_at
 .L_s32_fail:
     pop     {r4-r7, r12, pc}
@@ -1618,14 +1616,14 @@ rc_asm_hle_MI_Send32:
     .global rc_asm_hle_MI_CpuFill8
     .align 2
 rc_asm_hle_MI_CpuFill8:
-    asm_hle_check_stop_exit 0x020D4994
+    asm_hle_check_stop_exit RC_ADDR_MI_CPU_FILL8
     cmp     r2, #0
     bxeq    lr
     cmp     r2, #0x40000
     bxhi    lr
     cmp     r8, #1
     bge     1f
-    asm_mov_main_pc r12, 0x020D4994
+    asm_mov_main_pc r12, RC_ADDR_MI_CPU_FILL8
     b       rc_asm_exit_at
 1:  lsr     r11, r2, #2
     rsb     r12, r11, r11, lsl #3   @ (size >> 2) * 7
@@ -1718,7 +1716,7 @@ rc_asm_hle_MI_CpuFill8:
     add     r0, r0, r6
     sub     r2, r2, r6
     pop     {r4-r7, r11, lr}
-    asm_mov_main_pc r12, 0x020D4994
+    asm_mov_main_pc r12, RC_ADDR_MI_CPU_FILL8
     b       rc_asm_exit_at
 .L_f8_fail_pop2:
     add     sp, sp, #8
@@ -1727,7 +1725,7 @@ rc_asm_hle_MI_CpuFill8:
     .global rc_asm_hle_MI_CpuCopy8
     .align 2
 rc_asm_hle_MI_CpuCopy8:
-    asm_hle_check_stop_exit 0x020D4A50
+    asm_hle_check_stop_exit RC_ADDR_MI_CPU_COPY8
     cmp     r2, #0
     bxeq    lr
     cmp     r2, #0x40000
@@ -1740,7 +1738,7 @@ rc_asm_hle_MI_CpuCopy8:
     bxlo    lr
     cmp     r8, #1
     bge     1f
-    asm_mov_main_pc r12, 0x020D4A50
+    asm_mov_main_pc r12, RC_ADDR_MI_CPU_COPY8
     b       rc_asm_exit_at
 1:  lsr     r11, r2, #2
     add     r12, r11, r11, lsl #2   @ (size >> 2) * 5
@@ -1835,7 +1833,7 @@ rc_asm_hle_MI_CpuCopy8:
 .L_c8_partial_exit:
     sub     r2, r2, r6
     pop     {r4-r7, r11, lr}
-    asm_mov_main_pc r12, 0x020D4A50
+    asm_mov_main_pc r12, RC_ADDR_MI_CPU_COPY8
     b       rc_asm_exit_at
 .L_c8_fail_pop2:
     add     sp, sp, #8
@@ -1844,8 +1842,8 @@ rc_asm_hle_MI_CpuCopy8:
     .global rc_asm_hle_NNS_G3dGeBufferData_N
     .align 2
 rc_asm_hle_NNS_G3dGeBufferData_N:
-    asm_hle_check_stop_exit 0x020C2528
-    asm_mov_bss r11, 0x001DD404
+    asm_hle_check_stop_exit RC_ADDR_NNS_G3D_BUF
+    asm_mov_bss r11, RC_BSS_G3D_STATE_OFF
     add     r11, r10, r11           @ MainRAM + 0x1DD404 + VITA_BSS_SHIFT (NNS_G3dGeBuffer globals)
     ldr     r12, [r11, #0]          @ bufPtr
     ldr     r11, [r11, #4]          @ flag
@@ -2160,9 +2158,9 @@ rc_asm_hle_OS_IrqHandler:
     movw    r11, #0x0210
     movt    r11, #0x0400
     str     r11, [r9, #OFF_R12]     @ R[12] = 0x04000210
-    movw    r11, #0x8058
-    movt    r11, #0x01FF
-    str     r11, [r9, #OFF_R14]     @ R[14] = 0x01FF8058
+    movw    r11, #(RC_ADDR_OS_IRQ_THREAD_SWITCH & 0xFFFF)
+    movt    r11, #((RC_ADDR_OS_IRQ_THREAD_SWITCH >> 16) & 0xFFFF)
+    str     r11, [r9, #OFF_R14]     @ R[14] = OS_IrqHandler_ThreadSwitch
     sub     r8, r8, #28
     mov     r12, r0                 @ target = handler (ARM or Thumb)
     b       rc_asm_indirect_nof
@@ -2181,7 +2179,7 @@ rc_asm_hle_OS_IrqHandler_ThreadSwitch:
     cmp     r11, #0
     bne     .L_irqts_fb
     @ Check *(u16*)(MainRAM + 0x1E16A0 + VITA_BSS_SHIFT) == 0 (no pending reschedule)
-    asm_mov_bss r11, 0x001E16A0
+    asm_mov_bss r11, RC_BSS_NEED_RESCHED_OFF
     ldrh    r11, [r10, r11]
     cmp     r11, #0
     bne     .L_irqts_fb
@@ -2199,7 +2197,7 @@ rc_asm_hle_OS_IrqHandler_ThreadSwitch:
     mov     r1, #0
     mov     r2, #1
     mov     r3, #0
-    asm_mov_bss r11, 0x021E16A0
+    asm_mov_bss r11, RC_BSS_NEED_RESCHED_ADDR
     str     r11, [r9, #OFF_R12]
     sub     r8, r8, #16
     cmp     r12, r12                @ NZCV = 0x60000000 (SetCPSR_CMP_Eq, 1 cycle!)
@@ -2217,7 +2215,7 @@ rc_asm_hle_OS_IrqHandler_ThreadSwitch:
     .global rc_asm_hle_OS_WakeupThread
     .align 2
 rc_asm_hle_OS_WakeupThread:
-    asm_hle_check_stop_exit 0x020D1ECC
+    asm_hle_check_stop_exit RC_ADDR_OS_WAKEUP_THREAD
     cmp     r8, #36
     bxle    lr
     tst     r0, #3
@@ -2259,7 +2257,7 @@ rc_asm_hle_OS_WakeupThread:
     .global rc_asm_hle_MI_CpuFillFast
     .align 2
 rc_asm_hle_MI_CpuFillFast:
-    asm_hle_check_stop_exit 0x020D4858
+    asm_hle_check_stop_exit RC_ADDR_MI_CPU_FILL_FAST
     cmp     r2, #0
     bxeq    lr
     cmp     r2, #0x40000
@@ -2269,7 +2267,7 @@ rc_asm_hle_MI_CpuFillFast:
     bxne    lr
     cmp     r8, #1
     bge     1f
-    asm_mov_main_pc r12, 0x020D4858
+    asm_mov_main_pc r12, RC_ADDR_MI_CPU_FILL_FAST
     b       rc_asm_exit_at
 1:  lsr     r11, r2, #2             @ words = size >> 2
     bic     r12, r11, #7
@@ -2352,7 +2350,7 @@ rc_asm_hle_MI_CpuFillFast:
     add     r1, r1, r6
     sub     r2, r2, r6
     pop     {r4-r7, r11, lr}
-    asm_mov_main_pc r12, 0x020D4858
+    asm_mov_main_pc r12, RC_ADDR_MI_CPU_FILL_FAST
     b       rc_asm_exit_at
 .L_ffast_fail_pop2:
     add     sp, sp, #8
@@ -2361,7 +2359,7 @@ rc_asm_hle_MI_CpuFillFast:
     .global rc_asm_hle_MI_CpuCopyFast
     .align 2
 rc_asm_hle_MI_CpuCopyFast:
-    asm_hle_check_stop_exit 0x020D48B4
+    asm_hle_check_stop_exit RC_ADDR_MI_CPU_COPY_FAST
     cmp     r2, #0
     bxeq    lr
     cmp     r2, #0x40000
@@ -2378,7 +2376,7 @@ rc_asm_hle_MI_CpuCopyFast:
     bxlo    lr
     cmp     r8, #1
     bge     1f
-    asm_mov_main_pc r12, 0x020D48B4
+    asm_mov_main_pc r12, RC_ADDR_MI_CPU_COPY_FAST
     b       rc_asm_exit_at
 1:  lsr     r11, r2, #2             @ words = size >> 2
     lsr     r12, r11, #3            @ words >> 3
@@ -2481,7 +2479,7 @@ rc_asm_hle_MI_CpuCopyFast:
     add     r1, r1, r6
     sub     r2, r2, r6
     pop     {r4-r7, r11, lr}
-    asm_mov_main_pc r12, 0x020D48B4
+    asm_mov_main_pc r12, RC_ADDR_MI_CPU_COPY_FAST
     b       rc_asm_exit_at
 .L_cfast_gpu:
     lsr     r12, r1, #24
@@ -2528,7 +2526,7 @@ rc_asm_hle_MI_CpuCopyFast:
     add     r1, r1, r6
     sub     r2, r2, r6
     pop     {r4-r7, r11, lr}
-    asm_mov_main_pc r12, 0x020D48B4
+    asm_mov_main_pc r12, RC_ADDR_MI_CPU_COPY_FAST
     b       rc_asm_exit_at
 .L_cfast_fail_pop2:
     add     sp, sp, #8
@@ -2553,8 +2551,7 @@ rc_asm_hle_CalcMonChecksum:
     bxhi    lr
     cmp     r8, #1
     bge     1f
-    movw    r12, #0xFF29
-    movt    r12, #0x0201
+    asm_mov_early_pc r12, (RC_ADDR_CALC_MON_CHECKSUM | 1)
     b       rc_asm_exit_at
 1:  add     r12, r1, r1, lsl #3     @ len * 9
     add     r12, r12, #18           @ cost = len * 9 + 18
@@ -2624,8 +2621,7 @@ rc_asm_hle_CryptMonData:
     bxhi    lr
     cmp     r8, #1
     bge     1f
-    movw    r12, #0xFF45
-    movt    r12, #0x0201
+    asm_mov_early_pc r12, (RC_ADDR_CRYPT_MON_DATA | 1)
     b       rc_asm_exit_at
 1:  push    {r4-r7, r11, lr}        @ 24B, 8B aligned
     add     r12, r11, r11, lsl #2   @ count * 5
@@ -2675,9 +2671,8 @@ rc_asm_hle_CryptMonData:
     mov     r0, lr                  @ last xored halfword (0..0xFFFF)
     mov     r1, r12                 @ last old halfword
     ldr     r3, [r9, #OFF_R14]      @ exact exit R3 = caller LR (bx r3)
-    movw    r11, #0xFF59
-    movt    r11, #0x0201
-    str     r11, [r9, #OFF_R14]     @ exact R14 left by bl 0x0201FF78
+    asm_mov_early_pc r11, RC_ADDR_CRYPT_MON_BL_RET
+    str     r11, [r9, #OFF_R14]     @ exact R14 left by bl LCRNG_Next
     pop     {r4-r7, r11, lr}
     mov     r12, r3
     b       rc_asm_indirect_nof
@@ -2686,8 +2681,7 @@ rc_asm_hle_CryptMonData:
     sub     r1, r1, r4, lsl #1      @ remaining byte count
     mov     r2, r11                 @ updated seed
     pop     {r4-r7, r11, lr}
-    movw    r12, #0xFF45
-    movt    r12, #0x0201            @ resume at CryptMonData entry (Thumb)
+    asm_mov_early_pc r12, (RC_ADDR_CRYPT_MON_DATA | 1)            @ resume at CryptMonData entry (Thumb)
     b       rc_asm_exit_at
 .L_cmd_fail_pop4:
     add     sp, sp, #16
@@ -2787,12 +2781,12 @@ rc_asm_hle_NNS_G2dMtxConcat32:
     .global rc_asm_hle_OS_SetIrqFunction
     .align 2
 rc_asm_hle_OS_SetIrqFunction:
-    asm_hle_check_stop_exit 0x020D1004
+    asm_hle_check_stop_exit RC_ADDR_OS_SET_IRQ_FUNC
     cmp     r8, #130
     bxle    lr
     movw    r12, #:lower16:rc_ram_page_active
     movt    r12, #:upper16:rc_ram_page_active
-    ldrb    r11, [r12, #((0x001E1618 + (VITA_BSS_SHIFT)) >> 12)]
+    ldrb    r11, [r12, #((RC_BSS_IRQ_CB_INFO_OFF + (VITA_BSS_SHIFT)) >> 12)]
     cmp     r11, #0
     bxne    lr
     push    {r4-r7, r11, lr}        @ 24B, 8B aligned
@@ -2801,7 +2795,7 @@ rc_asm_hle_OS_SetIrqFunction:
     and     r4, r0, r4              @ mask & 0x3FFFFF
     add     r5, r9, #0x8100
     ldr     r5, [r5, #0x24]         @ DTCM ptr (0x027E0000)
-    asm_mov_bss r6, 0x001E1618
+    asm_mov_bss r6, RC_BSS_IRQ_CB_INFO_OFF
     add     r6, r10, r6             @ MainRAM + 0x1E1618 + VITA_BSS_SHIFT (OSi_IrqCallbackInfo)
     mov     r2, #1
     mov     r3, #0
@@ -2839,7 +2833,7 @@ rc_asm_hle_OS_SetIrqFunction:
     .global rc_asm_hle_OS_GetIrqFunction
     .align 2
 rc_asm_hle_OS_GetIrqFunction:
-    asm_hle_check_stop_exit 0x020D108C
+    asm_hle_check_stop_exit RC_ADDR_OS_GET_IRQ_FUNC
     cmp     r8, #80
     bxle    lr
     movw    r11, #0xFFFF
@@ -2857,7 +2851,7 @@ rc_asm_hle_OS_GetIrqFunction:
     add     r11, r12, #1            @ bits 3..6 -> idx = bit + 1
 .L_gif_cb:
     add     r11, r11, r11, lsl #1   @ idx * 3
-    asm_mov_bss r12, 0x001E1618
+    asm_mov_bss r12, RC_BSS_IRQ_CB_INFO_OFF
     add     r12, r10, r12
     ldr     r0, [r12, r11, lsl #2]
     sub     r8, r8, #40
@@ -2892,7 +2886,7 @@ rc_asm_hle_GXi_DmaCopy32Async_ISR:
     ldr     r11, [r11]
     tst     r11, #1
     bxeq    lr
-    asm_mov_bss r11, 0x001E1A20
+    asm_mov_bss r11, RC_BSS_GX_ASYNC_OFF
     add     r11, r10, r11           @ MainRAM + 0x1E1A20 + VITA_BSS_SHIFT (GXi_DmaCopy32Async state)
     ldr     r12, [r11, #12]         @ rem
     cmp     r12, #472
@@ -2975,7 +2969,7 @@ rc_asm_hle_MI_SendGXCommandAsync:
     orr     r11, r1, r2
     tst     r11, #3
     bxne    lr
-    asm_mov_bss r11, 0x001E1A20
+    asm_mov_bss r11, RC_BSS_GX_ASYNC_OFF
     ldr     r12, [r10, r11]         @ g[0] = GXi_DmaCopy32Async busy flag
     cmp     r12, #0
     bxne    lr
@@ -3173,7 +3167,7 @@ rc_asm_hle_OS_SaveContext:
     asm_spill_state
     mov     r1, r0                  @ ctxAddr
     mov     r0, r9                  @ cpu
-    asm_mov_main_pc r2, 0x020D2320  @ resumePc = 0x020D2320 + VITA_MAIN_SHIFT
+    asm_mov_main_pc r2, RC_ADDR_OS_SAVE_CTX_RESUME  @ resumePc = OS_SaveContext+0x48 + VITA_MAIN_SHIFT
     blx     rc_hle_c_os_save_context
     cmp     r0, #0
     beq     .L_osc_fail_reload
@@ -3592,7 +3586,7 @@ rc_asm_field_empty_hblank:
     cmp     r11, #0x003E0000
     bhs     .L_hblank_fallback
     add     r12, r10, r12
-    asm_mov_field_pc lr, 0x021FB5B1
+    asm_mov_field_pc lr, RC_ADDR_FIELD_HBLANK_DUMMY
     ldr     r11, [r12, #12]
     cmp     r11, lr
     ldreq   r11, [r12, #24]
@@ -3619,7 +3613,7 @@ rc_asm_field_empty_hblank:
     stmia   r11!, {r4-r6}
     ldr     r12, [r9, #OFF_R14]
     str     r12, [r11]
-    asm_mov_field_pc lr, 0x021FB5A5
+    asm_mov_field_pc lr, RC_ADDR_FIELD_HBLANK_RET
     str     lr, [r9, #OFF_R14]
     sub     r8, r8, #53
     add     sp, sp, #8

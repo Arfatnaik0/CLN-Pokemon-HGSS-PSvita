@@ -117,12 +117,69 @@ public:
         return true;
     }
 
+    // Populate FuncWatch from static AOT recompiler focus probes (e.g. Platinum Track A AOT)
+    // so PtFuncs / pickSceneBw2 run at full native AOT speed with zero external .txt I/O or JIT hooks.
+    template <typename SymT>
+    bool LoadFromRecomp(const SymT* syms, unsigned count,
+                        int (*addProbe)(const char*, unsigned),
+                        unsigned (*probeLast)(int))
+    {
+        Funcs.clear();
+        Last.clear();
+        ByAddr.clear();
+        ByName.clear();
+        RecompProbes.clear();
+        RecompBacked = false;
+        ProbeLastFn = probeLast;
+        if (!syms || !count || !addProbe || !probeLast) return false;
+        for (unsigned i = 0; i < count; i++)
+        {
+            if (!syms[i].name || !syms[i].section || !syms[i].execAddr) continue;
+            Func fn;
+            fn.addr = syms[i].execAddr;
+            fn.thumb = true;
+            fn.check = false;
+            fn.pending = false;
+            fn.first = 0;
+            fn.module = syms[i].section;
+            fn.name = syms[i].name;
+            const int idx = (int)Funcs.size();
+            Funcs.push_back(fn);
+            ByAddr[fn.addr].push_back(idx);
+            ByName.emplace(fn.name, idx);
+            RecompProbes.push_back(addProbe(syms[i].section, syms[i].execAddr));
+        }
+        Last.assign(Funcs.size(), 0);
+        RecompBacked = !Funcs.empty();
+        fprintf(stderr, "[funcwatch] %lu functions from AOT recomp probes\n", (unsigned long)Funcs.size());
+        return RecompBacked;
+    }
+
+    void SyncFromRecomp(uint32_t rcFrame)
+    {
+        if (!RecompBacked || !ProbeLastFn) return;
+        Frame = rcFrame ? rcFrame : 1;
+        const size_t n = RecompProbes.size();
+        for (size_t i = 0; i < n; i++)
+        {
+            const int p = RecompProbes[i];
+            if (p >= 0) Last[i] = ProbeLastFn(p);
+        }
+    }
+
+    bool IsRecompBacked() const { return RecompBacked; }
+
     // Watches the functions named; with no names, every function in the table (for
     // --trace-funcs, which costs more). With the JIT only these become block boundaries, so it
     // keeps its optimisations elsewhere.
     void Attach(melonDS::NDS& nds, const std::vector<std::string>& names)
     {
         Nds = &nds;
+        if (RecompBacked)
+        {
+            fprintf(stderr, "[funcwatch] backed by %lu AOT recomp probes\n", (unsigned long)RecompProbes.size());
+            return;
+        }
         const std::vector<uint8_t>* bitmap = &Bitmap;
         if (!names.empty())
         {
@@ -149,7 +206,7 @@ public:
         melonDS::SsrWatch.User = this;
     }
 
-    void NextFrame() { Frame++; }
+    void NextFrame() { if (!RecompBacked) Frame++; }
     uint32_t CurrentFrame() const { return Frame; }
 
     int Find(const std::string& name) const
@@ -219,4 +276,7 @@ private:
     std::unordered_multimap<std::string, int> ByName;
     melonDS::NDS* Nds = nullptr;
     uint32_t Frame = 1;
+    bool RecompBacked = false;
+    std::vector<int> RecompProbes;
+    unsigned (*ProbeLastFn)(int) = nullptr;
 };

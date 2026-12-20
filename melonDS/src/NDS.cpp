@@ -1143,10 +1143,8 @@ u32 NDS::RunFrame()
 #else
                 constexpr bool sampleSlice = false;
 #endif
-#ifndef VITA_MAIN_SHIFT
-#define VITA_MAIN_SHIFT 0
-#endif
-                if (__builtin_expect((ARM9.R[15] - (u32)(0x020DD5E0 + VITA_MAIN_SHIFT)) <= 0x24u && ConsoleType == 0 && HLE7Enabled && !CPUStop, 0))
+#include "../../runtime/rc_game_addrs.h"
+                if (__builtin_expect((ARM9.R[15] - (u32)(RC_ADDR_CARD_READ_LOOP + 4 + VITA_MAIN_SHIFT)) <= 0x24u && ConsoleType == 0 && HLE7Enabled && !CPUStop, 0))
                     TryFastCardBurst();
 
                 u64 target = NextTarget();
@@ -3134,7 +3132,7 @@ void NDS::TryFastCardBurst() noexcept
     if (ARM9.R[14] >= 0x200u)
         return;
 
-    constexpr u32 kCardBase = (u32)(0x020DD5DC + VITA_MAIN_SHIFT);
+    constexpr u32 kCardBase = (u32)(RC_ADDR_CARD_READ_LOOP + VITA_MAIN_SHIFT);
     const u32 curPC0 = ARM9.R[15] - 4u;
     if (curPC0 != kCardBase)
     {

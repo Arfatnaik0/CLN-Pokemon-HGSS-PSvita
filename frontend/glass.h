@@ -14,31 +14,34 @@ namespace Glass
 // sqrt(x*x + y*y) for the per-pixel shapes: std::hypot guards against overflow these small numbers
 // never reach and is a slow library call on the Switch (the HUD took 38 ms a frame there).
 inline float Hyp(float x, float y) { return std::sqrt(x * x + y * y); }
+// Exact division by 255 for 0 <= x <= 65535 (avoids 40-cycle software __aeabi_idiv on Cortex-A9).
+inline int Div255(int x) noexcept { return (x + 1 + ((x + 1) >> 8)) >> 8; }
 // src (with its alpha, times cover/255) over dst; the result is opaque.
 inline uint32_t Over(uint32_t dst, uint32_t src, int cover = 255)
 {
-    const int a = (int)(src >> 24) * cover / 255;
+    const int a = cover == 255 ? (int)(src >> 24) : Div255((int)(src >> 24) * cover);
     const int da = (int)(dst >> 24);
     // (Two common cases answered at once, as below would: solid over anything, and anything
     // over nothing.)
     if (a >= 255) return src | 0xFF000000u;
     if (da == 0 && a > 0) return (uint32_t)a << 24 | (src & 0xFFFFFFu);
-    if (da == 255 || da == 0 && a == 0)
+    if (da == 255 || (da == 0 && a == 0))
     {
         // (Over a solid picture, as the menus' frosted game: the colour mixed, still solid.)
         if (a <= 0) return dst | 0xFF000000u;
         const int ia = 255 - a;
-        const int r = ((int)(src >> 16 & 255) * a + (int)(dst >> 16 & 255) * ia) / 255;
-        const int g = ((int)(src >> 8 & 255) * a + (int)(dst >> 8 & 255) * ia) / 255;
-        const int b = ((int)(src & 255) * a + (int)(dst & 255) * ia) / 255;
+        const int r = Div255((int)(src >> 16 & 255) * a + (int)(dst >> 16 & 255) * ia);
+        const int g = Div255((int)(src >> 8 & 255) * a + (int)(dst >> 8 & 255) * ia);
+        const int b = Div255((int)(src & 255) * a + (int)(dst & 255) * ia);
         return da == 0 ? 0 : 0xFF000000u | (uint32_t)r << 16 | (uint32_t)g << 8 | (uint32_t)b;
     }
     // (Over a see-through canvas, as the live companion's over the playing game: what is drawn
     // keeps its own transparency, so a shadow stays a soft shadow and not a black band.)
     if (a <= 0) return dst;
-    const int oa = a + da * (255 - a) / 255;
+    const int da_ia = Div255(da * (255 - a));
+    const int oa = a + da_ia;
     if (oa <= 0) return 0;
-    auto mix = [&](int sh) { return ((int)(src >> sh & 255) * a + (int)(dst >> sh & 255) * da * (255 - a) / 255) / oa; };
+    auto mix = [&](int sh) { return ((int)(src >> sh & 255) * a + (int)(dst >> sh & 255) * da_ia) / oa; };
     return (uint32_t)oa << 24 | (uint32_t)mix(16) << 16 | (uint32_t)mix(8) << 8 | (uint32_t)mix(0);
 }
 
@@ -351,10 +354,10 @@ inline void Shadow(Canvas& c, int x, int y, int w, int h, float r, float size, i
         {
             if (sides && px >= x && px < x + w) { px = x + w - 1; continue; }
             const float qx = std::fabs(px + 0.5f - cx) - (hx - r);
-            const float d = Hyp(std::max(qx, 0.0f), std::max(qy, 0.0f)) + std::min(std::max(qx, qy), 0.0f) - r;
+            const float d = (qx > 0.0f && qy > 0.0f) ? (Hyp(qx, qy) - r) : (std::max(qx, qy) - r);
             // (Not under the panel itself: its own outline, undisplaced.)
             const float qx0 = std::fabs(px + 0.5f - (x + hx)) - (hx - r), qy0 = std::fabs(py + 0.5f - (y + hy)) - (hy - r);
-            const float d0 = Hyp(std::max(qx0, 0.0f), std::max(qy0, 0.0f)) + std::min(std::max(qx0, qy0), 0.0f) - r;
+            const float d0 = (qx0 > 0.0f && qy0 > 0.0f) ? (Hyp(qx0, qy0) - r) : (std::max(qx0, qy0) - r);
             if (d0 <= 0.5f || d >= size) continue;
             const float t = 1.0f - std::max(0.0f, d) / size;
             row[px] = Over(row[px], (uint32_t)(alpha * t * t) << 24);
@@ -383,7 +386,7 @@ inline void Rim(Canvas& c, int x, int y, int w, int h, float r, float bw, int to
         {
             if (sides && px > x + band && px < x + w - band) { px = x + w - (int)band - 1; continue; }
             const float qx = std::fabs(px + 0.5f - cx) - (hx - r);
-            const float d = Hyp(std::max(qx, 0.0f), std::max(qy, 0.0f)) + std::min(std::max(qx, qy), 0.0f) - r;
+            const float d = (qx > 0.0f && qy > 0.0f) ? (Hyp(qx, qy) - r) : (std::max(qx, qy) - r);
             if (d > 0.5f || d < -band) continue;
             const float outer = std::clamp(bw * 0.5f + 0.5f - std::fabs(d + bw * 0.5f), 0.0f, 1.0f);
             const float inner = std::clamp(0.5f + 0.5f - std::fabs(d + bw * 2.6f), 0.0f, 1.0f);
@@ -405,31 +408,83 @@ inline void Opaque(Canvas& c)
 inline void Round(Canvas& c, int x, int y, int w, int h, float r, uint32_t fill, uint32_t border = 0, float bw = 1.0f)
 {
     if (w <= 0 || h <= 0) return;
+    const int fillA = (int)(fill >> 24);
+    const bool hasBorder = (border >> 24) != 0;
+    if (fillA == 0 && !hasBorder) return;
     Mark(c, x, y, x + w, y + h);
     const float hx = w * 0.5f, hy = h * 0.5f, cx = x + hx, cy = y + hy;
     r = std::min(r, std::min(hx, hy));
-    const bool hasBorder = (border >> 24) != 0;
     const float edgeZone = (hasBorder ? bw : 0.0f) + 1.0f;
-    for (int py = std::max(0, y); py < std::min(c.h, y + h); py++)
+    const int x0 = std::max(0, x), x1 = std::min(c.w, x + w);
+    const int y0 = std::max(0, y), y1 = std::min(c.h, y + h);
+    const int edgePad = (int)std::ceil(std::max(r, edgeZone)) + 1;
+    const int ix0 = std::max(x0, x + edgePad);
+    const int ix1 = std::min(x1, x + w - edgePad);
+    const int iy0 = std::max(y0, y + edgePad);
+    const int iy1 = std::min(y1, y + h - edgePad);
+    const int fillIA = 255 - fillA;
+    const int fillR = (int)((fill >> 16) & 255) * fillA;
+    const int fillG = (int)((fill >> 8) & 255) * fillA;
+    const int fillB = (int)(fill & 255) * fillA;
+    const uint32_t fillSolid = fill | 0xFF000000u;
+
+    for (int py = y0; py < y1; py++)
     {
         uint32_t* row = &c.px[(size_t)py * c.w];
         const float qy = std::fabs(py + 0.5f - cy) - (hy - r);
-        for (int px = std::max(0, x); px < std::min(c.w, x + w); px++)
+        const bool midY = (py >= iy0 && py < iy1);
+        for (int px = x0; px < x1; px++)
         {
+            if (midY && px == ix0 && ix1 > ix0)
+            {
+                // Flat interior span well away from corners and border: zero floats, zero sqrtf, zero divides.
+                if (fillA == 0)
+                {
+                    px = ix1 - 1;
+                    continue;
+                }
+                if (fillA >= 255)
+                {
+                    std::fill(row + ix0, row + ix1, fillSolid);
+                }
+                else
+                {
+                    for (int sx = ix0; sx < ix1; sx++)
+                    {
+                        const uint32_t dst = row[sx];
+                        if ((dst >> 24) == 255u)
+                        {
+                            const int rr = Div255(fillR + (int)((dst >> 16) & 255) * fillIA);
+                            const int gg = Div255(fillG + (int)((dst >> 8) & 255) * fillIA);
+                            const int bb = Div255(fillB + (int)(dst & 255) * fillIA);
+                            row[sx] = 0xFF000000u | (uint32_t)rr << 16 | (uint32_t)gg << 8 | (uint32_t)bb;
+                        }
+                        else
+                        {
+                            row[sx] = Over(dst, fill);
+                        }
+                    }
+                }
+                px = ix1 - 1;
+                continue;
+            }
             const float qx = std::fabs(px + 0.5f - cx) - (hx - r);
             uint32_t& p = row[px];
-            if (qx < -r - edgeZone || qy < -r - edgeZone) // well inside, away from the edge: plain fill
+            if (qx < 0.0f && qy < 0.0f && std::max(qx, qy) - r < -edgeZone)
             {
-                if (qx < 0 && qy < 0 && std::max(qx, qy) - r < -edgeZone) { p = Over(p, fill); continue; }
+                if (fillA > 0) p = Over(p, fill);
+                continue;
             }
-            const float d = Hyp(std::max(qx, 0.0f), std::max(qy, 0.0f)) + std::min(std::max(qx, qy), 0.0f) - r;
+            const float d = (qx > 0.0f && qy > 0.0f)
+                ? (Hyp(qx, qy) - r)
+                : (std::max(qx, qy) - r);
             const float inside = std::clamp(0.5f - d, 0.0f, 1.0f);
-            if (inside <= 0) continue;
-            p = Over(p, fill, (int)(inside * 255));
+            if (inside <= 0.0f) continue;
+            if (fillA > 0) p = Over(p, fill, (int)(inside * 255));
             if (hasBorder)
             {
                 const float e = std::clamp(bw * 0.5f + 0.5f - std::fabs(d + bw * 0.5f), 0.0f, 1.0f);
-                if (e > 0) p = Over(p, border, (int)(e * 255));
+                if (e > 0.0f) p = Over(p, border, (int)(e * 255));
             }
         }
     }

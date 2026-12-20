@@ -71,6 +71,9 @@ u32 rc_obj_vram_dirty_mask[2] = { ~0u, ~0u };
 u32 rc_vram2d_bg_seq[2] = { 1u, 1u };
 u32 rc_vram2d_obj_seq[2] = { 1u, 1u };
 bool rc_wide_3d_transparent = false;
+bool rc_ds3d_in_colorbuf = false;
+bool rc_ds3d_in_backbuf = false;
+bool rc_ds3d_in_frontbuf = false;
 using Platform::Log;
 using Platform::LogLevel;
 
@@ -252,6 +255,9 @@ void GPU::Reset() noexcept
     GPU2D_A.Reset();
     GPU2D_B.Reset();
     GPU3D.Reset();
+    rc_ds3d_in_colorbuf = false;
+    rc_ds3d_in_backbuf = false;
+    rc_ds3d_in_frontbuf = false;
 
     int backbuf = FrontBuffer ? 0 : 1;
     GPU2D_Renderer->SetFramebuffer(Framebuffer[backbuf][1].get(), Framebuffer[backbuf][0].get());
@@ -1166,6 +1172,7 @@ void GPU::FinishFrame(u32 lines) noexcept
     GPU2D::PpuJoinEngine(*this, GPU2D_Renderer.get(), 0);
     GPU2D::PpuJoinEngine(*this, GPU2D_Renderer.get(), 1);
     FrontBuffer = FrontBuffer ? 0 : 1;
+    rc_ds3d_in_frontbuf = rc_ds3d_in_backbuf;
     AssignFramebuffers();
 
     TotalScanlines = lines;
@@ -1191,6 +1198,8 @@ void GPU::BlankFrame() noexcept
     memset(Framebuffer[backbuf][1].get(), 0, fbsize*4);
 
     FrontBuffer = backbuf;
+    rc_ds3d_in_backbuf = false;
+    rc_ds3d_in_frontbuf = false;
     AssignFramebuffers();
 
     TotalScanlines = 263;
@@ -1242,6 +1251,7 @@ void GPU::StartScanline(u32 line) noexcept
         {
             GPU2D::PpuJoinEngine(*this, GPU2D_Renderer.get(), 0);
             GPU2D::PpuJoinEngine(*this, GPU2D_Renderer.get(), 1);
+            rc_ds3d_in_backbuf = rc_ds3d_in_colorbuf;
             GPU2D_Renderer->VBlankEnd(&GPU2D_A, &GPU2D_B);
             GPU2D_A.VBlankEnd();
             GPU2D_B.VBlankEnd();

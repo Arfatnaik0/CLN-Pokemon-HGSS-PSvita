@@ -39,14 +39,24 @@ struct PtFuncs
             return std::abs((int)((c >> 16) & 0xFF) - r) < 40 && std::abs((int)((c >> 8) & 0xFF) - g) < 40 &&
                    std::abs((int)(c & 0xFF) - b) < 40;
         };
-        // Find the coloured button areas independently of translated lettering.
+        // Find the coloured button areas independently of translated lettering and bright pulse animation
+        // (Rowan's YES/NO buttons pulse between saturated red/blue and pale pink/light-blue every ~30 frames).
         int red = 0, blue = 0, blueY = 0;
         for (int y = 70; y < 92; ++y)
-            for (int x = 100; x < 140; ++x) red += is(x, y, 251, 89, 89);
+            for (int x = 100; x < 140; ++x)
+            {
+                const uint32_t c = bottom[y * 256 + x];
+                const int r = (int)((c >> 16) & 0xFF), g = (int)((c >> 8) & 0xFF), b = (int)(c & 0xFF);
+                if (r >= 190 && r - g >= 35 && r - b >= 35) ++red;
+            }
         for (int y = 96; y < 140; ++y)
             for (int x = 100; x < 140; ++x)
-                if (is(x, y, 73, 154, 219)) { ++blue; blueY += y; }
-        if (red >= 250 && blue >= 250)
+            {
+                const uint32_t c = bottom[y * 256 + x];
+                const int r = (int)((c >> 16) & 0xFF), g = (int)((c >> 8) & 0xFF), b = (int)(c & 0xFF);
+                if (b >= 165 && b - r >= 30 && g >= 115 && g > r + 15) { ++blue; blueY += y; }
+            }
+        if (red >= 200 && blue >= 200)
         {
             IntroNoY = blueY / blue;
             return INTRO_YESNO;

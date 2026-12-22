@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright 2026 ssrecomp / FullDex / PS Vita port contributors.
 // Modified 2026 for the PS Vita single-screen port.
+// Modified 2026-12-20 for tight Pair() ia fast-path matching and rc_ds3d_in_frontbuf transition retention.
 // ssrecomp: widescreen, full-resolution rendering of the 3D scene. See GPU3D_Wide.h.
 #include "GPU3D_Wide.h"
 
@@ -35,6 +36,7 @@ namespace VitaPlatform { bool HasCore3(); }
 namespace melonDS
 {
 WideState Wide;
+extern bool rc_wide_wants_vitagl; // GPU3D.cpp
 
 bool YSort(Polygon* a, Polygon* b);
 
@@ -864,9 +866,10 @@ struct WideAccess
             if (ia < rawPrev.size() && !loose)
             {
                 s64 mx, my;
+                const s64 iaLimit = std::min<s64>(limit, (s64)nverts * 6);
                 if (sameKind(rawPrev[ia], cur) && hintCompatible(prevHints[ia], ch) &&
                     movement(rawPrev[ia], cur, nverts, mx, my) &&
-                    unlike(rawPrev[ia], cur, nverts, sceneX, sceneY) <= nverts * 40)
+                    unlike(rawPrev[ia], cur, nverts, sceneX, sceneY) <= iaLimit)
                 {
                     bestMove = 0;
                     bestIndex = ia;
@@ -2146,13 +2149,15 @@ struct WideAccess
             // When DS SoftRenderer is actively rendering 3D (ws=0, e.g. evolution or complex
             // 2D/3D battle blends), skip building an unused VitaGL scene on Core 1/3 so
             // SoftRenderer gets full CPU and pending texture uploads don't pile up.
-            // Clear FrontVitaGL so resuming ws=1 never flashes a stale pre-ws=0 scene.
-            if (!gpu.GPU3D.WideSkipDSGeom && !gpu.GPU3D.WideSkippedLastFrame)
+            // Keep FrontVitaGL alive until FrontBuffer actually holds DS SoftRenderer 3D
+            // (prevents 1-2 frame 3D Pokemon disappearance during ws=1 -> ws=0 attack transitions),
+            // and force a rebuild whenever rc_wide_wants_vitagl re-arms VitaGL (ws=0 -> ws=1).
+            if (!rc_wide_wants_vitagl && !gpu.GPU3D.WideSkipDSGeom && !gpu.GPU3D.WideSkippedLastFrame && rc_ds3d_in_frontbuf)
             {
                 Wide.FrontVitaGL = false;
                 return;
             }
-            const bool wantDraw = showingInterp || Dirty || NeedReal || texChanged || palChanged ||
+            const bool wantDraw = !Wide.FrontVitaGL || showingInterp || Dirty || NeedReal || texChanged || palChanged ||
                                   VitaGLWide::HasDirtyTex() || Wide.FrontW != Wide.Width || Wide.FrontH != Wide.Height;
             if (wantDraw)
             {

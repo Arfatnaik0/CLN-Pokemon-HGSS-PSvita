@@ -26,6 +26,7 @@ lib/Nitro*/
 
 # ROMs, dumps, save data, and game-derived intermediates
 ROM/
+Platinum/
 [rR][oO][mM]/
 [rR][oO][mM][sS]/
 [rR][oO][mM]_[dD][uU][mM][pP]/

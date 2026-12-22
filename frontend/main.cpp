@@ -1,6 +1,7 @@
 // ssrecomp frontend: boots the game on the melonDS core with an SDL2 window,
 // or headless with scripted input, screenshots and state hashes for testing.
 // Modified 2026 for the PS Vita single-screen port.
+// Modified 2026-12-20 for DeleteSave/CheckSave/MainMenu widescreen layouts and rc_ds3d_in_frontbuf battle handoff.
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -739,7 +740,23 @@ struct VitaEarlySplash
         const int H = VitaPlatform::kScreenHeight;
         Canvas bg;
         bg.Resize(W, H);
-#ifdef VITA_GAME_SS
+#ifdef VITA_GAME_PT
+        const uint32_t kBg       = 0xFF100E16u;
+        const uint32_t kGridDot  = 0xFF1E1A28u;
+        const uint32_t kBand     = 0xFF6A1424u;
+        const uint32_t kBandLine = 0xFF10080Cu;
+        const uint32_t kTrim     = 0xFFDCE4F0u;
+        const uint32_t kTrimLo   = 0xFF6A7284u;
+        const uint32_t kFrameMid = 0xFF96A0B4u;
+        const uint32_t kFrameHi  = 0xFFE8EEF8u;
+        const uint32_t kFrameLo  = 0xFF4E5668u;
+        const uint32_t kRivet    = 0xFFFF6878u;
+        const uint32_t kVerCol   = 0xFFE4ECF8u;
+        const uint32_t kVerShad  = 0xFF5A1020u;
+        const uint32_t kSubCol   = 0xFFD0A8B4u;
+        const std::string verWord = " PLATINUM";
+        const std::string sub     = "SINNOH REGION  -  PS VITA 16:9";
+#elif defined(VITA_GAME_SS)
         const uint32_t kBg       = 0xFF0C1526u;
         const uint32_t kGridDot  = 0xFF14223Cu;
         const uint32_t kBand     = 0xFF1A345Eu;
@@ -754,6 +771,7 @@ struct VitaEarlySplash
         const uint32_t kVerShad  = 0xFF162848u;
         const uint32_t kSubCol   = 0xFF9AB4D6u;
         const std::string verWord = " SOULSILVER";
+        const std::string sub     = "JOHTO REGION  -  PS VITA 16:9";
 #else
         const uint32_t kBg       = 0xFF1C0E10u;
         const uint32_t kGridDot  = 0xFF2A1618u;
@@ -769,6 +787,7 @@ struct VitaEarlySplash
         const uint32_t kVerShad  = 0xFF4A180Cu;
         const uint32_t kSubCol   = 0xFFD8BA82u;
         const std::string verWord = " HEARTGOLD";
+        const std::string sub     = "JOHTO REGION  -  PS VITA 16:9";
 #endif
         std::fill(bg.px.begin(), bg.px.end(), kBg);
 
@@ -820,7 +839,6 @@ struct VitaEarlySplash
         DrawPixelTextShadow(bg, tx, 214, pre, tScale, 0xFFF8F8F0u, kVerShad, 3);
         DrawPixelTextShadow(bg, tx + wPre, 214, verWord, tScale, kVerCol, kVerShad, 3);
 
-        const std::string sub = "JOHTO REGION  -  PS VITA 16:9";
         const int subW = Canvas::TextWidthRaw(sub, 2);
         DrawPixelTextShadow(bg, (W - subW) / 2, 266, sub, 2, kSubCol, kBandLine, 2);
 
@@ -945,7 +963,10 @@ struct VitaEarlySplash
             constexpr uint32_t kHpHi    = 0xFF78E878u;
             constexpr uint32_t kHpMid   = 0xFF48C858u;
             constexpr uint32_t kHpLo    = 0xFF289038u;
-#ifdef VITA_GAME_SS
+#ifdef VITA_GAME_PT
+            constexpr uint32_t kTriCol  = 0xFFE03048u;
+            constexpr uint32_t kTagCol  = 0xFFE4ECF8u;
+#elif defined(VITA_GAME_SS)
             constexpr uint32_t kTriCol  = 0xFF4878C8u;
             constexpr uint32_t kTagCol  = 0xFF98C8FFu;
 #else
@@ -1856,7 +1877,7 @@ struct AutoFocus
             "Bag", "PartyMenu", "NamingScreen", "Pokegear", "GearConfigure", "GearMap", "GearPhone", "GearRadio",
             "TownMap", "PCBox", "EasyChat", "VoltorbFlip", "Pokedex", "ScratchOffCards", "AlphPuzzle",
             "TrainerCard", "TrainerCardSignature", "BugContestSwapMon", "WirelessTradeSelectMon", "OptionsMenu",
-            "MainMenu", "CheckSave", "DeleteSave", "ApricornBox", "PalPad", "BerryPots",
+            "MainMenu", "ApricornBox", "PalPad", "BerryPots",
         };
         for (unsigned i = 0; i < rc_num_apps; i++)
             for (const char* n : names)
@@ -2757,7 +2778,11 @@ int main(int argc, char** argv)
     if (!opt.headless)
     {
         vitaSplash.LoadRomIcon(ownedRom.get(), romSize);
+#ifdef VITA_GAME_PT
+        vitaSplash.Draw("LOADING SINNOH DATA...", 28);
+#else
         vitaSplash.Draw("LOADING JOHTO DATA...", 28);
+#endif
     }
     FuncWatch::RomPath = opt.rom;
     const uint8_t* romPtr = ownedRom.get();
@@ -2768,6 +2793,7 @@ int main(int argc, char** argv)
         return 1;
     }
 
+#ifndef __vita__
     if (const char* problem = RegionalProfiles::Check(romPtr, romSize))
     {
         if (!opt.romHack)
@@ -2778,6 +2804,7 @@ int main(int argc, char** argv)
         opt.recomp = false;
         fprintf(stderr,"[regional] ROM hack: %s Continuing with normal emulation.\n",problem);
     }
+#endif
 
     std::string cloudNote;
     const std::string playDir = [&]() {
@@ -2976,7 +3003,9 @@ int main(int argc, char** argv)
     // A game that is not recompiled: which of its functions run comes from a table and a hook
     // on the interpreter instead of recompiled-code probes.
     static FuncWatch funcWatch;
-    const bool funcWatchOn = !opt.funcs.empty() && funcWatch.Load(opt.funcs);
+    const bool funcWatchOn = (!opt.funcs.empty() && funcWatch.Load(opt.funcs)) ||
+        (opt.funcs.empty() && rc_num_apps == 0 && rc_num_focus_syms > 0 &&
+         funcWatch.LoadFromRecomp(rc_focus_syms, rc_num_focus_syms, rc_add_probe, rc_probe_last_frame));
     // A SoulSilver build without the recompiled code (tools/soulsilver/tables_only.py) started
     // without --jit or --interp: the interpreter, rather than calling code that is not there.
     if (nds->ARM9.RecompEnable && !ref && rc_num_chunks && !rc_chunks[0].fn)
@@ -4259,6 +4288,26 @@ int main(int argc, char** argv)
         }
         return sc;
     };
+    auto isRoyalBluePrompt = [](const ScreenImage* screens, int& outScr) -> bool {
+        if (!screens || !screens[0].pixels || !screens[1].pixels) return false;
+        auto isRoyalBlue = [](u32 c) {
+            const int r = (int)((c >> 16) & 0xFF), g = (int)((c >> 8) & 0xFF), b = (int)(c & 0xFF);
+            return b >= 180 && r <= 32 && g <= 32;
+        };
+        const bool topBlank = AutoFocus::Blank(screens[0].pixels);
+        const bool botBlank = AutoFocus::Blank(screens[1].pixels);
+        if (topBlank == botBlank) return false;
+        const int blankScr = topBlank ? 0 : 1;
+        const int activeScr = 1 - blankScr;
+        const u32 bg = screens[blankScr].pixels[0] & 0xFFFFFFu;
+        if (!isRoyalBlue(bg)) return false;
+        const u32* px = screens[activeScr].pixels;
+        for (int y = 0; y < 192; y += 8)
+            if ((px[y * 256 + 1] & 0xFFFFFFu) != bg || (px[y * 256 + 254] & 0xFFFFFFu) != bg)
+                return false;
+        outScr = activeScr;
+        return true;
+    };
     auto pickSceneBw2 = [&](float viewWidth, const ScreenImage* screens) {
         g_ptDexBtns = false;
         Scene sc;
@@ -4382,6 +4431,14 @@ int main(int argc, char** argv)
                     sc.items.push_back(crop);
                     sc.name = "intro-touch";
                 }
+            }
+            else if (ran(pt.mainMenu))
+            {
+                const bool topBlank = screens && AutoFocus::Blank(screens[0].pixels);
+                const bool botBlank = screens && AutoFocus::Blank(screens[1].pixels);
+                const int scr = (topBlank && !botBlank) ? 1 : 0;
+                only("launch-menu", scr);
+                if (wideView) { sc.bgScreen = scr; sc.bgX = 1; sc.bgY = 8; }
             }
             else if (ran(pt.starter))
             {
@@ -4792,6 +4849,15 @@ int main(int argc, char** argv)
         }
         else
         {
+            int blueScr = -1;
+            if (pt.on && isRoyalBluePrompt(screens, blueScr))
+            {
+                only("delete-save", blueScr);
+                if (wideView) { sc.bgScreen = blueScr; sc.bgX = 1; sc.bgY = 8; }
+                lastKnownBw2 = sc;
+                lastKnownBw2Frame = funcWatch.CurrentFrame();
+                return sc;
+            }
             // Nothing recognised. Mostly a moment between screens (a fade, a button pressed in
             // battle) in which none of the watched functions runs: the last layout stays for
             // up to 45 frames. After that this is a screen without a layout of its own, and
@@ -4992,6 +5058,19 @@ int main(int argc, char** argv)
             sc.bgScreen = 1;
             sc.bgX = 2;
             sc.bgY = 96;
+        }
+        else if (appActive("DeleteSave") || appActive("CheckSave"))
+        {
+            // DeleteSave (UP+SELECT+B) and CheckSave draw the prompt and YES/NO on the top
+            // screen over a solid royal-blue backdrop while the bottom screen is plain blue.
+            const int scr = (screens && AutoFocus::Blank(screens[0].pixels) && !AutoFocus::Blank(screens[1].pixels)) ? 1 : 0;
+            only("delete-save", scr);
+            if (viewWidth >= 300) { sc.bgScreen = scr; sc.bgX = 1; sc.bgY = 8; }
+        }
+        else if (!fieldActive() && !appBottomNow && !appActive("TitleScreen") && !appActive("IntroMovie") && !sectionActive("OVY_12") &&
+                 [&]() { int bs = -1; if (!isRoyalBluePrompt(screens, bs)) return false; only("delete-save", bs); if (viewWidth >= 300) { sc.bgScreen = bs; sc.bgX = 1; sc.bgY = 8; } return true; }())
+        {
+            // Fallback for save-erase/warning sub-tasks whose royal-blue prompt stays on one screen.
         }
         else if (appActive("TitleScreen") && !AutoFocus::Blank(screens[0].pixels) && !AutoFocus::Blank(screens[1].pixels))
             // The title screen (the logo above, Ho-Oh or Lugia flying below): the two side by
@@ -8836,6 +8915,7 @@ int main(int argc, char** argv)
             const bool measureFastForward = runN > 1 && !bootSkip;
             const double f0 = measureFastForward ? perfNow() : 0;
             nds->RunFrame();
+            if (funcWatchOn && funcWatch.IsRecompBacked()) funcWatch.SyncFromRecomp(rc_current_frame());
             if (measureFastForward)
             {
                 double& part = i == runN - 1 ? ffShownMs : ffHiddenMs;
@@ -11444,11 +11524,13 @@ int main(int argc, char** argv)
             const auto& engine = nds->GPU.GPU2D_A;
             const u32 disp = engine.DispCnt;
             const u16 blend = engine.BlendCnt;
-            const bool blendWith3D = (((blend >> 6) & 3u) == 1u) && (
-                (((blend & 0x0100u) != 0u) && ((blend & 0x001Eu) != 0u) && engine.EVB > 0) ||
-                (((blend & 0x0001u) != 0u) && ((blend & 0x3E00u) != 0u) && engine.EVB > 0 && engine.EVA < 16));
+            const bool blend3dOver2d = (((blend >> 6) & 3u) == 1u) &&
+                (((blend & 0x0001u) != 0u) && ((blend & 0x3E00u) != 0u) && engine.EVB > 0 && engine.EVA < 16);
+            const bool blend2dOver3d = (((blend >> 6) & 3u) == 1u) &&
+                (((blend & 0x0100u) != 0u) && ((blend & 0x001Eu) != 0u) && engine.EVB > 0);
+            const bool blendBlocked = transparentBg ? (blend3dOver2d || blend2dOver3d) : blend3dOver2d;
             if (((disp >> 16) & 3u) != 1u || (disp & 0x108u) != 0x108u) return false;
-            if ((nds->GPU.GPU3D.RenderDispCnt & (1u << 14)) || blendWith3D || (engine.CaptureCnt & (1u << 31))) return false;
+            if ((nds->GPU.GPU3D.RenderDispCnt & (1u << 14)) || blendBlocked || (engine.CaptureCnt & (1u << 31))) return false;
             if (transparentBg)
             {
                 const u32 clearAlpha = (nds->GPU.GPU3D.RenderClearAttr1 >> 16) & 0x1Fu;
@@ -11465,15 +11547,33 @@ int main(int argc, char** argv)
         };
         const bool vitaGlReadyBase = merged && !singleView() && cfg.wide && !opt.noWide && !opt.headless &&
             !opt.lockstep && melonDS::VitaGLWide::IsEnabled();
-        const bool bagGpu3d = vitaGlReadyBase && !fieldActive() && menuReturn <= 0 && !scene.edgeFill && appActive("Bag");
+        const bool hasActive3dPolys = (((nds->GPU.GPU2D_A.DispCnt >> 16) & 3u) == 1u) &&
+            ((nds->GPU.GPU2D_A.DispCnt & 0x108u) == 0x108u) &&
+            (nds->GPU.GPU3D.NumPolygons > 0 || nds->GPU.GPU3D.RenderNumPolygons > 0);
+        bool bgBehind3d = false;
+        if (hasActive3dPolys && (((nds->GPU.GPU3D.RenderClearAttr1 >> 16) & 0x1Fu) == 0u))
+        {
+            const u32 dispA3d = nds->GPU.GPU2D_A.DispCnt;
+            const u8 bg0Prio = (u8)(nds->GPU.GPU2D_A.BGCnt[0] & 3u);
+            for (int b = 1; b <= 3; b++)
+                if ((dispA3d & (0x100u << b)) && ((nds->GPU.GPU2D_A.BGCnt[b] & 3u) >= bg0Prio))
+                    bgBehind3d = true;
+        }
+        const bool nonFieldSceneBase = vitaGlReadyBase && !fieldActive() && menuReturn <= 0 && !scene.edgeFill &&
+            !menu.open && std::strncmp(scene.name, "battle", 6) != 0;
+        const bool bagGpu3d = nonFieldSceneBase &&
+            (appActive("Bag") || (hasActive3dPolys && bgBehind3d && sceneGpuAllowed(true)));
         const bool battleGpu3d = vitaGlReadyBase && scene.edgeFill && std::strncmp(scene.name, "battle", 6) == 0;
-        const bool sceneGpuRaw = vitaGlReadyBase &&
-            !fieldActive() && menuReturn <= 0 && !scene.edgeFill &&
-            std::strncmp(scene.name, "battle", 6) != 0 &&
+        const bool sceneGpuRaw = nonFieldSceneBase && !bagGpu3d &&
             (appActive("TitleScreen") || appActive("IntroMovie") || appActive("ChooseStarter") ||
              probeActive(probeEvolution) || appActive("HatchEgg") || appActive("LegendaryCinematic") ||
              appActive("Credits") || appActive("HallOfFameShowcase") || appActive("TradeSequence") ||
-             appActive("GeonetGlobe") || appActive("PokeathlonCourse"));
+             appActive("GeonetGlobe") || appActive("PokeathlonCourse") ||
+             (pt.on && funcWatchOn &&
+              (funcWatch.Ran(pt.title, 4) || funcWatch.Ran(pt.starter, 4) ||
+               funcWatch.Ran(pt.evolution, 4) || funcWatch.Ran(pt.eggHatch, 4) ||
+               funcWatch.Ran(pt.hallOfFame, 4) || funcWatch.Ran(pt.credits, 4))) ||
+             (hasActive3dPolys && !bgBehind3d && sceneGpuAllowed(false)));
         // 5-frame grace across IntroMovie <-> TitleScreen app switches prevents cold SoftRenderer spikes!
         static int sceneGpuGrace = 0;
         if (sceneGpuRaw) sceneGpuGrace = 5;
@@ -11704,7 +11804,7 @@ int main(int argc, char** argv)
                         const bool battle3dOn = (((nds->GPU.GPU2D_A.DispCnt >> 16) & 3u) == 1u) &&
                                                 ((nds->GPU.GPU2D_A.DispCnt & 0x108u) == 0x108u);
                         if (battleGpu3d && tu == 0 && wideFrames >= 1 && melonDS::Wide.FrontVitaGL &&
-                            (sceneGpuAllowed(true) || (nds->GPU.GPU3D.WideSkippedLastFrame && battle3dOn)))
+                            !melonDS::rc_ds3d_in_frontbuf && battle3dOn)
                             attachLayeredVitaGL(wideImage, -1);
 #endif
                         return;
@@ -11717,7 +11817,7 @@ int main(int argc, char** argv)
                     const bool battle3dOn = (((nds->GPU.GPU2D_A.DispCnt >> 16) & 3u) == 1u) &&
                                             ((nds->GPU.GPU2D_A.DispCnt & 0x108u) == 0x108u);
                     if (battleGpu3d && tu == 0 && wideFrames >= 1 && melonDS::Wide.FrontVitaGL &&
-                        (sceneGpuAllowed(true) || (nds->GPU.GPU3D.WideSkippedLastFrame && battle3dOn)))
+                        !melonDS::rc_ds3d_in_frontbuf && battle3dOn)
                     {
                         attachLayeredVitaGL(wideImage, -1);
                         wideImage.vitaGLShiftedHp = battleWide.CenterHpMaskPtr();
@@ -11779,14 +11879,14 @@ int main(int argc, char** argv)
 #ifdef __vita__
                 if (bagGpu3d || battleGpu3d)
                 {
-                    if (wideImage.vitaGL && (sceneGpuAllowed(true) || nds->GPU.GPU3D.WideSkippedLastFrame))
+                    if (wideImage.vitaGL && !melonDS::rc_ds3d_in_frontbuf && show3D)
                         attachLayeredVitaGL(wideImage, topUnitOf() == 0 ? 0 : 1);
                     else
                         wideImage = WideImage();
                 }
                 else if (sceneGpu3d)
                 {
-                    if (wideImage.vitaGL && (sceneGpuAllowed(false) || nds->GPU.GPU3D.WideSkippedLastFrame))
+                    if (wideImage.vitaGL && (sceneGpuAllowed(false) || nds->GPU.GPU3D.WideSkippedLastFrame || (!melonDS::rc_ds3d_in_frontbuf && show3D)))
                         wideImage.vitaGLScreen = topUnitOf() == 0 ? 0 : 1;
                     else
                         wideImage = WideImage();
@@ -12741,7 +12841,9 @@ int main(int argc, char** argv)
             const unsigned now = rc_current_frame();
             fieldHeldByFade = last && last + 90 >= now && top && AutoFocus::Blank(top) && !appBottom;
         }
+        if (funcWatchOn && funcWatch.IsRecompBacked()) funcWatch.SyncFromRecomp(rc_current_frame());
         const bool fieldNow = (rc_probe_last_frame(probeFieldMap) + 1 >= rc_current_frame() && rc_probe_last_frame(probeFieldMap)) ||
+            (pt.on && funcWatchOn && funcWatch.Ran(pt.field, 16)) ||
             fieldHeldByFade;
         lastFieldForSpeed=fieldNow && !appBottom;
         for (u32 sec = 0; sec < rc_num_sections; sec++)
@@ -13020,7 +13122,7 @@ int main(int argc, char** argv)
                 probeActive(probeStartMenu) || probeActive(probeStartMenuWait) ||
                 probeActive(probeMart) || probeActive(probeBattleInput) ||
                 menuReturn > 0 || shoesStep > 0 || focus.wantBottom || focus.manualFlip ||
-                (!shoesSeen && (frame & 15) == 0);
+                (!pt.on && !shoesSeen && (frame & 15) == 0);
             if (!subNeeded)
                 for (const Element& el : scene.items)
                     if (el.screen == 1) { subNeeded = true; break; }
@@ -13079,7 +13181,8 @@ int main(int argc, char** argv)
             rc_wide_replaces_ds3d = vitaGlActive ? (wideSteadyFrames >= 1) : (wideSteadyFrames >= 2);
             melonDS::rc_wide_3d_transparent = rc_wide_replaces_ds3d &&
                 (battleReplacesNow || bagReplacesNow ||
-                 (vitaGlActive && battleGpu3d && sceneGpuAllowed(true) && topUnit == 0));
+                 (vitaGlActive && ((battleGpu3d && sceneGpuAllowed(true) && topUnit == 0) ||
+                                   (bagGpu3d && sceneGpuAllowed(true) && engAVisible))));
             static int topHiddenSteady = 0;
             bool topItemUsed = (scene.bgScreen == 0) || scene.wide || scene.edgeFill;
             for (const Element& el : scene.items)

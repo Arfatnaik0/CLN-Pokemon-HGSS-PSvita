@@ -1,4 +1,4 @@
-// PS Vita entry setup, Newlib heap configuration, clock scaling, and ux0:data/PKMNHG|PKMNSS storage.
+// PS Vita entry setup, Newlib heap configuration, clock scaling, and ux0:data/PKMNHG|PKMNSS|PKMNPT storage.
 #ifdef __vita__
 #include "vita_platform.h"
 #include "vita_diag.h"
@@ -95,8 +95,14 @@ bool rom_matches_lang(const std::string& path, char want_lang_char)
     char hdr[0x10] = {};
     const size_t got = fread(hdr, 1, sizeof(hdr), f);
     fclose(f);
-    return got == sizeof(hdr) && hdr[0x0C] == 'I' && hdr[0x0D] == 'P' &&
+    if (got != sizeof(hdr)) return false;
+#ifdef VITA_GAME_PT
+    // Only accept exact matching game code (CPUE Rev 1 for EN; never route EU CPUP onto CPUE AOT code).
+    return hdr[0x0C] == 'C' && hdr[0x0D] == 'P' && hdr[0x0E] == 'U' && hdr[0x0F] == want_lang_char;
+#else
+    return hdr[0x0C] == 'I' && hdr[0x0D] == 'P' &&
            (hdr[0x0E] == 'K' || hdr[0x0E] == 'G') && hdr[0x0F] == want_lang_char;
+#endif
 }
 
 std::string find_rom_in_dir(const char* dir_path, char prefer_lang_char = 0)
@@ -134,9 +140,12 @@ std::string detect_save_name(const std::string& rom_path)
         {
             if (memcmp(hdr + 0x0C, "IPK", 3) == 0) return "heartgold.sav";
             if (memcmp(hdr + 0x0C, "IPG", 3) == 0) return "soulsilver.sav";
+            if (memcmp(hdr + 0x0C, "CPU", 3) == 0) return "platinum.sav";
         }
     }
-#ifdef VITA_GAME_SS
+#ifdef VITA_GAME_PT
+    return "platinum.sav";
+#elif defined(VITA_GAME_SS)
     return "soulsilver.sav";
 #else
     return "heartgold.sav";
@@ -287,7 +296,10 @@ bool Start(int& argc, char**& argv)
 #ifndef VITA_LANG_STR
 #define VITA_LANG_STR "EN"
 #endif
-    fprintf(stderr, "[vita] build=vita-perf-pass-42 (v1.0.0 lang=%s) requestedARM=%dMHz result=0x%08x\n",
+#ifndef VITA_RELEASE_VERSION_STR
+#define VITA_RELEASE_VERSION_STR "v1.0.0"
+#endif
+    fprintf(stderr, "[vita] build=vita-perf-pass-47 (" VITA_RELEASE_VERSION_STR " lang=%s) requestedARM=%dMHz result=0x%08x\n",
             VITA_LANG_STR, VITA_CPU_MHZ, (unsigned)clockResult);
 
     // Move main thread off Core 0 BEFORE SDL_Init / audio / splash so child OS threads inherit Core 2,
@@ -297,8 +309,15 @@ bool Start(int& argc, char**& argv)
     start_async_log_thread();
 
     const char want_lang_char = (strcmp(VITA_LANG_STR, "ES") == 0) ? 'S'
-                              : (strcmp(VITA_LANG_STR, "FR") == 0) ? 'F' : 'E';
-#ifdef VITA_GAME_SS
+                              : (strcmp(VITA_LANG_STR, "FR") == 0) ? 'F'
+                              : (strcmp(VITA_LANG_STR, "DE") == 0) ? 'D'
+                              : (strcmp(VITA_LANG_STR, "IT") == 0) ? 'I' : 'E';
+#ifdef VITA_GAME_PT
+    const char* preferred[] = {
+        "ux0:data/" VITA_DATA_DIR_STR "/platinum.nds",
+        "ux0:data/" VITA_DATA_DIR_STR "/roms/platinum.nds",
+    };
+#elif defined(VITA_GAME_SS)
     const char* preferred[] = {
         "ux0:data/" VITA_DATA_DIR_STR "/soulsilver.nds",
         "ux0:data/" VITA_DATA_DIR_STR "/roms/soulsilver.nds",

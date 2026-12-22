@@ -31,6 +31,7 @@
 #include "Platform.h"
 #include "GPU.h"
 #include "ARMJIT_Memory.h"
+#include "rc_game_addrs.h"
 
 namespace melonDS
 {
@@ -600,33 +601,22 @@ bool TrySkipEmptyFieldHBlankIRQ(ARMv5& arm9, bool fromStartHBlank) noexcept
     // Allow skipping while Halted when safely inside either:
     // 1) BIOS9 IntrWait waiting on a non-HBlank IRQ (e.g., OS_WaitVBlankIntr: R15 >= 0xFFFF0000, R1 bit 1 == 0), or
     // 2) NitroSDK OS_IdleThread -> OS_Halt (mcr p15, 0, r0, c7, c0, 4 at 0x020D3F5C -> R[15] == 0x020D3F64).
-#ifndef VITA_MAIN_SHIFT
-#define VITA_MAIN_SHIFT 0
-#endif
-#ifndef VITA_FIELD_SHIFT
-#define VITA_FIELD_SHIFT 0
-#endif
-#ifndef VITA_BSS_SHIFT
-#define VITA_BSS_SHIFT VITA_FIELD_SHIFT
-#endif
     const bool biosNonHBlankHalt = (arm9.Halted == 1) && (arm9.R[15] >= 0xFFFF0000u) && ((arm9.R[1] & (1u << 1)) == 0u);
-    const bool osIdleHalt = (arm9.Halted == 1) && (arm9.R[15] == (u32)(0x020D3F64 + VITA_MAIN_SHIFT));
+    const bool osIdleHalt = (arm9.Halted == 1) && (arm9.R[15] == (u32)(RC_ADDR_OS_HALT_MCR + 8 + VITA_MAIN_SHIFT));
     if (arm9.Halted && !biosNonHBlankHalt && !osIdleHalt)
         return false;
-    if ((arm9.CPSR & 0x80u) || (arm9.CPSR & 0x1Fu) == 0x12u)
-        return false;
-    if (arm9.NDS.IME[0] != 1u)
+    if (arm9.NDS.IME[0] != 1u || (arm9.CPSR & 0x80u) || (arm9.CPSR & 0x1Fu) == 0x12u)
         return false;
     const u32 ie = arm9.NDS.IE[0];
     const u32 iff = arm9.NDS.IF[0];
     if (fromStartHBlank)
     {
-        if (arm9.NDS.CPUStop || arm9.IRQ || !(ie & (1u << 1)) || (ie & iff) != 0u)
+        if (__builtin_expect(arm9.NDS.CPUStop || arm9.IRQ || !(ie & (1u << 1)) || (ie & iff) != 0u, 0))
             return false;
     }
     else
     {
-        if ((ie & iff) != (1u << 1))
+        if (__builtin_expect((ie & iff) != (1u << 1), 0))
             return false;
     }
     if (arm9.ExceptionBase != 0xFFFF0000u || arm9.DTCMBase != 0x027E0000u || arm9.DTCMMask != 0xFFFFC000u)
@@ -640,7 +630,7 @@ bool TrySkipEmptyFieldHBlankIRQ(ARMv5& arm9, bool fromStartHBlank) noexcept
     if (osIdleHalt)
     {
         u32 haltOp = 0;
-        memcpy(&haltOp, ram + (u32)(0x0D3F5C + VITA_MAIN_SHIFT), 4);
+        memcpy(&haltOp, ram + (u32)((RC_ADDR_OS_HALT_MCR - 0x02000000) + VITA_MAIN_SHIFT), 4);
         if (haltOp != 0xEE070F90u)
             return false;
     }
@@ -649,30 +639,21 @@ bool TrySkipEmptyFieldHBlankIRQ(ARMv5& arm9, bool fromStartHBlank) noexcept
     memcpy(&v0, arm9.DTCM + 0x3FFCu, 4);
     memcpy(&v1, arm9.DTCM + 0x0004u, 4);
     memcpy(&v2, arm9.DTCM + 0x0060u, 4);
-    if (v0 != 0x01FF8000u || v1 != 0x0201A159u)
+    if (v0 != 0x01FF8000u || v1 != (u32)((RC_ADDR_HBLANK_INTR | 1) + VITA_EARLY_SHIFT))
         return false;
 
     if (v2 != 0u)
     {
-        // Only short-circuit non-empty OS_IrqThreadQueue when ARM9 is safely halted (OS_IdleThread
-        // or BIOS IntrWait), so an active background streaming/decompression thread is never
-        // cycle-perturbed or bypassed during map warps.
         if (!arm9.Halted)
             return false;
-        // Pass 29: When OS_IrqThreadQueue (DTCM[0x0060]) holds a single thread sleeping inside
-        // OS_WaitIrq(TRUE, waitMask) where waitMask does NOT include IRQ_HBlank (bit 1) and no
-        // waited bit is set in DTCM[0x3FF8], OS_IrqHandler_ThreadSwitch would wake that thread,
-        // OS_WaitIrq would immediately observe (waitMask & DTCM[0x3FF8]) == 0, call OS_SleepThread
-        // back onto DTCM[0x0060], and switch right back to the interrupted thread / OS_IdleThread.
-        // Skipping this no-op 2x context-switch round-trip eliminates ~101-177 wakeups/frame.
         const u32 tOff = v2 - 0x02000000u;
         if ((tOff & 3u) != 0u || tOff > 0x003DFF60u)
             return false;
 
         u32 waitOp0 = 0, waitOp1 = 0;
-        memcpy(&waitOp0, ram + (u32)(0x0D0EC4 + VITA_MAIN_SHIFT), 4);
-        memcpy(&waitOp1, ram + (u32)(0x0D0EC8 + VITA_MAIN_SHIFT), 4);
-        if (waitOp0 != 0xEB0003ECu || waitOp1 != 0xE5960000u)
+        memcpy(&waitOp0, ram + (u32)((RC_ADDR_OS_WAIT_IRQ_BL - 0x02000000) + VITA_MAIN_SHIFT), 4);
+        memcpy(&waitOp1, ram + (u32)((RC_ADDR_OS_WAIT_IRQ_BL + 4 - 0x02000000) + VITA_MAIN_SHIFT), 4);
+        if (waitOp0 != RC_OP_OS_WAIT_IRQ_BL || waitOp1 != 0xE5960000u)
             return false;
 
         u32 tState = 0, tQNext = 0, tSp = 0, tLr = 0, tPc4 = 0;
@@ -681,7 +662,7 @@ bool TrySkipEmptyFieldHBlankIRQ(ARMv5& arm9, bool fromStartHBlank) noexcept
         memcpy(&tSp,    ram + tOff + 0x38u, 4);
         memcpy(&tLr,    ram + tOff + 0x3Cu, 4);
         memcpy(&tPc4,   ram + tOff + 0x40u, 4);
-        if (tState != 0u || tQNext != 0u || tLr != (u32)(0x020D1920 + VITA_MAIN_SHIFT) || tPc4 != (u32)(0x020D2320 + VITA_MAIN_SHIFT))
+        if (tState != 0u || tQNext != 0u || tLr != (u32)(RC_ADDR_OS_THREAD_CTX + VITA_MAIN_SHIFT) || tPc4 != (u32)(RC_ADDR_OS_SAVE_CTX_RESUME + VITA_MAIN_SHIFT))
             return false;
 
         const u8* spMem = nullptr;
@@ -702,22 +683,22 @@ bool TrySkipEmptyFieldHBlankIRQ(ARMv5& arm9, bool fromStartHBlank) noexcept
         memcpy(&s6, spMem + 24u, 4);
         memcpy(&s7, spMem + 28u, 4);
         memcpy(&checkFlags, arm9.DTCM + 0x3FF8u, 4);
-        if (s3 != (u32)(0x020D1EBC + VITA_MAIN_SHIFT) || s5 != 0x027E0060u || s6 != 0x027E3FF8u || s7 != (u32)(0x020D0EC8 + VITA_MAIN_SHIFT))
+        if (s3 != (u32)(RC_ADDR_OS_SLEEP_RET + VITA_MAIN_SHIFT) || s5 != 0x027E0060u || s6 != 0x027E3FF8u || s7 != (u32)(RC_ADDR_OS_WAIT_IRQ_BL + 4 + VITA_MAIN_SHIFT))
             return false;
         if ((s4 & (1u << 1)) != 0u || (s4 & checkFlags) != 0u)
             return false;
     }
 
     u16 resched = 0;
-    memcpy(&resched, ram + (u32)(0x1E16A0 + (VITA_BSS_SHIFT)), 2);
+    memcpy(&resched, ram + (u32)(RC_BSS_NEED_RESCHED_OFF + (VITA_BSS_SHIFT)), 2);
     if (resched != 0u)
         return false;
 
-    // ov1 (field) @0x021FB594: push {r4-r6,lr} (B570); adds r5,r0,#0 (1C05) ...
-    // @0x021FB5AE: pop {r4-r6,pc} (BD70); @0x021FB5B0: bx lr (4770).
+    // Field overlay empty HBlank dispatcher (HG/SS field @0x021FB594, Platinum OVY_5 @0x021EF47C):
+    // push {r4-r6,lr} (B570); adds r5,r0,#0 (1C05) ... pop {r4-r6,pc} (BD70); bx lr (4770).
     u32 wrapOp = 0, cbFn = 0, cbArg = 0;
-    memcpy(&wrapOp, ram + 0x01A158u, 4);
-    memcpy(&cbFn, ram + (u32)(0x1D110C + (VITA_BSS_SHIFT)) + 8u, 4);
+    memcpy(&wrapOp, ram + (u32)((RC_ADDR_HBLANK_INTR - 0x02000000) + VITA_EARLY_SHIFT), 4);
+    memcpy(&cbFn, ram + (u32)(RC_BSS_HBLANK_SYS_OFF + (VITA_BSS_SHIFT)) + 8u, 4);
     if (wrapOp != 0x4803B508u)
         return false;
 
@@ -726,12 +707,12 @@ bool TrySkipEmptyFieldHBlankIRQ(ARMv5& arm9, bool fromStartHBlank) noexcept
     {
         skipCycles = 96u;
     }
-    else if (cbFn == (u32)(0x021FB595 + VITA_FIELD_SHIFT))
+    else if (cbFn == (u32)((RC_ADDR_FIELD_HBLANK_CB | 1) + VITA_FIELD_SHIFT))
     {
         u32 fldOp0 = 0, fldOp1 = 0;
-        memcpy(&cbArg, ram + (u32)(0x1D110C + (VITA_BSS_SHIFT)) + 12u, 4);
-        memcpy(&fldOp0, ram + (u32)(0x1FB594 + VITA_FIELD_SHIFT), 4);
-        memcpy(&fldOp1, ram + (u32)(0x1FB5AE + VITA_FIELD_SHIFT), 4);
+        memcpy(&cbArg, ram + (u32)(RC_BSS_HBLANK_SYS_OFF + (VITA_BSS_SHIFT)) + 12u, 4);
+        memcpy(&fldOp0, ram + (u32)((RC_ADDR_FIELD_HBLANK_CB - 0x02000000) + VITA_FIELD_SHIFT), 4);
+        memcpy(&fldOp1, ram + (u32)((RC_ADDR_FIELD_HBLANK_CB + 0x1A - 0x02000000) + VITA_FIELD_SHIFT), 4);
         if (fldOp0 != 0x1C05B570u || fldOp1 != 0x4770BD70u)
             return false;
 
@@ -742,7 +723,7 @@ bool TrySkipEmptyFieldHBlankIRQ(ARMv5& arm9, bool fromStartHBlank) noexcept
         u32 slot0 = 0, slot1 = 0;
         memcpy(&slot0, ram + argOff + 12u, 4);
         memcpy(&slot1, ram + argOff + 24u, 4);
-        if (slot0 != (u32)(0x021FB5B1 + VITA_FIELD_SHIFT) || slot1 != (u32)(0x021FB5B1 + VITA_FIELD_SHIFT))
+        if (slot0 != (u32)(RC_ADDR_FIELD_HBLANK_DUMMY + VITA_FIELD_SHIFT) || slot1 != (u32)(RC_ADDR_FIELD_HBLANK_DUMMY + VITA_FIELD_SHIFT))
             return false;
     }
     else

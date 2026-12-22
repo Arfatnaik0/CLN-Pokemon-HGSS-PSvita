@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright 2026 ssrecomp / FullDex / PS Vita port contributors.
 // Modified 2026-11-28 for native-resolution foliage rendering and scene handoff.
+// Modified 2026-12-16 for de-interleaved translucent batching, anyOpaque culling, and plain translucent shader.
+// Modified 2026-12-17 for per-frame power-of-two clip W, solid c0=1 dilation, coplanar depth tie-breaking, and live alpha-state checks.
+// Modified 2026-12-20 for exact-plane XY-overlap coplanar ranking, 4x4 sub-tile opacity promotion, FP16-safe UV inset, and DS-scaled seam dilation.
 // PS Vita SGX543MP4+ hardware 3D renderer for ssrecomp widescreen view (via vitaGL / GLES2).
 #include "GPU3D_WideGpu_VitaGL.h"
 
@@ -36,11 +39,93 @@ struct VitaGLVert
 };
 static_assert(sizeof(VitaGLVert) == 48, "VitaGLVert stride");
 
+// Fast O(1)-cleared open-addressed table tracking overlapping Pass 1 polygons that share the
+// exact same (minW, maxW) depth plane (no >> 2 merging, so intentional offsets like conttree_b
+// vs tree04_2 never invert). Only polygons overlapping in screen XY increment rank, keeping
+// rank tiny across multi-chunk tree rows so east-side widescreen trees never saturate.
+struct CoplanarRankTable
+{
+    static constexpr u32 kCap = 1024u;
+    static constexpr u32 kMask = kCap - 1u;
+    static constexpr u32 kMaxIntervals = 8u;
+    static constexpr u8 kMaxRank = 15u;
+    static constexpr float kStepZ = 32.0f / 16777216.0f;
+
+    struct Interval
+    {
+        s16 x0, x1, y0, y1;
+        u8 rank;
+        u8 pad;
+    };
+    struct Bucket
+    {
+        u64 key;
+        u32 gen;
+        u8 count;
+        u8 nextEvict;
+        Interval ivs[kMaxIntervals];
+    };
+
+    Bucket buckets[kCap] = {};
+    u32 gen = 0u;
+
+    void Reset()
+    {
+        gen++;
+        if (gen == 0u)
+        {
+            for (u32 i = 0; i < kCap; i++) buckets[i].gen = 0u;
+            gen = 1u;
+        }
+    }
+
+    float NextTieZ(s32 minW, s32 maxW, s16 x0, s16 x1, s16 y0, s16 y1)
+    {
+        if (x1 < x0 || y1 < y0) return 0.0f;
+        const u64 key = ((u64)(u32)minW << 32) | (u32)maxW;
+        const u32 h = (u32)((key ^ (key >> 30)) * 0x9E3779B1u);
+        u32 slot = h & kMask;
+        for (u32 probe = 0; probe < 16u; probe++)
+        {
+            Bucket& b = buckets[slot];
+            if (b.gen != gen)
+            {
+                b.gen = gen;
+                b.key = key;
+                b.count = 1u;
+                b.nextEvict = 0u;
+                b.ivs[0] = { x0, x1, y0, y1, 0u, 0u };
+                return 0.0f;
+            }
+            if (b.key == key)
+            {
+                int bestRank = 0;
+                for (u32 i = 0; i < b.count; i++)
+                {
+                    const Interval& iv = b.ivs[i];
+                    if (iv.x1 >= x0 && iv.x0 <= x1 && iv.y1 >= y0 && iv.y0 <= y1)
+                    {
+                        const int cand = (int)iv.rank + 1;
+                        if (cand > bestRank) bestRank = cand;
+                    }
+                }
+                const u8 rank = (u8)std::min<int>(bestRank, kMaxRank);
+                const u32 dst = (b.count < kMaxIntervals) ? b.count++ : (u32)(b.nextEvict++ % kMaxIntervals);
+                b.ivs[dst] = { x0, x1, y0, y1, rank, 0u };
+                return (float)rank * kStepZ;
+            }
+            slot = (slot + 1u) & kMask;
+        }
+        return 0.0f;
+    }
+};
+
 struct VitaGLBatch
 {
     u32 first = 0;
     u32 count = 0;
     u64 texKey = 0;       // 0 = untextured (white dummy tex)
+    u16 subOpaqueMask = 0; // 4x4 UV sub-tile opacity mask for early Pass 1A promotion
     u8 pixels = 0;        // 0=all, 1=opaque only, 2=translucent only
     bool fullAlpha = false; // polygon alpha is one
     bool decal = false;     // texture alpha controls color only
@@ -56,10 +141,12 @@ struct PendingTexUpload
     u64 key = 0;
     u16 w = 0;
     u16 h = 0;
+    u16 opaqueGrid = 0;
     u8 wrapS = 0;         // 0=clamp, 1=repeat, 2=mirror
     u8 wrapT = 0;
     bool allOpaque = true;
     bool binaryAlpha = true;
+    bool anyOpaque = true;
     std::vector<u32> rgba;
 };
 
@@ -90,10 +177,41 @@ struct CpuTexMeta
     u64 key = 0;
     u32 tex0 = 0, tex1 = 0, pal0 = 0, pal1 = 0;
     u64 lastBuild = 0;
+    u16 opaqueGrid = 0;
     bool occupied = false;
     bool valid = false;
     bool allOpaque = false;
+    bool anyOpaque = true;
 };
+
+static inline u16 ComputeSubOpaqueMask(const s16 (*uv)[2], u32 nv, u32 texParam, u16 opaqueGrid) noexcept
+{
+    if (opaqueGrid == 0u || nv < 3u) return 0u;
+    if (opaqueGrid == 0xFFFFu) return 0xFFFFu;
+    const s32 tw = 8 << ((texParam >> 20) & 7u);
+    const s32 th = 8 << ((texParam >> 23) & 7u);
+    s32 minU = uv[0][0], maxU = uv[0][0], minV = uv[0][1], maxV = uv[0][1];
+    for (u32 k = 1; k < nv; k++)
+    {
+        if (uv[k][0] < minU) minU = uv[k][0];
+        if (uv[k][0] > maxU) maxU = uv[k][0];
+        if (uv[k][1] < minV) minV = uv[k][1];
+        if (uv[k][1] > maxV) maxV = uv[k][1];
+    }
+    if (maxU <= minU || maxV <= minV || minU < 0 || minV < 0 || maxU > tw * 16 || maxV > th * 16)
+        return 0u;
+    const int shiftX = __builtin_ctz((u32)tw) - 2;
+    const int shiftY = __builtin_ctz((u32)th) - 2;
+    const int x0 = (minU >> 4) >> shiftX;
+    const int x1 = ((maxU - 1) >> 4) >> shiftX;
+    const int y0 = (minV >> 4) >> shiftY;
+    const int y1 = ((maxV - 1) >> 4) >> shiftY;
+    u16 mask = 0u;
+    for (int y = y0; y <= y1; y++)
+        for (int x = x0; x <= x1; x++)
+            mask |= (u16)(1u << ((y << 2) | x));
+    return ((opaqueGrid & mask) == mask) ? mask : 0u;
+}
 
 static inline u32 HashTexKey(u64 key) noexcept
 {
@@ -257,6 +375,12 @@ void DecodeTextureRGBA8(const u8* texMem, const u8* palMem, u32 texParam, u32 te
     const u32 alpha0 = (texParam & (1u << 29)) ? 0u : 31u;
     const u32 format = (texParam >> 26) & 7u;
 
+    const u32 widthMask = (u32)(width - 1);
+    const int shiftX = __builtin_ctz((u32)width) - 2;
+    const int shiftY = __builtin_ctz((u32)height) - 2;
+    const int rowShift = shiftX + 2 + shiftY;
+    u16 opaqueGrid = 0xFFFFu;
+
     switch (format)
     {
     case 3: // 16-color (dominant battle sprites & overworld textures)
@@ -273,12 +397,30 @@ void DecodeTextureRGBA8(const u8* texMem, const u8* palMem, u32 texParam, u32 te
             const u32 b = texMem[(vramaddr + bi) & 0x7FFFFu];
             const u32 p0 = b & 0xFu;
             const u32 p1 = b >> 4;
-            if (p0 == 0u || p1 == 0u) anyZero = true;
+            if (p0 == 0u || p1 == 0u)
+            {
+                anyZero = true;
+                if (alpha0 == 0u)
+                {
+                    if (p0 == 0u)
+                    {
+                        const u32 pos0 = bi * 2u;
+                        opaqueGrid &= (u16)~(1u << (((pos0 >> rowShift) << 2) | ((pos0 & widthMask) >> shiftX)));
+                    }
+                    if (p1 == 0u)
+                    {
+                        const u32 pos1 = bi * 2u + 1u;
+                        opaqueGrid &= (u16)~(1u << (((pos1 >> rowShift) << 2) | ((pos1 & widthMask) >> shiftX)));
+                    }
+                }
+            }
             out[bi * 2u] = palLut[p0];
             out[bi * 2u + 1u] = palLut[p1];
         }
         up.allOpaque = (alpha0 == 31u) || !anyZero;
+        up.opaqueGrid = up.allOpaque ? 0xFFFFu : opaqueGrid;
         up.binaryAlpha = true;
+        up.anyOpaque = true;
         return;
     }
     case 4: // 256-color
@@ -292,11 +434,18 @@ void DecodeTextureRGBA8(const u8* texMem, const u8* palMem, u32 texParam, u32 te
         for (u32 pos = 0; pos < texels; pos++)
         {
             const u32 px = texMem[(vramaddr + pos) & 0x7FFFFu];
-            if (px == 0u) anyZero = true;
+            if (px == 0u)
+            {
+                anyZero = true;
+                if (alpha0 == 0u)
+                    opaqueGrid &= (u16)~(1u << (((pos >> rowShift) << 2) | ((pos & widthMask) >> shiftX)));
+            }
             out[pos] = palLut[px];
         }
         up.allOpaque = (alpha0 == 31u) || !anyZero;
+        up.opaqueGrid = up.allOpaque ? 0xFFFFu : opaqueGrid;
         up.binaryAlpha = true;
+        up.anyOpaque = true;
         return;
     }
     case 2: // 4-color
@@ -312,14 +461,29 @@ void DecodeTextureRGBA8(const u8* texMem, const u8* palMem, u32 texParam, u32 te
         {
             const u32 b = texMem[(vramaddr + bi) & 0x7FFFFu];
             const u32 p0 = b & 3u, p1 = (b >> 2) & 3u, p2 = (b >> 4) & 3u, p3 = (b >> 6) & 3u;
-            if (p0 == 0u || p1 == 0u || p2 == 0u || p3 == 0u) anyZero = true;
+            if (p0 == 0u || p1 == 0u || p2 == 0u || p3 == 0u)
+            {
+                anyZero = true;
+                if (alpha0 == 0u)
+                {
+                    const u32 ps[4] = { p0, p1, p2, p3 };
+                    for (u32 j = 0; j < 4u; j++)
+                        if (ps[j] == 0u)
+                        {
+                            const u32 pos = bi * 4u + j;
+                            opaqueGrid &= (u16)~(1u << (((pos >> rowShift) << 2) | ((pos & widthMask) >> shiftX)));
+                        }
+                }
+            }
             out[bi * 4u + 0u] = palLut[p0];
             out[bi * 4u + 1u] = palLut[p1];
             out[bi * 4u + 2u] = palLut[p2];
             out[bi * 4u + 3u] = palLut[p3];
         }
         up.allOpaque = (alpha0 == 31u) || !anyZero;
+        up.opaqueGrid = up.allOpaque ? 0xFFFFu : opaqueGrid;
         up.binaryAlpha = true;
+        up.anyOpaque = true;
         return;
     }
     case 1: // A3I5
@@ -328,18 +492,25 @@ void DecodeTextureRGBA8(const u8* texMem, const u8* palMem, u32 texParam, u32 te
         const u32 pbase = texPal << 4;
         for (u32 i = 0; i < 32u; i++)
             rgbLut[i] = RgbaFrom555(pal16(pbase + (i << 1)), 0u);
-        u32 alphaAnd = 31u, partial = 0u;
+        u32 alphaAnd = 31u, partial = 0u, anyFull = 0u;
         for (u32 pos = 0; pos < texels; pos++)
         {
             const u32 pixel = texMem[(vramaddr + pos) & 0x7FFFFu];
             const u32 alpha = ((pixel >> 3) & 0x1Cu) + (pixel >> 6);
             alphaAnd &= alpha;
-            partial |= (alpha != 0u && alpha != 31u);
+            if (alpha == 31u) anyFull = 1u;
+            else
+            {
+                if (alpha != 0u) partial = 1u;
+                opaqueGrid &= (u16)~(1u << (((pos >> rowShift) << 2) | ((pos & widthMask) >> shiftX)));
+            }
             const u32 a8 = (alpha << 3) | (alpha >> 2);
             out[pos] = rgbLut[pixel & 0x1Fu] | (a8 << 24);
         }
         up.allOpaque = alphaAnd == 31u;
+        up.opaqueGrid = up.allOpaque ? 0xFFFFu : opaqueGrid;
         up.binaryAlpha = partial == 0u;
+        up.anyOpaque = anyFull != 0u;
         return;
     }
     case 6: // A5I3
@@ -348,18 +519,25 @@ void DecodeTextureRGBA8(const u8* texMem, const u8* palMem, u32 texParam, u32 te
         const u32 pbase = texPal << 4;
         for (u32 i = 0; i < 8u; i++)
             rgbLut[i] = RgbaFrom555(pal16(pbase + (i << 1)), 0u);
-        u32 alphaAnd = 31u, partial = 0u;
+        u32 alphaAnd = 31u, partial = 0u, anyFull = 0u;
         for (u32 pos = 0; pos < texels; pos++)
         {
             const u32 pixel = texMem[(vramaddr + pos) & 0x7FFFFu];
             const u32 alpha = pixel >> 3;
             alphaAnd &= alpha;
-            partial |= (alpha != 0u && alpha != 31u);
+            if (alpha == 31u) anyFull = 1u;
+            else
+            {
+                if (alpha != 0u) partial = 1u;
+                opaqueGrid &= (u16)~(1u << (((pos >> rowShift) << 2) | ((pos & widthMask) >> shiftX)));
+            }
             const u32 a8 = (alpha << 3) | (alpha >> 2);
             out[pos] = rgbLut[pixel & 7u] | (a8 << 24);
         }
         up.allOpaque = alphaAnd == 31u;
+        up.opaqueGrid = up.allOpaque ? 0xFFFFu : opaqueGrid;
         up.binaryAlpha = partial == 0u;
+        up.anyOpaque = anyFull != 0u;
         return;
     }
     case 7: // Direct 16-bit
@@ -370,10 +548,14 @@ void DecodeTextureRGBA8(const u8* texMem, const u8* palMem, u32 texParam, u32 te
             const u32 color = tex16(vramaddr + (pos << 1));
             const u32 alpha = (color & 0x8000u) ? 31u : 0u;
             alphaAnd &= alpha;
+            if (alpha == 0u)
+                opaqueGrid &= (u16)~(1u << (((pos >> rowShift) << 2) | ((pos & widthMask) >> shiftX)));
             out[pos] = RgbaFrom555(color, alpha);
         }
         up.allOpaque = alphaAnd == 31u;
+        up.opaqueGrid = up.allOpaque ? 0xFFFFu : opaqueGrid;
         up.binaryAlpha = true;
+        up.anyOpaque = true;
         return;
     }
     default: // Format 5 (4x4 compressed) or invalid
@@ -430,12 +612,16 @@ void DecodeTextureRGBA8(const u8* texMem, const u8* palMem, u32 texParam, u32 te
                     }
                 }
                 alphaAnd &= alpha;
+                if (alpha < 31u)
+                    opaqueGrid &= (u16)~(1u << (((t >> shiftY) << 2) | (s >> shiftX)));
                 partial |= (alpha != 0u && alpha != 31u);
                 out[pos] = RgbaFrom555(color, alpha);
             }
         }
         up.allOpaque = alphaAnd == 31u;
+        up.opaqueGrid = up.allOpaque ? 0xFFFFu : opaqueGrid;
         up.binaryAlpha = partial == 0u;
+        up.anyOpaque = true;
         return;
     }
     }
@@ -475,21 +661,23 @@ struct GlTexEntry
     GLuint id = 0;
     u16 w = 0;
     u16 h = 0;
+    u16 opaqueGrid = 0;
     u64 lastFrame = 0;
-    bool allOpaque = true, binaryAlpha = true;
+    bool allOpaque = true, binaryAlpha = true, anyOpaque = true;
 };
 
 struct GlState
 {
     bool initialized = false;
     bool failed = false;
-    GLuint progModulate = 0, progCutout = 0;
+    GLuint progModulate = 0, progCutout = 0, progTransPlain = 0;
     GLuint progOpaque = 0;
     GLuint progAlpha = 0;
     GLuint progFogOnly = 0;
     GLuint progFogAlpha = 0;
     GLint locOpTex = -1, locOpFade = -1, locOpFog = -1;
     GLint locAlTex = -1, locAlFade = -1, locAlFog = -1, locAlRange = -1;
+    GLint locTpTex = -1, locTpRange = -1;
     GLint locFgFade = -1, locFgFog = -1;
     GLint locFaTex = -1, locFaFade = -1, locFaFog = -1, locFaRange = -1;
     GLuint whiteTex = 0;
@@ -661,6 +849,12 @@ bool InitGL()
     {
         g_gl.progModulate = linkModulate(false);
         g_gl.progCutout = linkModulate(true);
+        const char* transPlainCode =
+            "float4 main(uniform sampler2D u_tex, uniform float4 u_alphaRange, float4 c : COLOR, float4 uv : TEXCOORD0) : COLOR {"
+            " float4 t = tex2D(u_tex, uv.xy); float a = t.a * c.a;"
+            " if (a <= u_alphaRange.x || a > u_alphaRange.y) discard; return float4(t.rgb * c.rgb, a); }";
+        GLuint fsTp = CompileCgShader(GL_CG_FRAGMENT_SHADER_EXT, transPlainCode, "wide_trans_plain");
+        if (fsTp) { g_gl.progTransPlain = LinkCgProgram(vs, fsTp, "wide_trans_plain"); glDeleteShader(fsTp); }
         GLuint fsFg = CompileCgShader(GL_CG_FRAGMENT_SHADER_EXT, kFragFogOnlyCg, "wide_fs_fog");
         if (fsFg) { g_gl.progFogOnly = LinkCgProgram(vs, fsFg, "wide_fog"); glDeleteShader(fsFg); }
         GLuint fsFa = CompileCgShader(GL_CG_FRAGMENT_SHADER_EXT, kFragFogAlphaCg, "wide_fs_fog_alpha");
@@ -687,6 +881,12 @@ bool InitGL()
     g_gl.locAlFade = glGetUniformLocation(g_gl.progAlpha, "u_fade");
     g_gl.locAlFog = glGetUniformLocation(g_gl.progAlpha, "u_fogColor");
     g_gl.locAlRange = glGetUniformLocation(g_gl.progAlpha, "u_alphaRange");
+
+    if (g_gl.progTransPlain)
+    {
+        g_gl.locTpTex = glGetUniformLocation(g_gl.progTransPlain, "u_tex");
+        g_gl.locTpRange = glGetUniformLocation(g_gl.progTransPlain, "u_alphaRange");
+    }
 
     if (g_gl.progFogOnly)
     {
@@ -780,6 +980,8 @@ void UploadPendingTextures(const std::vector<PendingTexUpload>& uploads, const s
         auto& entry = g_gl.texCache.at(up.key);
         entry.allOpaque = up.allOpaque;
         entry.binaryAlpha = up.binaryAlpha;
+        entry.anyOpaque = up.anyOpaque;
+        entry.opaqueGrid = up.opaqueGrid;
         glBindTexture(GL_TEXTURE_2D, tid);
         if (reuseInPlace)
         {
@@ -1075,9 +1277,10 @@ bool BuildSceneRegs(const RenderRegs& g, Polygon* const* list, u32 count, int W,
     // collapse into ~7 bits of depth precision. Scaling 1/W by a positive frame-constant wScale
     // preserves exact linear screen-space 1/W ordering while utilizing the full 24-bit depth buffer.
     float wScale = 1.0f;
-    if (sc.wDepth)
+    float maxFrameW = 1.0f;
     {
         float minFrameW = (float)std::max<u32>(clearDepth, 1u);
+        float minFrameWAny = minFrameW;
         for (u32 i = 0; i < count; i++)
         {
             const Polygon* poly = list[i];
@@ -1087,12 +1290,28 @@ bool BuildSceneRegs(const RenderRegs& g, Polygon* const* list, u32 count, int W,
             const u32 nv = std::min<u32>(poly->NumVertices, 10u);
             for (u32 k = 0; k < nv; k++)
             {
-                const float wz = (float)poly->FinalZ[k];
-                if (wz >= 1.0f && wz < minFrameW) minFrameW = wz;
+                const float pw0 = (float)poly->Vertices[k]->Position[3];
+                const float pw1 = (float)poly->FinalW[k];
+                if (pw0 > maxFrameW) maxFrameW = pw0;
+                if (pw1 > maxFrameW) maxFrameW = pw1;
+                if (sc.wDepth)
+                {
+                    const float wz = (float)poly->FinalZ[k];
+                    if (wz >= 64.0f && wz < minFrameW) minFrameW = wz;
+                    if (wz >= 1.0f && wz < minFrameWAny) minFrameWAny = wz;
+                }
             }
         }
-        wScale = std::max(1.0f, 0.5f * minFrameW);
+        if (sc.wDepth)
+        {
+            if (minFrameW >= (float)std::max<u32>(clearDepth, 1u) && minFrameWAny < minFrameW)
+                minFrameW = minFrameWAny;
+            wScale = std::max(1.0f, 0.5f * minFrameW);
+        }
     }
+    int frameWExp = 0;
+    std::frexpf(maxFrameW, &frameWExp);
+    const float invFrameW = std::ldexpf(1.0f, -frameWExp);
     sc.clearDepthVal = sc.wDepth
         ? std::min(1.0f, wScale / (float)std::max<u32>(clearDepth, 1u))
         : ((float)clearDepth * (1.0f / 16777216.0f));
@@ -1141,13 +1360,33 @@ bool BuildSceneRegs(const RenderRegs& g, Polygon* const* list, u32 count, int W,
     // 1-entry MRU cache + flat L2-resident table avoids unordered_map overhead on Core 3!
     u64 lastTexKey = ~0ull;
     bool lastTexOpaque = true;
-    auto ensureTexture = [&](u32 texParam, u32 texPal, bool* outAllOpaque = nullptr) -> u64 {
+    bool lastTexAnyOpaque = true;
+    u16 lastTexOpaqueGrid = 0xFFFFu;
+    auto ensureTexture = [&](u32 texParam, u32 texPal, bool* outAllOpaque = nullptr, bool* outAnyOpaque = nullptr, u16* outOpaqueGrid = nullptr) -> u64 {
         const u32 fmt = (texParam >> 26) & 7u;
-        if (!texturing || fmt == 0) { if (outAllOpaque) *outAllOpaque = true; return 0ull; }
+        if (!texturing || fmt == 0)
+        {
+            if (outAllOpaque) *outAllOpaque = true;
+            if (outAnyOpaque) *outAnyOpaque = true;
+            if (outOpaqueGrid) *outOpaqueGrid = 0xFFFFu;
+            return 0ull;
+        }
         const u64 key = (u64)(texParam & 0x3FFFFFFFu) | ((u64)(fmt == 7u ? 0u : texPal) << 32);
-        if (key == lastTexKey) { if (outAllOpaque) *outAllOpaque = lastTexOpaque; return key; }
+        if (key == lastTexKey)
+        {
+            if (outAllOpaque) *outAllOpaque = lastTexOpaque;
+            if (outAnyOpaque) *outAnyOpaque = lastTexAnyOpaque;
+            if (outOpaqueGrid) *outOpaqueGrid = lastTexOpaqueGrid;
+            return key;
+        }
         CpuTexMeta* meta = FindOrInsertCpuTex(key);
-        if (!meta) { if (outAllOpaque) *outAllOpaque = false; return 0ull; }
+        if (!meta)
+        {
+            if (outAllOpaque) *outAllOpaque = false;
+            if (outAnyOpaque) *outAnyOpaque = true;
+            if (outOpaqueGrid) *outOpaqueGrid = 0u;
+            return 0ull;
+        }
         meta->lastBuild = g_buildCounter;
         if (!meta->valid)
         {
@@ -1163,12 +1402,18 @@ bool BuildSceneRegs(const RenderRegs& g, Polygon* const* list, u32 count, int W,
             up.rgba.resize((size_t)tw * th);
             DecodeTextureRGBA8(texMem, palMem, texParam, texPal, up);
             meta->allOpaque = up.allOpaque;
+            meta->anyOpaque = up.anyOpaque;
+            meta->opaqueGrid = up.opaqueGrid;
             newUploads.push_back(std::move(up));
             meta->valid = true;
         }
         lastTexKey = key;
         lastTexOpaque = meta->allOpaque;
+        lastTexAnyOpaque = meta->anyOpaque;
+        lastTexOpaqueGrid = meta->opaqueGrid;
         if (outAllOpaque) *outAllOpaque = meta->allOpaque;
+        if (outAnyOpaque) *outAnyOpaque = meta->anyOpaque;
+        if (outOpaqueGrid) *outOpaqueGrid = meta->opaqueGrid;
         return key;
     };
 
@@ -1188,7 +1433,9 @@ bool BuildSceneRegs(const RenderRegs& g, Polygon* const* list, u32 count, int W,
 
     const float invHalfW = 2.0f / (float)W;
     const float invHalfH = 2.0f / (float)H;
-    auto appendPoly = [&](const Polygon* poly, u64 texKey, s32 depthBias, bool dilateSeam) {
+    static thread_local CoplanarRankTable coplanarRanks;
+    coplanarRanks.Reset();
+    auto appendPoly = [&](const Polygon* poly, u64 texKey, s32 depthBias, bool dilateSeam, float tieZ) {
         const u32 attr = poly->Attr;
         const u32 polyAlphaRaw = (attr >> 16) & 31u;
         const float polyAlpha = (polyAlphaRaw == 0u ? 31.0f : (float)polyAlphaRaw) * (1.0f / 31.0f);
@@ -1220,7 +1467,6 @@ bool BuildSceneRegs(const RenderRegs& g, Polygon* const* list, u32 count, int W,
             if (std::fabs(rawNdcX - hiNdcX) > 0.008f || std::fabs(rawNdcY - hiNdcY) > 0.008f)
                 useExactClip = false;
         }
-        float maxPolyW = 0.0f;
         for (u32 i = 0; i < nv; i++)
         {
             const Vertex* vtx = poly->Vertices[i];
@@ -1229,7 +1475,7 @@ bool BuildSceneRegs(const RenderRegs& g, Polygon* const* list, u32 count, int W,
             {
                 // FinalZ holds continuous wshifted in W-buffer mode (FinalW has per-polygon wsize shifts).
                 const float effW = std::max(1.0f, (float)poly->FinalZ[i] - (float)depthBias);
-                z01 = std::min(1.0f, wScale / effW);
+                z01 = std::max(0.0f, std::min(1.0f, wScale / effW) - tieZ);
             }
             else
             {
@@ -1260,25 +1506,26 @@ bool BuildSceneRegs(const RenderRegs& g, Polygon* const* list, u32 count, int W,
             }
 
             VitaGLVert& o = v[i];
+            // Scale clip coords by one per-frame power-of-two invFrameW (zero mantissa rounding!)
+            // so shared vertices between adjacent polygons remain 100% bit-identical on SGX543MP4+.
             if (useExactClip)
             {
                 const float rw = (float)vtx->Position[3];
-                o.px = (float)vtx->Position[0];
-                o.py = (float)vtx->Position[1];
-                o.pz = ndcZ * rw;
-                o.pw = rw;
+                o.px = (float)vtx->Position[0] * invFrameW;
+                o.py = (float)vtx->Position[1] * invFrameW;
+                o.pz = (ndcZ * rw) * invFrameW;
+                o.pw = rw * invFrameW;
             }
             else
             {
                 const float w = poly->FinalW[i] > 0 ? (float)poly->FinalW[i] : 1.0f;
                 const float ndcX = (float)vtx->HiresPosition[0] * invX - 1.0f;
                 const float ndcY = 1.0f - (float)vtx->HiresPosition[1] * invY;
-                o.px = ndcX * w;
-                o.py = ndcY * w;
-                o.pz = ndcZ * w;
-                o.pw = w;
+                o.px = (ndcX * w) * invFrameW;
+                o.py = (ndcY * w) * invFrameW;
+                o.pz = (ndcZ * w) * invFrameW;
+                o.pw = w * invFrameW;
             }
-            if (o.pw > maxPolyW) maxPolyW = o.pw;
             o.r = (float)vr * (1.0f / 63.0f);
             o.g = (float)vg * (1.0f / 63.0f);
             o.b = (float)vb * (1.0f / 63.0f);
@@ -1287,19 +1534,6 @@ bool BuildSceneRegs(const RenderRegs& g, Polygon* const* list, u32 count, int W,
             o.v = (float)vtx->TexCoords[1] * invTexH;
             o.fog = polyFog ? EvalFogFactor((u32)std::max(0, poly->FinalZ[i]), g.RenderFogOffset, g.RenderFogShift, g.RenderFogDensityTable) : 0.0f;
             o.mode = modeVal;
-        }
-        // Normalize homogeneous clip coordinates per polygon so SGX543MP4+ receives well-conditioned
-        // pw in (0, 1] instead of raw DS 20.12 W (~2M..3.2M), preserving exact projective interpolation.
-        if (maxPolyW > 1e-4f)
-        {
-            const float invMaxW = 1.0f / maxPolyW;
-            for (u32 i = 0; i < nv; i++)
-            {
-                v[i].px *= invMaxW;
-                v[i].py *= invMaxW;
-                v[i].pz *= invMaxW;
-                v[i].pw *= invMaxW;
-            }
         }
 
         // Clip-space frustum cull: reject polygons strictly outside [-pw, +pw] in X or Y
@@ -1330,14 +1564,18 @@ bool BuildSceneRegs(const RenderRegs& g, Polygon* const* list, u32 count, int W,
             for (u32 i = 0; i < nv; i++) { uCen += v[i].u; vCen += v[i].v; }
             uCen *= invN;
             vCen *= invN;
+            // invTexW/H include the 1/16 fixed-point texel scale, so 4*invTex is 0.25 texels
+            // (>= 8 FP16 ULPs on 32x32 tiles) while keeping GL_NEAREST strictly inside each texel.
+            const float maxInsetU = 4.0f * invTexW;
+            const float maxInsetV = 4.0f * invTexH;
             for (u32 i = 0; i < nv; i++)
             {
                 const float du = uCen - v[i].u;
                 const float dv = vCen - v[i].v;
                 const float au = std::fabs(du);
                 const float av = std::fabs(dv);
-                if (au > 1e-6f) v[i].u += (du > 0.0f ? 1.0f : -1.0f) * std::min(au * 0.0005f, 0.0005f);
-                if (av > 1e-6f) v[i].v += (dv > 0.0f ? 1.0f : -1.0f) * std::min(av * 0.0005f, 0.0005f);
+                if (au > 1e-6f) v[i].u += (du > 0.0f ? 1.0f : -1.0f) * std::min(au * 0.125f, maxInsetU);
+                if (av > 1e-6f) v[i].v += (dv > 0.0f ? 1.0f : -1.0f) * std::min(av * 0.125f, maxInsetV);
             }
         }
 
@@ -1349,7 +1587,7 @@ bool BuildSceneRegs(const RenderRegs& g, Polygon* const* list, u32 count, int W,
             bool allPosW = true;
             for (u32 i = 0; i < nv; i++)
             {
-                if (v[i].pw <= 1e-4f) { allPosW = false; break; }
+                if (v[i].pw <= 1e-7f) { allPosW = false; break; }
                 const float iw = 1.0f / v[i].pw;
                 sx[i] = (v[i].px * iw * 0.5f + 0.5f) * (float)W;
                 sy[i] = (0.5f - v[i].py * iw * 0.5f) * (float)H;
@@ -1383,7 +1621,7 @@ bool BuildSceneRegs(const RenderRegs& g, Polygon* const* list, u32 count, int W,
                             nx[i] = ny[i] = 0.0f;
                         }
                     }
-                    constexpr float kMarginPx = 0.35f;
+                    const float marginPx = 0.36f * ((float)H * (1.0f / 192.0f));
                     for (u32 i = 0; i < nv; i++)
                     {
                         const u32 prev = (i == 0u) ? (nv - 1u) : (i - 1u);
@@ -1391,7 +1629,7 @@ bool BuildSceneRegs(const RenderRegs& g, Polygon* const* list, u32 count, int W,
                         const float by = ny[prev] + ny[i];
                         const float dot = nx[prev] * nx[i] + ny[prev] * ny[i];
                         const float denom = std::max(0.75f, 1.0f + dot);
-                        const float scMiter = kMarginPx / denom;
+                        const float scMiter = marginPx / denom;
                         const float ox = bx * scMiter;
                         const float oy = by * scMiter;
                         v[i].px += (ox * invHalfW) * v[i].pw;
@@ -1414,7 +1652,7 @@ bool BuildSceneRegs(const RenderRegs& g, Polygon* const* list, u32 count, int W,
     // Pass 1: Opaque non-decal polygons (sorted by early-Z + texture key to minimize state switches!)
     // Since hardware Z-buffer resolves opaque occlusion regardless of draw order (except rare exact-Z ties,
     // which DS resolves by first-drawn winning with GL_LESS — so we preserve game order within runs!).
-    auto pushBatch = [&](const Polygon* poly, u32 first, u32 vcnt, u64 texKey, u8 pixels, bool early, bool lequal, bool dwrite, u8 pid) {
+    auto pushBatch = [&](const Polygon* poly, u32 first, u32 vcnt, u64 texKey, u8 pixels, bool early, bool lequal, bool dwrite, u8 pid, u16 subOpaqueMask = 0u) {
         if (!vcnt) return;
         const u32 alpha = (poly->Attr >> 16) & 31u;
         const bool fullAlpha = alpha == 0 || alpha == 31;
@@ -1425,6 +1663,7 @@ bool BuildSceneRegs(const RenderRegs& g, Polygon* const* list, u32 count, int W,
         {
             VitaGLBatch& prev = sc.batches.back();
             if (prev.first + prev.count == first && prev.texKey == texKey && prev.pixels == pixels &&
+                prev.subOpaqueMask == subOpaqueMask &&
                 prev.fullAlpha == fullAlpha && prev.decal == decal && prev.unfogged == unfogged &&
                 prev.early == early && prev.depthLequal == lequal && prev.depthWrite == dwrite && prev.polyId == pid)
             {
@@ -1439,12 +1678,38 @@ bool BuildSceneRegs(const RenderRegs& g, Polygon* const* list, u32 count, int W,
         b.first = first;
         b.count = vcnt;
         b.texKey = texKey;
+        b.subOpaqueMask = subOpaqueMask;
         b.pixels = pixels;
         b.early = early;
         b.depthLequal = lequal;
         b.depthWrite = dwrite;
         b.polyId = pid;
         sc.batches.push_back(b);
+    };
+
+    auto calcPolyTieZ = [&](const Polygon* poly) -> float {
+        const u32 nv = std::min<u32>(poly->NumVertices, 10u);
+        s32 minW = poly->FinalZ[0], maxW = poly->FinalZ[0];
+        float sx0 = 1e9f, sx1 = -1e9f, sy0 = 1e9f, sy1 = -1e9f;
+        const float hScaleX = (float)W * (1.0f / 4096.0f);
+        const float hScaleY = (float)H * (1.0f / 3072.0f);
+        for (u32 k = 0; k < nv; k++)
+        {
+            if (poly->FinalZ[k] < minW) minW = poly->FinalZ[k];
+            if (poly->FinalZ[k] > maxW) maxW = poly->FinalZ[k];
+            const float sx = (float)poly->Vertices[k]->HiresPosition[0] * hScaleX;
+            const float sy = (float)poly->Vertices[k]->HiresPosition[1] * hScaleY;
+            if (sx < sx0) sx0 = sx;
+            if (sx > sx1) sx1 = sx;
+            if (sy < sy0) sy0 = sy;
+            if (sy > sy1) sy1 = sy;
+        }
+        return coplanarRanks.NextTieZ(
+            minW, maxW,
+            (s16)std::clamp<int>((int)std::floor(sx0), -4096, 4096),
+            (s16)std::clamp<int>((int)std::ceil(sx1), -4096, 4096),
+            (s16)std::clamp<int>((int)std::floor(sy0), -4096, 4096),
+            (s16)std::clamp<int>((int)std::ceil(sy1), -4096, 4096));
     };
 
     // Pass 1A: Solid opaque polygons (early == true, never discards) drawn FIRST so SGX543MP4+
@@ -1462,13 +1727,35 @@ bool BuildSceneRegs(const RenderRegs& g, Polygon* const* list, u32 count, int W,
         const Polygon* poly = list[i];
         if (!drawable(poly) || !frontFirst(poly)) continue;
         bool texOpaque = false;
-        const u64 texKey = ensureTexture(poly->TexParam, poly->TexPalette, &texOpaque);
+        u16 texOpaqueGrid = 0u;
+        const u64 texKey = ensureTexture(poly->TexParam, poly->TexPalette, &texOpaque, nullptr, &texOpaqueGrid);
+        u16 subMask = 0u;
         if (neverDiscards(poly, texOpaque))
         {
+            subMask = 0xFFFFu;
+        }
+        else if (texKey != 0ull && texOpaqueGrid != 0u && g.RenderAlphaRef < 31u)
+        {
+            const u32 polyAlpha = (poly->Attr >> 16) & 31u;
+            if (polyAlpha == 31u || polyAlpha == 0u)
+            {
+                s16 uvs[10][2];
+                const u32 nv = std::min<u32>(poly->NumVertices, 10u);
+                for (u32 k = 0; k < nv; k++)
+                {
+                    uvs[k][0] = poly->Vertices[k]->TexCoords[0];
+                    uvs[k][1] = poly->Vertices[k]->TexCoords[1];
+                }
+                subMask = ComputeSubOpaqueMask(uvs, nv, poly->TexParam, texOpaqueGrid);
+            }
+        }
+        if (subMask != 0u)
+        {
+            const float tieZ = sc.wDepth ? calcPolyTieZ(poly) : 0.0f;
             const u32 first = (u32)sc.verts.size();
-            const bool dilate = sc.wDepth && !(poly->TexParam & (1u << 29));
-            appendPoly(poly, texKey, 0, dilate);
-            pushBatch(poly, first, (u32)sc.verts.size() - first, texKey, 0, true, false, true, 0);
+            const bool dilate = sc.wDepth;
+            appendPoly(poly, texKey, 0, dilate, tieZ);
+            pushBatch(poly, first, (u32)sc.verts.size() - first, texKey, 0, true, false, true, 0, subMask);
         }
         else
         {
@@ -1485,12 +1772,28 @@ bool BuildSceneRegs(const RenderRegs& g, Polygon* const* list, u32 count, int W,
     for (const CutoutItem& item : cutoutItems)
     {
         const Polygon* poly = list[item.polyIdx];
+        const float tieZ = sc.wDepth ? calcPolyTieZ(poly) : 0.0f;
         const u32 first = (u32)sc.verts.size();
-        appendPoly(poly, item.texKey, 0, false);
+        appendPoly(poly, item.texKey, 0, sc.wDepth, tieZ);
         pushBatch(poly, first, (u32)sc.verts.size() - first, item.texKey, 0, false, false, true, 0);
     }
 
-    // Pass 2: Decals & Translucent polygons strictly in game order
+    // Pass 2: Decals & Translucent polygons.
+    // De-interleave opaque decals/opaque texels (pixels=0/1) ahead of translucent texels (pixels=2)
+    // so PowerVR SGX543MP4+ TBDR never alternates punch-through and blended passes per polygon,
+    // and consecutive same-texture/same-polyId translucent polygons coalesce into single draw calls.
+    struct Pass2TransItem
+    {
+        const Polygon* poly;
+        u32 first;
+        u32 vcnt;
+        u64 texKey;
+        bool lequal;
+        bool writeDepth;
+        u8 pid;
+    };
+    static thread_local std::vector<Pass2TransItem> pass2Trans;
+    pass2Trans.clear();
     for (u32 i = 0; i < count; i++)
     {
         const Polygon* poly = list[i];
@@ -1498,22 +1801,25 @@ bool BuildSceneRegs(const RenderRegs& g, Polygon* const* list, u32 count, int W,
         const u32 attr = poly->Attr;
         const u32 polyAlpha = (attr >> 16) & 0x1Fu;
         const bool hasTrans = poly->Translucent && polyAlpha != 0u;
-        const bool hasOpaque = !poly->Translucent || polyAlpha == 31u || polyAlpha == 0u;
         const bool lequal = (attr & (1u << 14)) != 0;
         const s32 bias = lequal ? (poly->WBuffer ? 0xFF : 0x200) : 0;
         const bool writeDepth = !hasTrans || ((attr & (1u << 11)) != 0);
         const u8 pid = hasTrans ? (u8)(((attr >> 24) & 0x3Fu) + 1u) : 0u;
-        const u64 texKey = ensureTexture(poly->TexParam, poly->TexPalette);
+        bool texAnyOpaque = true;
+        const u64 texKey = ensureTexture(poly->TexParam, poly->TexPalette, nullptr, &texAnyOpaque);
+        const bool hasOpaque = !poly->Translucent || ((polyAlpha == 31u || polyAlpha == 0u) && texAnyOpaque);
 
         const u32 first = (u32)sc.verts.size();
-        appendPoly(poly, texKey, bias, false);
+        appendPoly(poly, texKey, bias, false, 0.0f);
         const u32 vcnt = (u32)sc.verts.size() - first;
         if (!vcnt) continue;
         if (hasOpaque)
             pushBatch(poly, first, vcnt, texKey, hasTrans ? 1u : 0u, false, lequal, true, 0);
         if (hasTrans)
-            pushBatch(poly, first, vcnt, texKey, 2u, false, lequal, writeDepth, pid);
+            pass2Trans.push_back({ poly, first, vcnt, texKey, lequal, writeDepth, pid });
     }
+    for (const Pass2TransItem& it : pass2Trans)
+        pushBatch(it.poly, it.first, it.vcnt, it.texKey, 2u, false, it.lequal, it.writeDepth, it.pid);
 
     if (sc.hasFogClearer && sc.clearFogged && sc.clearFogFactor > 0.0f)
     {
@@ -1706,6 +2012,8 @@ bool BuildSceneFromRaw(const RenderRegs& g,
     prep.reserve(curCount);
 
     float minFrameW = (float)std::max<u32>(clearDepth, 1u);
+    float minFrameWAny = minFrameW;
+    float maxFrameW = 1.0f;
 
     for (u32 i = 0; i < curCount; i++)
     {
@@ -1920,6 +2228,12 @@ bool BuildSceneFromRaw(const RenderRegs& g,
                 return true;
             };
             if (!clipZPlane(p, true) || !clipZPlane(p, false)) continue;
+            bool badW = false;
+            for (u32 k = 0; k < p.nv; k++)
+            {
+                if (p.pos[k][3] <= 0) { badW = true; break; }
+            }
+            if (badW) continue;
         }
         const u32 pnv = p.nv;
 
@@ -1930,12 +2244,14 @@ bool BuildSceneFromRaw(const RenderRegs& g,
         const u32 vpH = (cur.Viewport[1] - cur.Viewport[3] + 1u) & 0xFFu;
         p.fullVp = (cur.Viewport[0] == 0u && cur.Viewport[3] == 0u && vpW == 256u && vpH == 192u);
 
-        if (sc.wDepth)
+        for (u32 k = 0; k < pnv; k++)
         {
-            for (u32 k = 0; k < pnv; k++)
+            const float wz = (float)p.pos[k][3];
+            if (wz > maxFrameW) maxFrameW = wz;
+            if (sc.wDepth)
             {
-                const float wz = (float)p.pos[k][3];
-                if (wz >= 1.0f && wz < minFrameW) minFrameW = wz;
+                if (wz >= 64.0f && wz < minFrameW) minFrameW = wz;
+                if (wz >= 1.0f && wz < minFrameWAny) minFrameWAny = wz;
             }
         }
         if (p.translucent && autoSortTrans)
@@ -1959,7 +2275,12 @@ bool BuildSceneFromRaw(const RenderRegs& g,
         prep.push_back(p);
     }
 
+    if (sc.wDepth && minFrameW >= (float)std::max<u32>(clearDepth, 1u) && minFrameWAny < minFrameW)
+        minFrameW = minFrameWAny;
     const float wScale = sc.wDepth ? std::max(1.0f, 0.5f * minFrameW) : 1.0f;
+    int frameWExp = 0;
+    std::frexpf(maxFrameW, &frameWExp);
+    const float invFrameW = std::ldexpf(1.0f, -frameWExp);
     sc.clearDepthVal = sc.wDepth
         ? std::min(1.0f, wScale / (float)std::max<u32>(clearDepth, 1u))
         : ((float)clearDepth * (1.0f / 16777216.0f));
@@ -1986,13 +2307,33 @@ bool BuildSceneFromRaw(const RenderRegs& g,
     const u8* const palMem = g.PalMem;
     u64 lastTexKey = ~0ull;
     bool lastTexOpaque = true;
-    auto ensureTexture = [&](u32 texParam, u32 texPal, bool* outAllOpaque = nullptr) -> u64 {
+    bool lastTexAnyOpaque = true;
+    u16 lastTexOpaqueGrid = 0xFFFFu;
+    auto ensureTexture = [&](u32 texParam, u32 texPal, bool* outAllOpaque = nullptr, bool* outAnyOpaque = nullptr, u16* outOpaqueGrid = nullptr) -> u64 {
         const u32 fmt = (texParam >> 26) & 7u;
-        if (!texturing || fmt == 0u) { if (outAllOpaque) *outAllOpaque = true; return 0ull; }
+        if (!texturing || fmt == 0u)
+        {
+            if (outAllOpaque) *outAllOpaque = true;
+            if (outAnyOpaque) *outAnyOpaque = true;
+            if (outOpaqueGrid) *outOpaqueGrid = 0xFFFFu;
+            return 0ull;
+        }
         const u64 key = (u64)(texParam & 0x3FFFFFFFu) | ((u64)(fmt == 7u ? 0u : texPal) << 32);
-        if (key == lastTexKey) { if (outAllOpaque) *outAllOpaque = lastTexOpaque; return key; }
+        if (key == lastTexKey)
+        {
+            if (outAllOpaque) *outAllOpaque = lastTexOpaque;
+            if (outAnyOpaque) *outAnyOpaque = lastTexAnyOpaque;
+            if (outOpaqueGrid) *outOpaqueGrid = lastTexOpaqueGrid;
+            return key;
+        }
         CpuTexMeta* meta = FindOrInsertCpuTex(key);
-        if (!meta) { if (outAllOpaque) *outAllOpaque = false; return 0ull; }
+        if (!meta)
+        {
+            if (outAllOpaque) *outAllOpaque = false;
+            if (outAnyOpaque) *outAnyOpaque = true;
+            if (outOpaqueGrid) *outOpaqueGrid = 0u;
+            return 0ull;
+        }
         meta->lastBuild = g_buildCounter;
         if (!meta->valid)
         {
@@ -2008,12 +2349,18 @@ bool BuildSceneFromRaw(const RenderRegs& g,
             up.rgba.resize((size_t)tw * th);
             DecodeTextureRGBA8(texMem, palMem, texParam, texPal, up);
             meta->allOpaque = up.allOpaque;
+            meta->anyOpaque = up.anyOpaque;
+            meta->opaqueGrid = up.opaqueGrid;
             newUploads.push_back(std::move(up));
             meta->valid = true;
         }
         lastTexKey = key;
         lastTexOpaque = meta->allOpaque;
+        lastTexAnyOpaque = meta->anyOpaque;
+        lastTexOpaqueGrid = meta->opaqueGrid;
         if (outAllOpaque) *outAllOpaque = meta->allOpaque;
+        if (outAnyOpaque) *outAnyOpaque = meta->anyOpaque;
+        if (outOpaqueGrid) *outOpaqueGrid = meta->opaqueGrid;
         return key;
     };
 
@@ -2029,7 +2376,9 @@ bool BuildSceneFromRaw(const RenderRegs& g,
 
     const float invHalfW = 2.0f / (float)W;
     const float invHalfH = 2.0f / (float)H;
-    auto appendPoly = [&](const PrepPoly& p, u64 texKey, s32 depthBias, bool dilateSeam) {
+    static thread_local CoplanarRankTable coplanarRanks;
+    coplanarRanks.Reset();
+    auto appendPoly = [&](const PrepPoly& p, u64 texKey, s32 depthBias, bool dilateSeam, float tieZ) {
         const u32 attr = p.attr;
         const u32 polyAlphaRaw = (attr >> 16) & 31u;
         const float polyAlpha = (polyAlphaRaw == 0u ? 31.0f : (float)polyAlphaRaw) * (1.0f / 31.0f);
@@ -2054,7 +2403,6 @@ bool BuildSceneFromRaw(const RenderRegs& g,
 
         VitaGLVert v[6];
         const u32 nv = p.nv;
-        float maxPolyW = 0.0f;
         for (u32 k = 0; k < nv; k++)
         {
             const float rx = (float)p.pos[k][0];
@@ -2062,22 +2410,32 @@ bool BuildSceneFromRaw(const RenderRegs& g,
             const float rz = (float)p.pos[k][2];
             const float rw = (float)p.pos[k][3];
 
-            float z01;
+            float pzRaw;
             u32 fogZ = 0u;
             if (sc.wDepth)
             {
-                const float effW = std::max(1.0f, rw - (float)depthBias);
-                z01 = std::min(1.0f, wScale / effW);
                 fogZ = rw > 0.0f ? (u32)rw : 0u;
+                if (depthBias == 0 && rw >= wScale)
+                {
+                    // Exact W-buffer clip Z without (wScale/rw)*rw roundtrip rounding;
+                    // 1.0f + 2.0f * tieZ is bit-exact in float32 for rank*4-ULP D24S8 tie-breaking.
+                    pzRaw = std::clamp(2.0f * wScale - rw * (1.0f + 2.0f * tieZ), -rw, rw);
+                }
+                else
+                {
+                    const float effW = std::max(1.0f, rw - (float)depthBias);
+                    const float z01 = std::max(0.0f, std::min(1.0f, wScale / effW) - tieZ);
+                    pzRaw = (z01 * 2.0f - 1.0f) * rw;
+                }
             }
             else
             {
                 const float rawZ = (rw > 0.0f) ? (rz / rw) : 0.0f;
                 const float dsZ = std::clamp((rawZ * 0.5f + 0.5f) * 16777216.0f - (float)depthBias, 0.0f, 16777215.0f);
-                z01 = dsZ * (1.0f / 16777216.0f);
+                const float z01 = dsZ * (1.0f / 16777216.0f);
                 fogZ = (u32)dsZ;
+                pzRaw = (z01 * 2.0f - 1.0f) * rw;
             }
-            const float ndcZ = z01 * 2.0f - 1.0f;
 
             u32 vr = p.col[k][0] ? (((u32)p.col[k][0] << 1) + 1u) : 0u;
             u32 vg = p.col[k][1] ? (((u32)p.col[k][1] << 1) + 1u) : 0u;
@@ -2100,20 +2458,21 @@ bool BuildSceneFromRaw(const RenderRegs& g,
                 vb = (tc >> 9) & 0x3Eu; if (vb) vb++;
             }
 
+            // Scale clip coords by one per-frame power-of-two invFrameW (zero mantissa rounding!)
+            // so shared vertices between adjacent polygons remain 100% bit-identical on SGX543MP4+.
             VitaGLVert& o = v[k];
             if (p.fullVp)
             {
-                o.px = rx;
-                o.py = ry;
+                o.px = rx * invFrameW;
+                o.py = ry * invFrameW;
             }
             else
             {
-                o.px = rx * vpScaleX + rw * vpOffX;
-                o.py = ry * vpScaleY + rw * vpOffY;
+                o.px = (rx * vpScaleX + rw * vpOffX) * invFrameW;
+                o.py = (ry * vpScaleY + rw * vpOffY) * invFrameW;
             }
-            o.pz = ndcZ * rw;
-            o.pw = rw;
-            if (o.pw > maxPolyW) maxPolyW = o.pw;
+            o.pz = pzRaw * invFrameW;
+            o.pw = rw * invFrameW;
             o.r = (float)vr * (1.0f / 63.0f);
             o.g = (float)vg * (1.0f / 63.0f);
             o.b = (float)vb * (1.0f / 63.0f);
@@ -2124,18 +2483,6 @@ bool BuildSceneFromRaw(const RenderRegs& g,
             o.mode = modeVal;
         }
 
-        if (maxPolyW > 1e-4f)
-        {
-            const float invMaxW = 1.0f / maxPolyW;
-            for (u32 k = 0; k < nv; k++)
-            {
-                v[k].px *= invMaxW;
-                v[k].py *= invMaxW;
-                v[k].pz *= invMaxW;
-                v[k].pw *= invMaxW;
-            }
-        }
-
         if (texKey != 0ull && nv >= 3u)
         {
             float uCen = 0.0f, vCen = 0.0f;
@@ -2143,14 +2490,18 @@ bool BuildSceneFromRaw(const RenderRegs& g,
             for (u32 k = 0; k < nv; k++) { uCen += v[k].u; vCen += v[k].v; }
             uCen *= invN;
             vCen *= invN;
+            // invTexW/H include the 1/16 fixed-point texel scale, so 4*invTex is 0.25 texels
+            // (>= 8 FP16 ULPs on 32x32 tiles) while keeping GL_NEAREST strictly inside each texel.
+            const float maxInsetU = 4.0f * invTexW;
+            const float maxInsetV = 4.0f * invTexH;
             for (u32 k = 0; k < nv; k++)
             {
                 const float du = uCen - v[k].u;
                 const float dv = vCen - v[k].v;
                 const float au = std::fabs(du);
                 const float av = std::fabs(dv);
-                if (au > 1e-6f) v[k].u += (du > 0.0f ? 1.0f : -1.0f) * std::min(au * 0.0005f, 0.0005f);
-                if (av > 1e-6f) v[k].v += (dv > 0.0f ? 1.0f : -1.0f) * std::min(av * 0.0005f, 0.0005f);
+                if (au > 1e-6f) v[k].u += (du > 0.0f ? 1.0f : -1.0f) * std::min(au * 0.125f, maxInsetU);
+                if (av > 1e-6f) v[k].v += (dv > 0.0f ? 1.0f : -1.0f) * std::min(av * 0.125f, maxInsetV);
             }
         }
 
@@ -2160,7 +2511,7 @@ bool BuildSceneFromRaw(const RenderRegs& g,
             bool allPosW = true;
             for (u32 k = 0; k < nv; k++)
             {
-                if (v[k].pw <= 1e-4f) { allPosW = false; break; }
+                if (v[k].pw <= 1e-7f) { allPosW = false; break; }
                 const float iw = 1.0f / v[k].pw;
                 sx[k] = (v[k].px * iw * 0.5f + 0.5f) * (float)W;
                 sy[k] = (0.5f - v[k].py * iw * 0.5f) * (float)H;
@@ -2194,7 +2545,7 @@ bool BuildSceneFromRaw(const RenderRegs& g,
                             nx[k] = ny[k] = 0.0f;
                         }
                     }
-                    constexpr float kMarginPx = 0.35f;
+                    const float marginPx = 0.36f * ((float)H * (1.0f / 192.0f));
                     for (u32 k = 0; k < nv; k++)
                     {
                         const u32 prev = (k == 0u) ? (nv - 1u) : (k - 1u);
@@ -2202,7 +2553,7 @@ bool BuildSceneFromRaw(const RenderRegs& g,
                         const float by = ny[prev] + ny[k];
                         const float dot = nx[prev] * nx[k] + ny[prev] * ny[k];
                         const float denom = std::max(0.75f, 1.0f + dot);
-                        const float scMiter = kMarginPx / denom;
+                        const float scMiter = marginPx / denom;
                         v[k].px += (bx * scMiter * invHalfW) * v[k].pw;
                         v[k].py -= (by * scMiter * invHalfH) * v[k].pw;
                     }
@@ -2221,7 +2572,7 @@ bool BuildSceneFromRaw(const RenderRegs& g,
     sc.verts.reserve(prep.size() * 6);
     sc.batches.reserve(128);
 
-    auto pushBatch = [&](const PrepPoly& p, u32 first, u32 vcnt, u64 texKey, u8 pixels, bool early, bool lequal, bool dwrite, u8 pid) {
+    auto pushBatch = [&](const PrepPoly& p, u32 first, u32 vcnt, u64 texKey, u8 pixels, bool early, bool lequal, bool dwrite, u8 pid, u16 subOpaqueMask = 0u) {
         if (!vcnt) return;
         const u32 alpha = (p.attr >> 16) & 31u;
         const bool fullAlpha = alpha == 0u || alpha == 31u;
@@ -2232,6 +2583,7 @@ bool BuildSceneFromRaw(const RenderRegs& g,
         {
             VitaGLBatch& prev = sc.batches.back();
             if (prev.first + prev.count == first && prev.texKey == texKey && prev.pixels == pixels &&
+                prev.subOpaqueMask == subOpaqueMask &&
                 prev.fullAlpha == fullAlpha && prev.decal == decal && prev.unfogged == unfogged &&
                 prev.early == early && prev.depthLequal == lequal && prev.depthWrite == dwrite && prev.polyId == pid)
             {
@@ -2246,6 +2598,7 @@ bool BuildSceneFromRaw(const RenderRegs& g,
         b.first = first;
         b.count = vcnt;
         b.texKey = texKey;
+        b.subOpaqueMask = subOpaqueMask;
         b.pixels = pixels;
         b.early = early;
         b.depthLequal = lequal;
@@ -2254,7 +2607,51 @@ bool BuildSceneFromRaw(const RenderRegs& g,
         sc.batches.push_back(b);
     };
 
-    struct SolidItem { u32 idx; u64 texKey; u8 flags; };
+    auto calcPrepTieZ = [&](const PrepPoly& p) -> float {
+        s32 minW = p.pos[0][3], maxW = p.pos[0][3];
+        float vpScaleX = 1.0f, vpOffX = 0.0f, vpScaleY = 1.0f, vpOffY = 0.0f;
+        if (!p.fullVp)
+        {
+            const float vw = (float)((p.vp[2] - p.vp[0] + 1u) & 0x1FFu);
+            const float vh = (float)((p.vp[1] - p.vp[3] + 1u) & 0xFFu);
+            vpScaleX = vw * (1.0f / 256.0f);
+            vpOffX = ((float)p.vp[0] + 0.5f * vw) * (1.0f / 128.0f) - 1.0f;
+            vpScaleY = vh * (1.0f / 192.0f);
+            vpOffY = 1.0f - ((float)p.vp[3] + 0.5f * vh) * (1.0f / 96.0f);
+        }
+        float sx0 = 1e9f, sx1 = -1e9f, sy0 = 1e9f, sy1 = -1e9f;
+        for (u32 k = 0; k < p.nv; k++)
+        {
+            const s32 w = p.pos[k][3];
+            if (w < minW) minW = w;
+            if (w > maxW) maxW = w;
+            if (w > 0)
+            {
+                const float iw = 1.0f / (float)w;
+                float ndcX = (float)p.pos[k][0] * iw;
+                float ndcY = (float)p.pos[k][1] * iw;
+                if (!p.fullVp)
+                {
+                    ndcX = ndcX * vpScaleX + vpOffX;
+                    ndcY = ndcY * vpScaleY + vpOffY;
+                }
+                const float sx = (ndcX * 0.5f + 0.5f) * (float)W;
+                const float sy = (0.5f - ndcY * 0.5f) * (float)H;
+                if (sx < sx0) sx0 = sx;
+                if (sx > sx1) sx1 = sx;
+                if (sy < sy0) sy0 = sy;
+                if (sy > sy1) sy1 = sy;
+            }
+        }
+        return coplanarRanks.NextTieZ(
+            minW, maxW,
+            (s16)std::clamp<int>((int)std::floor(sx0), -4096, 4096),
+            (s16)std::clamp<int>((int)std::ceil(sx1), -4096, 4096),
+            (s16)std::clamp<int>((int)std::floor(sy0), -4096, 4096),
+            (s16)std::clamp<int>((int)std::ceil(sy1), -4096, 4096));
+    };
+
+    struct SolidItem { u32 idx; u64 texKey; u16 subOpaqueMask; u8 flags; };
     struct CutoutItem { u32 idx; u64 texKey; };
     static thread_local std::vector<SolidItem> solidItems;
     static thread_local std::vector<CutoutItem> cutoutItems;
@@ -2276,14 +2673,26 @@ bool BuildSceneFromRaw(const RenderRegs& g,
             continue;
         }
         bool texOpaque = false;
-        const u64 texKey = ensureTexture(p.texParam, p.texPal, &texOpaque);
+        u16 texOpaqueGrid = 0u;
+        const u64 texKey = ensureTexture(p.texParam, p.texPal, &texOpaque, nullptr, &texOpaqueGrid);
+        u16 subMask = 0u;
         if (neverDiscards(p, texOpaque))
+        {
+            subMask = 0xFFFFu;
+        }
+        else if (texKey != 0ull && texOpaqueGrid != 0u && g.RenderAlphaRef < 31u)
+        {
+            const u32 polyAlpha = (p.attr >> 16) & 31u;
+            if (polyAlpha == 31u || polyAlpha == 0u)
+                subMask = ComputeSubOpaqueMask(p.uv, p.nv, p.texParam, texOpaqueGrid);
+        }
+        if (subMask != 0u)
         {
             const u32 alpha = (p.attr >> 16) & 31u;
             const u8 fl = (u8)(((alpha == 0u || alpha == 31u) ? 1u : 0u) |
                                ((texKey && (p.attr & (1u << 4))) ? 2u : 0u) |
                                (!(fogEnabled && fogColorOn && (p.attr & (1u << 15))) ? 4u : 0u));
-            solidItems.push_back({ i, texKey, fl });
+            solidItems.push_back({ i, texKey, subMask, fl });
         }
         else
         {
@@ -2297,18 +2706,22 @@ bool BuildSceneFromRaw(const RenderRegs& g,
     for (const SolidItem& item : solidItems)
     {
         const PrepPoly& p = prep[item.idx];
+        const float tieZ = sc.wDepth ? calcPrepTieZ(p) : 0.0f;
         const u32 first = (u32)sc.verts.size();
-        const bool dilate = sc.wDepth && !(p.texParam & (1u << 29));
-        appendPoly(p, item.texKey, 0, dilate);
-        pushBatch(p, first, (u32)sc.verts.size() - first, item.texKey, 0, true, false, true, 0);
+        // Every solidItem passed neverDiscards() or 4x4 sub-tile opacity (e.g. nsandp straight borders).
+        const bool dilate = sc.wDepth;
+        appendPoly(p, item.texKey, 0, dilate, tieZ);
+        pushBatch(p, first, (u32)sc.verts.size() - first, item.texKey, 0, true, false, true, 0, item.subOpaqueMask);
     }
 
-    // Pass 1B: Cutout opaque polygons in submission order
+    // Pass 1B: Cutout opaque polygons in submission order (dilated in wDepth mode so corner
+    // path/snow/shoreline T-junctions over black clear void close while alpha=0 texels still discard).
     for (const CutoutItem& item : cutoutItems)
     {
         const PrepPoly& p = prep[item.idx];
+        const float tieZ = sc.wDepth ? calcPrepTieZ(p) : 0.0f;
         const u32 first = (u32)sc.verts.size();
-        appendPoly(p, item.texKey, 0, false);
+        appendPoly(p, item.texKey, 0, sc.wDepth, tieZ);
         pushBatch(p, first, (u32)sc.verts.size() - first, item.texKey, 0, false, false, true, 0);
     }
 
@@ -2319,7 +2732,7 @@ bool BuildSceneFromRaw(const RenderRegs& g,
         const u64 texKey = ensureTexture(p.texParam, p.texPal);
         const s32 bias = sc.wDepth ? 0xFF : 0x200;
         const u32 first = (u32)sc.verts.size();
-        appendPoly(p, texKey, bias, false);
+        appendPoly(p, texKey, bias, false, 0.0f);
         pushBatch(p, first, (u32)sc.verts.size() - first, texKey, 0, false, true, true, 0);
     }
 
@@ -2331,27 +2744,42 @@ bool BuildSceneFromRaw(const RenderRegs& g,
             return prep[a].sortYTop < prep[b].sortYTop;
         });
     }
+    struct RawTransItem
+    {
+        u32 idx;
+        u32 first;
+        u32 vcnt;
+        u64 texKey;
+        bool lequal;
+        bool writeDepth;
+        u8 pid;
+    };
+    static thread_local std::vector<RawTransItem> rawTrans;
+    rawTrans.clear();
     for (u32 idx : pass2Translucent)
     {
         const PrepPoly& p = prep[idx];
         const u32 attr = p.attr;
         const u32 polyAlpha = (attr >> 16) & 0x1Fu;
         const bool hasTrans = polyAlpha != 0u;
-        const bool hasOpaque = (polyAlpha == 31u || polyAlpha == 0u);
         const bool lequal = (attr & (1u << 14)) != 0;
         const s32 bias = lequal ? (sc.wDepth ? 0xFF : 0x200) : 0;
         const bool writeDepth = !hasTrans || ((attr & (1u << 11)) != 0);
         const u8 pid = hasTrans ? (u8)(((attr >> 24) & 0x3Fu) + 1u) : 0u;
-        const u64 texKey = ensureTexture(p.texParam, p.texPal);
+        bool texAnyOpaque = true;
+        const u64 texKey = ensureTexture(p.texParam, p.texPal, nullptr, &texAnyOpaque);
+        const bool hasOpaque = (polyAlpha == 31u || polyAlpha == 0u) && texAnyOpaque;
         const u32 first = (u32)sc.verts.size();
-        appendPoly(p, texKey, bias, false);
+        appendPoly(p, texKey, bias, false, 0.0f);
         const u32 vcnt = (u32)sc.verts.size() - first;
         if (!vcnt) continue;
         if (hasOpaque)
             pushBatch(p, first, vcnt, texKey, hasTrans ? 1u : 0u, false, lequal, true, 0);
         if (hasTrans)
-            pushBatch(p, first, vcnt, texKey, 2u, false, lequal, writeDepth, pid);
+            rawTrans.push_back({ idx, first, vcnt, texKey, lequal, writeDepth, pid });
     }
+    for (const RawTransItem& it : rawTrans)
+        pushBatch(prep[it.idx], it.first, it.vcnt, it.texKey, 2u, false, it.lequal, it.writeDepth, it.pid);
 
     if (sc.hasFogClearer && sc.clearFogged && sc.clearFogFactor > 0.0f)
     {
@@ -2586,6 +3014,10 @@ bool RenderScene(int vx, int vy, int vw, int vh, int outW, int outH, float fadeK
                 glUniform4f(g_gl.locAlFade, fadeScale, fadeScale, fadeScale, fadeAdd);
                 glUniform4f(g_gl.locAlFog, sc.fogColor[0], sc.fogColor[1], sc.fogColor[2], inlineFogScale);
             }
+            else if (prog == g_gl.progTransPlain)
+            {
+                glUniform1i(g_gl.locTpTex, 0);
+            }
             else if (prog == g_gl.progFogOnly)
             {
                 glUniform4f(g_gl.locFgFade, fadeScale, fadeScale, fadeScale, fadeAdd);
@@ -2625,7 +3057,9 @@ bool RenderScene(int vx, int vy, int vw, int vh, int outW, int outH, float fadeK
             const GlTexEntry* texture = bindTex(b.texKey);
             // Use the metadata of the bound GL texture. Ahead-of-time frames
             // can share a key with a newer upload that changed its alpha.
-            const bool solid = b.fullAlpha && (b.decal || !texture || texture->allOpaque);
+            const bool subOpaqueOk = b.early && b.subOpaqueMask != 0u && texture &&
+                                     ((texture->opaqueGrid & b.subOpaqueMask) == b.subOpaqueMask);
+            const bool solid = b.fullAlpha && (b.decal || !texture || texture->allOpaque || subOpaqueOk);
             const bool binary = solid || (b.fullAlpha && texture && texture->binaryAlpha);
             if (b.pixels == 2 && binary) continue;
             const bool passesOne = b.pixels == 1 || sc.alphaRef < 1.0f;
@@ -2637,7 +3071,7 @@ bool RenderScene(int vx, int vy, int vw, int vh, int outW, int outH, float fadeK
             const int dmask = b.depthWrite ? 1 : 0;
             if (curDepthMask != dmask) { curDepthMask = dmask; glDepthMask(b.depthWrite ? GL_TRUE : GL_FALSE); }
 
-            if (b.early || (solid && passesOne))
+            if (solid && passesOne)
             {
                 bindProg(plain && g_gl.progModulate ? g_gl.progModulate : g_gl.progOpaque);
                 if (curBlend) { glDisable(GL_BLEND); curBlend = false; }
@@ -2647,8 +3081,15 @@ bool RenderScene(int vx, int vy, int vw, int vh, int outW, int outH, float fadeK
             else if (b.pixels != 2)
             {
                 // Opaque cutout or opaque pixels of a mixed polygon
+                if (b.pixels == 1 && texture && !texture->anyOpaque) continue;
                 if (plain && binary && passesOne && g_gl.progCutout)
                     bindProg(g_gl.progCutout);
+                else if (plain && b.texKey != 0ull && g_gl.progTransPlain)
+                {
+                    bindProg(g_gl.progTransPlain);
+                    const float minA = (b.pixels == 1) ? 0.967f : sc.alphaRef;
+                    glUniform4f(g_gl.locTpRange, minA, 1.01f, 0.0f, 0.0f);
+                }
                 else
                 {
                     bindProg(g_gl.progAlpha);
@@ -2662,8 +3103,16 @@ bool RenderScene(int vx, int vy, int vw, int vh, int outW, int outH, float fadeK
             else
             {
                 // Translucent pixels (a <= 0.967f)
-                bindProg(g_gl.progAlpha);
-                glUniform4f(g_gl.locAlRange, sc.alphaRef, 0.967f, 0.0f, 0.0f);
+                if (plain && b.texKey != 0ull && g_gl.progTransPlain)
+                {
+                    bindProg(g_gl.progTransPlain);
+                    glUniform4f(g_gl.locTpRange, sc.alphaRef, 0.967f, 0.0f, 0.0f);
+                }
+                else
+                {
+                    bindProg(g_gl.progAlpha);
+                    glUniform4f(g_gl.locAlRange, sc.alphaRef, 0.967f, 0.0f, 0.0f);
+                }
                 const GLint ref = (GLint)(0x80u | b.polyId);
                 if (sc.blendEnabled)
                 {
@@ -2707,14 +3156,16 @@ bool RenderScene(int vx, int vy, int vw, int vh, int outW, int outH, float fadeK
                 // so fogged translucent batches never overwrite stencil 0 -> 1.
                 if (b.pixels == 2 && !b.unfogged) continue;
                 const GlTexEntry* texture = bindTex(b.texKey);
-                const bool solid = b.fullAlpha && (b.decal || !texture || texture->allOpaque);
+                const bool subOpaqueOk = b.early && b.subOpaqueMask != 0u && texture &&
+                                         ((texture->opaqueGrid & b.subOpaqueMask) == b.subOpaqueMask);
+                const bool solid = b.fullAlpha && (b.decal || !texture || texture->allOpaque || subOpaqueOk);
                 const bool binary = solid || (b.fullAlpha && texture && texture->binaryAlpha);
                 if (b.pixels == 2 && binary) continue;
                 const bool passesOne = b.pixels == 1 || sc.alphaRef < 1.0f;
                 const GLenum dfunc = (b.pixels == 2) ? transMaskFunc : GL_EQUAL;
                 if (curDepthFunc != dfunc) { curDepthFunc = dfunc; glDepthFunc(dfunc); }
                 glStencilFunc(GL_ALWAYS, b.unfogged ? 0 : 1, 0xFF);
-                if (b.early || (solid && passesOne))
+                if (solid && passesOne)
                 {
                     bindProg(g_gl.progModulate ? g_gl.progModulate : g_gl.progOpaque);
                 }
@@ -2749,13 +3200,15 @@ bool RenderScene(int vx, int vy, int vw, int vh, int outW, int outH, float fadeK
             {
                 if (b.unfogged) continue;
                 const GlTexEntry* texture = bindTex(b.texKey);
-                const bool solid = b.fullAlpha && (b.decal || !texture || texture->allOpaque);
+                const bool subOpaqueOk = b.early && b.subOpaqueMask != 0u && texture &&
+                                         ((texture->opaqueGrid & b.subOpaqueMask) == b.subOpaqueMask);
+                const bool solid = b.fullAlpha && (b.decal || !texture || texture->allOpaque || subOpaqueOk);
                 const bool binary = solid || (b.fullAlpha && texture && texture->binaryAlpha);
                 if (b.pixels == 2 && binary) continue;
                 const bool passesOne = b.pixels == 1 || sc.alphaRef < 1.0f;
                 const GLenum dfunc = (b.pixels == 2) ? transMaskFunc : GL_EQUAL;
                 if (curDepthFunc != dfunc) { curDepthFunc = dfunc; glDepthFunc(dfunc); }
-                if (b.early || (solid && passesOne))
+                if (solid && passesOne)
                 {
                     bindProg(g_gl.progFogOnly);
                 }
@@ -2832,6 +3285,7 @@ void ShutdownGL()
     }
     if (g_gl.progModulate) { glDeleteProgram(g_gl.progModulate); g_gl.progModulate = 0; }
     if (g_gl.progCutout) { glDeleteProgram(g_gl.progCutout); g_gl.progCutout = 0; }
+    if (g_gl.progTransPlain) { glDeleteProgram(g_gl.progTransPlain); g_gl.progTransPlain = 0; }
     if (g_gl.progFogOnly) { glDeleteProgram(g_gl.progFogOnly); g_gl.progFogOnly = 0; }
     if (g_gl.progFogAlpha) { glDeleteProgram(g_gl.progFogAlpha); g_gl.progFogAlpha = 0; }
     if (g_gl.progOpaque) { glDeleteProgram(g_gl.progOpaque); g_gl.progOpaque = 0; }

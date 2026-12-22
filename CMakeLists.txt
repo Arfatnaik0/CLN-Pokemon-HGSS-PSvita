@@ -8,21 +8,33 @@ if(NOT DEFINED CMAKE_TOOLCHAIN_FILE)
   endif()
 endif()
 
-set(VITA_GAME "HG" CACHE STRING "Target game: HG (HeartGold) or SS (SoulSilver)")
-set_property(CACHE VITA_GAME PROPERTY STRINGS HG SS)
-if(NOT VITA_GAME MATCHES "^(HG|SS)$")
-  message(FATAL_ERROR "VITA_GAME must be HG or SS (got '${VITA_GAME}')")
+set(VITA_GAME "HG" CACHE STRING "Target game: HG (HeartGold), SS (SoulSilver), or PT (Platinum)")
+set_property(CACHE VITA_GAME PROPERTY STRINGS HG SS PT)
+if(NOT VITA_GAME MATCHES "^(HG|SS|PT)$")
+  message(FATAL_ERROR "VITA_GAME must be HG, SS, or PT (got '${VITA_GAME}')")
 endif()
 
-set(VITA_LANG "EN" CACHE STRING "Target language: EN, ES, FR")
-set_property(CACHE VITA_LANG PROPERTY STRINGS EN ES FR)
+set(VITA_LANG "EN" CACHE STRING "Target language: EN, ES, FR, DE, IT")
+set_property(CACHE VITA_LANG PROPERTY STRINGS EN ES FR DE IT)
 string(TOLOWER "${VITA_LANG}" _vita_lang_lc)
 set(VITA_MAIN_SHIFT "0" CACHE STRING "ARM9 main SDK address delta vs EN")
 set(VITA_FIELD_SHIFT "0" CACHE STRING "ARM9 field overlay address delta vs EN")
 set(VITA_BSS_SHIFT "${VITA_FIELD_SHIFT}" CACHE STRING "ARM9 MainRAM BSS/global address delta vs EN")
+set(VITA_EARLY_SHIFT "0" CACHE STRING "ARM9 early-main address delta vs EN")
+set(VITA_RELEASE_VERSION "v1.0.0" CACHE STRING "Release version tag embedded in logs and build checks")
 option(VITA_BUILD_SELF_ONLY "Build only the game .self (skip VPK packaging for multi-language bundling)" OFF)
 
-if(VITA_GAME STREQUAL "SS")
+if(VITA_GAME STREQUAL "PT")
+  project(pokeplatinum_vita C CXX ASM)
+  set(VITA_APP_NAME "Pokemon Platinum")
+  set(VITA_TITLEID  "PKMNPT001")
+  set(VITA_DATA_DIR "PKMNPT")
+  set(VITA_GAME_DEF "VITA_GAME_PT=1")
+  add_compile_definitions(SSR_GAME_PLATINUM=1)
+  set(_default_gen_dir "${CMAKE_CURRENT_SOURCE_DIR}/gen_pt_${_vita_lang_lc}")
+  set(_default_arm7_dir "${CMAKE_CURRENT_SOURCE_DIR}/gen_vita_arm7_pt_${_vita_lang_lc}")
+  set(VITA_SCE_SYS_DIR "vita/sce_sys_pt")
+elseif(VITA_GAME STREQUAL "SS")
   project(pokesoulsilver_vita C CXX ASM)
   set(VITA_APP_NAME "Pokemon SoulSilver")
   set(VITA_TITLEID  "PKMNSS001")
@@ -56,7 +68,9 @@ add_compile_definitions(
   VITA_MAIN_SHIFT=${VITA_MAIN_SHIFT}
   VITA_FIELD_SHIFT=${VITA_FIELD_SHIFT}
   VITA_BSS_SHIFT=${VITA_BSS_SHIFT}
+  VITA_EARLY_SHIFT=${VITA_EARLY_SHIFT}
   VITA_LANG_STR="${VITA_LANG}"
+  VITA_RELEASE_VERSION_STR="${VITA_RELEASE_VERSION}"
 )
 
 if(DEFINED ENV{VITASDK})
@@ -98,7 +112,10 @@ set(ENABLE_LTO OFF CACHE BOOL "" FORCE)
 
 add_subdirectory(melonDS EXCLUDE_FROM_ALL)
 set_target_properties(core teakra PROPERTIES POSITION_INDEPENDENT_CODE OFF)
-target_include_directories(core PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/vita")
+target_include_directories(core PRIVATE
+  "${CMAKE_CURRENT_SOURCE_DIR}/vita"
+  "${CMAKE_CURRENT_SOURCE_DIR}/runtime"
+)
 target_compile_options(core PRIVATE
   $<$<COMPILE_LANGUAGE:C,CXX>:-O3 -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard -ffast-math -fno-exceptions>
 )

@@ -89,6 +89,7 @@ public:
         melonDS::u32 bgVramMask = 0;
         int bgVramUnit = -1;
         melonDS::u32 objVramMask = 0;
+        melonDS::u32 objVramSeq = 0;
         int objVramUnit = -1;
 #ifdef __vita__
         uint32_t bgContentVersion = 0;
@@ -279,9 +280,15 @@ public:
         C.flagsChanged = !sameFlags;
         C.prevValid = previousCapture;
         const bool sameOam = previousCapture && SameBlocks(C.oamCopy, renderer->OAMSnap[unitNum], 0x400);
+        const u32 curObjSeq = melonDS::rc_vram2d_obj_seq[unitNum];
+        const bool objSeqChanged = !previousCapture || C.objVramUnit != unitNum || C.objVramSeq != curObjSeq;
         if (!sharePixels) memcpy(C.pixelsCopy.data(), top.pixels, 256 * 192 * sizeof(uint32_t));
         if (!sameFlags) memcpy(C.flagsCopy.data(), top.flags, 256 * 192);
-        if (!sameFlags || !sameOam) memcpy(C.objPrioCopy.data(), renderer->ObjPrio[unitNum], 256 * 192);
+        if (!sameFlags || !sameOam || objSeqChanged)
+        {
+            memcpy(C.objPrioCopy.data(), renderer->ObjPrio[unitNum], 256 * 192);
+            C.objVramSeq = curObjSeq;
+        }
 #else
         if (!sharePixels) memcpy(C.pixelsCopy.data(), top.pixels, 256 * 192 * sizeof(uint32_t));
         memcpy(C.flagsCopy.data(), top.flags, 256 * 192);
@@ -823,10 +830,30 @@ public:
             }
 
             // 3. Fast HP-box edge flood-fill (skip 48 KB NEON mask build when flags & objPrio unchanged!)
+            const bool prevShift1 = CachedHpShift[1];
+            const bool prevShift2 = CachedHpShift[2];
+            const int prevY0_1 = CachedHpY0[0], prevY1_1 = CachedHpY1[0];
+            const int prevY0_2 = CachedHpY0[1], prevY1_2 = CachedHpY1[1];
             auto hpPixel = [&](int i) { return objPrioAt[i] == 0 && LayerClass(top.flags[i]) == LAYER_OBJ; };
             bool anyEdgeHp = false;
             for (int y = 0; y < 192 && !anyEdgeHp; y++)
                 if (hpPixel(y * 256) || hpPixel(y * 256 + 255)) anyEdgeHp = true;
+            // Allow up to 8px horizontal shake margin off the screen edge when an HP box was
+            // already shifted on the previous frame (prevents damage-hit shake teleport flicker).
+            if (!anyEdgeHp && prevShift1 && prevY0_1 <= prevY1_1)
+            {
+                const int ya = std::max(0, prevY0_1 - 6), yb = std::min(191, prevY1_1 + 6);
+                for (int y = ya; y <= yb && !anyEdgeHp; y++)
+                    for (int x = 1; x <= 8; x++)
+                        if (hpPixel(y * 256 + x)) { anyEdgeHp = true; break; }
+            }
+            if (!anyEdgeHp && prevShift2 && prevY0_2 <= prevY1_2)
+            {
+                const int ya = std::max(0, prevY0_2 - 6), yb = std::min(191, prevY1_2 + 6);
+                for (int y = ya; y <= yb && !anyEdgeHp; y++)
+                    for (int x = 247; x <= 254; x++)
+                        if (hpPixel(y * 256 + x)) { anyEdgeHp = true; break; }
+            }
 
             bool hpChanged = anyEdgeHp != CachedEdgeHp;
             if (anyEdgeHp && (hpChanged || C.flagsChanged || objPrioChanged || CachedHpMask.size() != 256 * 192))
@@ -893,6 +920,22 @@ public:
                         const int p = y * 256 + edgeX;
                         if (CachedHpMask[p] && !Label[p]) labelRun(y, edgeX);
                     }
+                    const bool hadPrev = (side == 1)
+                        ? (prevShift1 && prevY0_1 <= prevY1_1)
+                        : (prevShift2 && prevY0_2 <= prevY1_2);
+                    if (moved[side] == 0 && hadPrev)
+                    {
+                        const int ya = std::max(0, (side == 1 ? prevY0_1 : prevY0_2) - 6);
+                        const int yb = std::min(191, (side == 1 ? prevY1_1 : prevY1_2) + 6);
+                        const int xa = (side == 1) ? 1 : 247;
+                        const int xb = (side == 1) ? 8 : 254;
+                        for (int y = ya; y <= yb; ++y)
+                            for (int x = xa; x <= xb; ++x)
+                            {
+                                const int p = y * 256 + x;
+                                if (CachedHpMask[p] && !Label[p]) x = labelRun(y, x);
+                            }
+                    }
                     while (!Stack.empty())
                     {
                         const int run = Stack.back();
@@ -915,6 +958,21 @@ public:
                 if (moved[2] == 0 || moved[2] > 256 * 192 / 3) shift[2] = false;
                 for (int y = 0; y < 192; y++)
                     if (Label[y * 256] && Label[y * 256] == Label[y * 256 + 255]) shift[Label[y * 256]] = false;
+                CachedHpY0[0] = CachedHpY0[1] = 192;
+                CachedHpY1[0] = CachedHpY1[1] = -1;
+                for (int y = 0; y < 192; y++)
+                {
+                    if ((rowHasHp[y] & 1) && shift[1])
+                    {
+                        if (y < CachedHpY0[0]) CachedHpY0[0] = (int16_t)y;
+                        CachedHpY1[0] = (int16_t)y;
+                    }
+                    if ((rowHasHp[y] & 2) && shift[2])
+                    {
+                        if (y < CachedHpY0[1]) CachedHpY0[1] = (int16_t)y;
+                        CachedHpY1[1] = (int16_t)y;
+                    }
+                }
                 // Build center 256x192 shifted-HP mask (bit0=original HP erased, bit1=shifted HP stamped in center)
                 // for layered VitaGL 3D foreground overlay pass (only rebuilt when HP boxes change!).
                 CenterHpMask.assign(256 * 192, 0);
@@ -952,6 +1010,8 @@ public:
             else if (hpChanged && !anyEdgeHp)
             {
                 CenterHpMask.clear();
+                CachedHpY0[0] = CachedHpY0[1] = 192;
+                CachedHpY1[0] = CachedHpY1[1] = -1;
             }
 
             // 4. Single-pass direct output into Pixels (cached BG + CachedBgPrio + fast sprite overlay)
@@ -2071,11 +2131,16 @@ public:
         PrevHadEdgeSprite = false;
         CachedBgWidth = 0;
         CachedEdgeHp = false;
+        memset(CachedHpShift, 0, sizeof(CachedHpShift));
         memset(CachedHpRows, 0, sizeof(CachedHpRows));
+        CachedHpY0[0] = CachedHpY0[1] = 192;
+        CachedHpY1[0] = CachedHpY1[1] = -1;
 #endif
         Cap.bgVramSeq = 0;
         Cap.bgVramMask = 0;
         Cap.bgVramUnit = -1;
+        Cap.objVramSeq = 0;
+        Cap.objVramUnit = -1;
     }
 
 private:
@@ -2157,6 +2222,7 @@ private:
     bool CachedEdgeHp = false, CachedHpShift[3] = {};
     uint8_t CachedHpRows[192] = {};
     int16_t CachedHpX0[192][2], CachedHpX1[192][2];
+    int16_t CachedHpY0[2] = { 192, 192 }, CachedHpY1[2] = { -1, -1 };
 public:
     ~BattleWide()
     {

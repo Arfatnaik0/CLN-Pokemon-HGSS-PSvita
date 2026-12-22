@@ -1,6 +1,6 @@
 # Credits & Referenced Open-Source Repositories
 
-This PS Vita single-screen widescreen port of **Pokémon HeartGold & SoulSilver** (`PKMNHGSS1`) builds upon and adapts code, drivers, and architectural patterns from the following open-source projects:
+This PS Vita single-screen widescreen port of **Pokémon Platinum, HeartGold & SoulSilver** (`PKMNPT001` / `PKMNHG001` / `PKMNSS001`) builds upon and adapts code, drivers, and architectural patterns from the following open-source projects:
 
 | Project / Repository | License | Provenance & How It Was Used in This Port |
 | :--- | :--- | :--- |
@@ -9,6 +9,7 @@ This PS Vita single-screen widescreen port of **Pokémon HeartGold & SoulSilver*
 | **[Grarak/DSVita](https://github.com/Grarak/DSVita)** | GPLv3 | Adapted the **ARM7 High-Level Emulation (HLE)** subsystems and **Nitro Sound Driver** (`src/core/hle/*`) into `melonDS/src/ARM7HLE.{h,cpp}`, eliminating `ARM7.Execute()` interpreter overhead across NVRAM, RTC, Touchscreen, PowerManager, Cart Save, Mic, Wireless stub, and Nitro SEQ playback. Also adapted **ARMv7 NEON** 4×4 fixed-point (4.12) matrix/vertex multiplication (`src/math.rs`) in `melonDS/src/GPU3D.cpp`. |
 | **[melonDS-emu/melonDS](https://github.com/melonDS-emu/melonDS)** | GPLv3 | Core Nintendo DS peripheral runtime (`melonDS/src/`: PPU, 3D GX engine, SPU mixer, Cartridge/Save I/O, RTC, SPI, FreeBIOS, and event scheduler). |
 | **[lidor30/pokedaisy](https://github.com/lidor30/pokedaisy)** | GPLv3 | Companion readers and text decoders adapted into `frontend/companion_*.h` (commit `52f959770de4085bacfda16e6d77be7e91134bc4`) and Gen 4 PS Vita optimization insights. |
+| **[pret/pokeplatinum](https://github.com/pret/pokeplatinum)** | Upstream Decomp | Pokémon Platinum symbol address map (`tools/platinum/CPUE.txt`, imported via FullDex) referenced by `tools/make_platinum_layout.py` to generate regional layout JSONs (`layouts/platinum-*.json`) and overlay focus probes. |
 | **[ctrl-cheeb-del/pokeheartgold](https://github.com/ctrl-cheeb-del/pokeheartgold)** & **[pret/pokeheartgold](https://github.com/pret/pokeheartgold)** | Upstream Decomp | Complete C decompilation source tree and symbol maps referenced to build overlay layouts and analyze UI/battle transitions. |
 | **[HctrRB/pokeemerald-vita-3ds](https://github.com/HctrRB/pokeemerald-vita-3ds)** | MIT | Referenced for PS Vita multi-core thread pinning (`vita/vita_threads.cpp`), `vitaGL`/`sceGxm` GPU texture upload & frame-pacing guidelines, hardware clock locking (`444/222/166 MHz`), and `ux0:data/` logging patterns. |
 | **[arcanite24/pokeplatinum-portable](https://github.com/arcanite24/pokeplatinum-portable)** | Upstream | Referenced for Gen 4 `NitroSDK` / `NitroSystem` symbol inventory and asset/format documentation. |

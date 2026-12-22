@@ -1093,6 +1093,7 @@ void SoftRenderer::Reset(GPU& gpu)
     memset(DepthBuffer, 0, BufferSize * 2 * 4);
     memset(AttrBuffer, 0, BufferSize * 2 * 4);
     rc_3d_const_fill_mode.store(0, std::memory_order_release);
+    rc_ds3d_in_colorbuf = false;
     GetSoftExt(this).texCache.Clear();
 
     if (tls_workerPrevShadowMask)
@@ -3459,7 +3460,7 @@ void SoftRenderer::RenderFrame(GPU& gpu)
         }
 #ifdef __vita__
         else if (rc_wide_replaces_ds3d &&
-                 (!VitaGLWide::IsEnabled() || (Wide.Owner == &gpu.GPU3D && !rc_wide_render_skip)) &&
+                 (!VitaGLWide::IsEnabled() || (Wide.Owner == &gpu.GPU3D && !rc_wide_render_skip && Wide.FrontVitaGL)) &&
                  gpu.GPU3D.RenderNumPolygons > 0)
 #else
         else if (rc_wide_replaces_ds3d && gpu.GPU3D.RenderNumPolygons > 0)
@@ -3533,10 +3534,12 @@ void SoftRenderer::RenderFrame(GPU& gpu)
                 {
                     rc_3d_const_fill_mode.store(2, std::memory_order_release);
                 }
+                rc_ds3d_in_colorbuf = false;
             }
             else if (!wideSkip || (!gpu.GPU3D.RenderNumPolygons && !gpu.GPU3D.WideSkippedLastFrame))
             {
                 rc_3d_const_fill_mode.store(0, std::memory_order_release);
+                rc_ds3d_in_colorbuf = !(s_colorBufZero || s_colorBufSentinel);
             }
             WaitingForLine.store(-1, std::memory_order_release);
             ScanlineDone.store(192, std::memory_order_release);
@@ -3546,6 +3549,7 @@ void SoftRenderer::RenderFrame(GPU& gpu)
         s_colorBufZero = false;
         s_colorBufSentinel = false;
         rc_3d_const_fill_mode.store(0, std::memory_order_release);
+        rc_ds3d_in_colorbuf = true;
         ThreadNumPolygons = (int)gpu.GPU3D.RenderNumPolygons;
         memcpy(ThreadPolygons, &gpu.GPU3D.RenderPolygonRAM[0], ThreadNumPolygons * sizeof(Polygon*));
         ScanlineDone.store(0, std::memory_order_release);
@@ -3559,8 +3563,13 @@ void SoftRenderer::RenderFrame(GPU& gpu)
         s_colorBufZero = false;
         s_colorBufSentinel = false;
         rc_3d_const_fill_mode.store(0, std::memory_order_release);
+        rc_ds3d_in_colorbuf = true;
         ClearBuffers(gpu);
         RenderPolygons(gpu, false, &gpu.GPU3D.RenderPolygonRAM[0], gpu.GPU3D.RenderNumPolygons);
+    }
+    else if (wideSkip)
+    {
+        rc_ds3d_in_colorbuf = false;
     }
 }
 

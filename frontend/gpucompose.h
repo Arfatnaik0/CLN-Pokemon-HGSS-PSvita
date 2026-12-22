@@ -259,8 +259,13 @@ public:
             // changing): a piece the same as last frame keeps its texture. (Not the piece under
             // the widescreen world, whose holes follow the world's picture.)
             Tex& cached = Slots[slotIndex];
+            const bool sceneBlend2d = !overWorld && wide && wide->vitaGL && !wide->vitaGLLayered &&
+                wide->vitaGLScreen >= 0 && el.screen == wide->vitaGLScreen &&
+                wide->blend2dMask != 0 && wide->blend2dAlpha < 255;
             const auto tp = std::chrono::steady_clock::now();
-            const uint64_t sig = overWorld ? 0 : Signature(el, src, plain, nearest);
+            uint64_t sig = overWorld ? 0 : Signature(el, src, plain, nearest);
+            if (sceneBlend2d)
+                sig ^= (((uint64_t)wide->blend2dMask << 8) | (uint64_t)wide->blend2dAlpha) * 0x100000001b3ull;
             SignatureMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp).count();
             SDL_Texture* tex = (!overWorld && cached.hasSig && cached.w == el.sw && cached.h == el.sh && cached.sig == sig)
                 ? cached.slots[cached.cur]
@@ -451,11 +456,14 @@ public:
                             else
                             {
                                 anyVisible = true;
-                                if (premul && al != 255)
-                                    out[x] = (al << 24) | ((((c >> 16) & 0xFF) * al / 255) << 16) |
-                                        ((((c >> 8) & 0xFF) * al / 255) << 8) | ((c & 0xFF) * al / 255);
+                                uint32_t pal = al;
+                                if (sceneBlend2d && frow && (LayerClass(frow[x]) & wide->blend2dMask))
+                                    pal = (pal * wide->blend2dAlpha + 127u) / 255u;
+                                if (premul && pal != 255)
+                                    out[x] = (pal << 24) | ((((c >> 16) & 0xFF) * pal / 255) << 16) |
+                                        ((((c >> 8) & 0xFF) * pal / 255) << 8) | ((c & 0xFF) * pal / 255);
                                 else
-                                    out[x] = (al << 24) | c;
+                                    out[x] = (pal << 24) | c;
                             }
                         }
                     }
@@ -1732,7 +1740,10 @@ private:
             ? LayeredFgTex.slots[LayeredFgTex.cur] : nullptr;
         if (!tex)
         {
-            tex = Make(LayeredFgTex, sw, sh, true);
+            // Pass 47: Use SDL_TEXTUREACCESS_STATIC + SDL_UpdateTexture per band instead of
+            // SDL_LockTexture/SDL_UnlockTexture (VitaSDK's GLES2_UnlockTexture ignores the
+            // sub-rect and re-uploads the entire 256x192 texture including stale ring-slot rows!).
+            tex = Make(LayeredFgTex, sw, sh, true, SDL_TEXTUREACCESS_STATIC);
             if (!tex) return;
             SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_BLEND);
             SDL_SetTextureScaleMode(tex, nearest ? SDL_ScaleModeNearest : SDL_ScaleModeLinear);
@@ -1747,21 +1758,9 @@ private:
                 const int bandY1 = bands[b].y1;
                 const int bandH = bandY1 - bandY0 + 1;
                 SDL_Rect upd = { 0, bandY0, sw, bandH };
-                void* locked = nullptr;
-                int pitchBytes = 0;
-                const bool didLock = (SDL_LockTexture(tex, &upd, &locked, &pitchBytes) == 0 && (pitchBytes & 3) == 0);
-                uint32_t* outBase = nullptr;
-                int outStride = sw;
-                if (didLock)
-                {
-                    outBase = (uint32_t*)locked;
-                    outStride = pitchBytes >> 2;
-                }
-                else
-                {
-                    LayeredFgBuf.resize((size_t)sw * bandH);
-                    outBase = LayeredFgBuf.data();
-                }
+                LayeredFgBuf.resize((size_t)sw * bandH);
+                uint32_t* outBase = LayeredFgBuf.data();
+                const int outStride = sw;
                 for (int y = bandY0; y <= bandY1; y++)
                 {
                     uint32_t* dstRow = outBase + (size_t)(y - bandY0) * outStride;
@@ -1808,10 +1807,7 @@ private:
                     for (; x < sw; x++)
                         dstRow[x] = isFgPixel(rowBase + x) ? (pr[x] | 0xFF000000u) : 0u;
                 }
-                if (didLock)
-                    SDL_UnlockTexture(tex);
-                else
-                    SDL_UpdateTexture(tex, &upd, LayeredFgBuf.data(), sw * 4);
+                SDL_UpdateTexture(tex, &upd, LayeredFgBuf.data(), sw * 4);
             }
         }
         else

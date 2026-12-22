@@ -1,6 +1,6 @@
-Pokémon HeartGold & SoulSilver PS Vita Port (`PKMNHG001` / `PKMNSS001`) — Attribution & Third-Party Notice
+Pokémon Platinum, HeartGold & SoulSilver PS Vita Port (`PKMNPT001` / `PKMNHG001` / `PKMNSS001`) — Attribution & Third-Party Notice
 
-This repository contains the PS Vita single-screen widescreen ports (`PKMNHG001` & `PKMNSS001`), derived from FullDex and built on top of the upstream open-source projects listed below. It was initialized from a port snapshot; full upstream development commit histories reside in their respective upstream repositories.
+This repository contains the PS Vita single-screen widescreen ports (`PKMNPT001`, `PKMNHG001`, & `PKMNSS001`), derived from FullDex and built on top of the upstream open-source projects listed below. It was initialized from a port snapshot; full upstream development commit histories reside in their respective upstream repositories.
 
 DIRECT UPSTREAM BASE — FULLDEX
 Derived from FullDex by mamesj:
@@ -19,6 +19,12 @@ https://github.com/Grarak/DSVita
 POKEDAISY
 Companion readers and text decoders adapted under GNU GPL v3 from PokeDaisy by Lidor Itzhari:
 https://github.com/lidor30/pokedaisy (commit 52f959770de4085bacfda16e6d77be7e91134bc4)
+
+GEN 4 DECOMPILATION SYMBOL MAPS
+Platinum symbol address table (`tools/platinum/CPUE.txt`) originates from the pret/pokeplatinum decompilation (via FullDex / `tools/platinum/funcmap.py`); HeartGold/SoulSilver maps originate from pret/pokeheartgold and ctrl-cheeb-del/pokeheartgold:
+https://github.com/pret/pokeplatinum
+https://github.com/pret/pokeheartgold
+https://github.com/ctrl-cheeb-del/pokeheartgold
 
 OTHER THIRD-PARTY COMPONENTS
 This project incorporates or builds upon other open-source components, including:

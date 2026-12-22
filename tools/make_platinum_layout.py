@@ -14,7 +14,7 @@ Usage:
 
   # Regional EU ROM (CPUD/CPUF/CPUS/CPUI) matched from CPUE:
   python3 tools/make_platinum_layout.py \\
-      --rom "Platinum/3784 - Pokemon - Version Platine (FR)(EXiMiUS).nds" \\
+      --rom "Platinum/platinum_fr.nds" \\
       --base-rom "Platinum/Pokemon - Platinum Version (USA) (Rev 1).nds" \\
       --funcs tools/platinum/CPUE.txt \\
       --out layouts/platinum-fr.json

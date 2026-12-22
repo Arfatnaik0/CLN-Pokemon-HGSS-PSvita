@@ -21,6 +21,7 @@ set(VITA_MAIN_SHIFT "0" CACHE STRING "ARM9 main SDK address delta vs EN")
 set(VITA_FIELD_SHIFT "0" CACHE STRING "ARM9 field overlay address delta vs EN")
 set(VITA_BSS_SHIFT "${VITA_FIELD_SHIFT}" CACHE STRING "ARM9 MainRAM BSS/global address delta vs EN")
 set(VITA_EARLY_SHIFT "0" CACHE STRING "ARM9 early-main address delta vs EN")
+set(VITA_RELEASE_VERSION "v1.0.0" CACHE STRING "Release version tag embedded in logs and build checks")
 option(VITA_BUILD_SELF_ONLY "Build only the game .self (skip VPK packaging for multi-language bundling)" OFF)
 
 if(VITA_GAME STREQUAL "PT")
@@ -69,6 +70,7 @@ add_compile_definitions(
   VITA_BSS_SHIFT=${VITA_BSS_SHIFT}
   VITA_EARLY_SHIFT=${VITA_EARLY_SHIFT}
   VITA_LANG_STR="${VITA_LANG}"
+  VITA_RELEASE_VERSION_STR="${VITA_RELEASE_VERSION}"
 )
 
 if(DEFINED ENV{VITASDK})

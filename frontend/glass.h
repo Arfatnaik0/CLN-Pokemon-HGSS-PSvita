@@ -1,3 +1,4 @@
+// Modified 2026-12-22 for the PS Vita single-screen port (Cortex-A9 Div255 and fast Round span rasterization).
 // Frosted glass for the pause menu (ui.h, Menu::Draw): the paused game blurred once as the
 // background, translucent rounded panels and tiles over it, and simple vector icons.
 // Drawn in software into the Canvas, so it looks the same on PC, phones and the Switch.

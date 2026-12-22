@@ -2609,6 +2609,16 @@ bool BuildSceneFromRaw(const RenderRegs& g,
 
     auto calcPrepTieZ = [&](const PrepPoly& p) -> float {
         s32 minW = p.pos[0][3], maxW = p.pos[0][3];
+        float vpScaleX = 1.0f, vpOffX = 0.0f, vpScaleY = 1.0f, vpOffY = 0.0f;
+        if (!p.fullVp)
+        {
+            const float vw = (float)((p.vp[2] - p.vp[0] + 1u) & 0x1FFu);
+            const float vh = (float)((p.vp[1] - p.vp[3] + 1u) & 0xFFu);
+            vpScaleX = vw * (1.0f / 256.0f);
+            vpOffX = ((float)p.vp[0] + 0.5f * vw) * (1.0f / 128.0f) - 1.0f;
+            vpScaleY = vh * (1.0f / 192.0f);
+            vpOffY = 1.0f - ((float)p.vp[3] + 0.5f * vh) * (1.0f / 96.0f);
+        }
         float sx0 = 1e9f, sx1 = -1e9f, sy0 = 1e9f, sy1 = -1e9f;
         for (u32 k = 0; k < p.nv; k++)
         {
@@ -2618,8 +2628,15 @@ bool BuildSceneFromRaw(const RenderRegs& g,
             if (w > 0)
             {
                 const float iw = 1.0f / (float)w;
-                const float sx = ((float)p.pos[k][0] * iw * 0.5f + 0.5f) * (float)W;
-                const float sy = (0.5f - (float)p.pos[k][1] * iw * 0.5f) * (float)H;
+                float ndcX = (float)p.pos[k][0] * iw;
+                float ndcY = (float)p.pos[k][1] * iw;
+                if (!p.fullVp)
+                {
+                    ndcX = ndcX * vpScaleX + vpOffX;
+                    ndcY = ndcY * vpScaleY + vpOffY;
+                }
+                const float sx = (ndcX * 0.5f + 0.5f) * (float)W;
+                const float sy = (0.5f - ndcY * 0.5f) * (float)H;
                 if (sx < sx0) sx0 = sx;
                 if (sx > sx1) sx1 = sx;
                 if (sy < sy0) sy0 = sy;

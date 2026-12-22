@@ -1,13 +1,14 @@
 // PS Vita multi-language launcher & LiveArea Language Manager (eboot.bin).
 //
 // Normal launch (LiveArea Start gate):
-//   Reads ux0:data/<PKMNHG|PKMNSS>/lang.cfg (auto|en|es|fr), detects ROM game code at 0x0C
-//   when set to auto, and hands off immediately via sceAppMgrLoadExec() to app0:<game>_<lang>.self
-//   so only one language binary is loaded into RAM (zero boot overhead).
+//   Reads ux0:data/<PKMNHG|PKMNSS|PKMNPT>/lang.cfg (auto|en|es|fr, plus de|it on PT),
+//   detects ROM game code at 0x0C when set to auto, and hands off immediately via
+//   sceAppMgrLoadExec() to app0:<game>_<lang>.self so only one language binary is loaded
+//   into RAM (zero boot overhead).
 //
 // LiveArea tile launch (psla:-lang):
 //   Opens a lightweight native 960x544 framebuffer UI letting the player
-//   switch preferred language (Auto-Detect / English / Espanol / Francais).
+//   switch preferred language (Auto-Detect / EN / ES / FR, plus DE / IT on PT).
 
 #include <psp2/appmgr.h>
 #include <psp2/apputil.h>
@@ -215,7 +216,7 @@ static void scan_dir_roms(const char* dir, LangState* st)
         {
             for (int i = 0; i < NUM_LANGS; i++)
             {
-                if ((code[3] == kLangRomChars[i] || (kLangRomChars[i] == 'E' && code[3] == 'P')) && !st->rom_found[i])
+                if (code[3] == kLangRomChars[i] && !st->rom_found[i])
                 {
                     st->rom_found[i] = 1;
                     snprintf(st->rom_file[i], sizeof(st->rom_file[i]), "%s", entry.d_name);
@@ -600,7 +601,21 @@ static int run_lang_manager_ui(LangState* st)
         fill_rect(fb, 0, 0, FB_W, 68, 0xFF241E18u);
         fill_rect(fb, 0, 66, FB_W, 2, ACCENT_COLOR);
         draw_text(fb, 48, 22, 3, ACCENT_COLOR, GAME_TITLE " - LANGUAGES");
-        draw_text(fb, 816, 28, 2, 0xFFB0B8C0u, "V1.0.0");
+#ifndef VITA_RELEASE_VERSION_STR
+#define VITA_RELEASE_VERSION_STR "v1.0.0"
+#endif
+        {
+            char ver_buf[24];
+            size_t vi = 0;
+            const char* vs = VITA_RELEASE_VERSION_STR;
+            while (vs[vi] && vi + 1 < sizeof(ver_buf))
+            {
+                ver_buf[vi] = (char)toupper((unsigned char)vs[vi]);
+                vi++;
+            }
+            ver_buf[vi] = '\0';
+            draw_text(fb, 816, 28, 2, 0xFFB0B8C0u, ver_buf);
+        }
 
         /* Section subtitle */
         draw_text(fb, 52, 84, 2, 0xFFC0C8D0u, "SWITCH LANGUAGE");

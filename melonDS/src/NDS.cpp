@@ -49,6 +49,7 @@
 #include "DSi_DSP.h"
 #include "ARMJIT.h"
 #include "ARMJIT_Memory.h"
+#include "rc_game_addrs.h"
 #ifdef __vita__
 #include "vita_diag.h"
 #include <psp2/kernel/processmgr.h>
@@ -1143,7 +1144,6 @@ u32 NDS::RunFrame()
 #else
                 constexpr bool sampleSlice = false;
 #endif
-#include "../../runtime/rc_game_addrs.h"
                 if (__builtin_expect((ARM9.R[15] - (u32)(RC_ADDR_CARD_READ_LOOP + 4 + VITA_MAIN_SHIFT)) <= 0x24u && ConsoleType == 0 && HLE7Enabled && !CPUStop, 0))
                     TryFastCardBurst();
 

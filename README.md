@@ -33,7 +33,7 @@ Native-speed single-screen **16:9 widescreen (`960×544`)** PlayStation Vita por
 - Single-screen **`960×544` (16:9 widescreen)** rendering with a direct raw-to-`vitaGL` hardware 3D pipeline (overworld, title screen, intro, battles, bag), hardware 2D-over-3D alpha blending, exact-plane coplanar depth ranking (eliminates tree Z-fighting), atomic `vitaGL`↔DS-3D battle handoffs, single-pass widened battle strips, and smart HUD overlays.
 - Static AOT ARMv7-A game execution (**~99.8% native ARM9**, zero runtime JIT/interpreter) paired with 100% native ARM7 HLE and Nitro Sound playback (`444 MHz` default, optional `333 MHz` build).
 - Full **4-core PS Vita threading** with **CapUnlocker Core 3** support for parallel 3D geometry, widescreen scene lists, 2D PPU scanlines, and async battle widening.
-- Dynamic in-memory **PlayStation button prompts** (`×`, `○`, `△`, `□`) across Menus, Battles, **Pokédex**, and **Pokégear Town Map** — overlaid at runtime without modifying your `.nds` ROM on disk.
+- Dynamic in-memory **PlayStation button prompts** (`×`, `○`, `△`, `□`) across **HeartGold & SoulSilver** Menus, Battles, **Pokédex**, and **Pokégear Town Map** — overlaid at runtime without modifying your `.nds` ROM on disk.
 - **`96 MB` demand-paged ROM cache** (`64 KB` pages with speculative read-ahead) to eliminate mid-gameplay SD card stutters.
 - Independent saves, cheats, config, and logs stored in `ux0:data/PKMNPT/`, `ux0:data/PKMNHG/`, and `ux0:data/PKMNSS/`.
 

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Build multi-language (EN/ES/FR) PS Vita .self binaries and single-VPK-per-game packages
-# for Pokemon HeartGold (PKMNHG001) and Pokemon SoulSilver (PKMNSS001).
+# Build multi-language PS Vita .self binaries and single-VPK-per-game packages
+# for Pokemon HeartGold (PKMNHG001, EN/ES/FR), SoulSilver (PKMNSS001, EN/ES/FR),
+# and Platinum (PKMNPT001, EN/DE/FR/ES/IT).
 set -euo pipefail
 
 export VITASDK="${VITASDK:-$HOME/vitasdk}"
@@ -24,7 +25,7 @@ while [[ $# -gt 0 ]]; do
     --only)
       if [[ $# -lt 2 ]]; then echo "ERROR: --only requires a target" >&2; exit 1; fi
       ONLY="$2"; shift 2 ;;
-    *) echo "Usage: $0 [--regen] [--reconfigure] [--serial] [--parallel N] [--only HG|SS|HG_EN|...|launchers]" >&2; exit 1 ;;
+    *) echo "Usage: $0 [--regen] [--reconfigure] [--serial] [--parallel N] [--only HG|SS|PT|HG_EN|...|launchers]" >&2; exit 1 ;;
   esac
 done
 
@@ -97,7 +98,13 @@ build_lang_self() {
     rm -f "${build_dir}"/libgamecode_*.a
   fi
 
-  if [[ "${RECONFIGURE}" -eq 1 || ! -f "${build_dir}/build.ninja" || CMakeLists.txt -nt "${build_dir}/build.ninja" ]]; then
+  local need_config="${RECONFIGURE}"
+  if [[ ! -f "${build_dir}/build.ninja" || CMakeLists.txt -nt "${build_dir}/build.ninja" ]]; then
+    need_config=1
+  elif ! grep -qx "VITA_RELEASE_VERSION:STRING=${VERSION}" "${build_dir}/CMakeCache.txt" 2>/dev/null; then
+    need_config=1
+  fi
+  if [[ "${need_config}" -eq 1 ]]; then
     cmake -B "${build_dir}" -GNinja -DCMAKE_BUILD_TYPE=Release \
       -DCMAKE_TOOLCHAIN_FILE="$VITASDK/share/vita.toolchain.cmake" \
       "${CCACHE_ARGS[@]}" \
@@ -107,6 +114,7 @@ build_lang_self() {
       -DVITA_FIELD_SHIFT="${field_shift}" \
       -DVITA_BSS_SHIFT="${bss_shift}" \
       -DVITA_EARLY_SHIFT="${early_shift}" \
+      -DVITA_RELEASE_VERSION="${VERSION}" \
       -DVITA_BUILD_SELF_ONLY=ON \
       -DSSR_GENERATED_DIR="${PWD}/${gen_dir}" \
       -DSSR_ARM7_DIR="${PWD}/${arm7_dir}"
@@ -146,14 +154,14 @@ build_lang_self() {
 }
 
 build_launcher() {
-  local game="$1" # HG or SS
+  local game="$1" # HG, SS, or PT
   local gl="${game,,}"
   mkdir -p build-vita-launcher
   # -Wl,-q and -Wl,-z,nocopyreloc are MANDATORY for vita-elf-create to emit PT_SCE_RELA relocations!
   arm-vita-eabi-gcc -O2 -Wall -Wextra \
     -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard \
     -Wl,-q -Wl,-z,nocopyreloc -Wl,--defsym=__sce_headroom=0x10000 \
-    "-DVITA_GAME_${game}=1" vita/vita_launcher.c \
+    "-DVITA_GAME_${game}=1" "-DVITA_RELEASE_VERSION_STR=\"${VERSION}\"" vita/vita_launcher.c \
     -o "build-vita-launcher/launcher_${gl}.elf" \
     -lSceAppMgr_stub -lSceAppUtil_stub -lSceDisplay_stub -lSceCtrl_stub -lSceTouch_stub -lSceSysmem_stub
 
@@ -354,20 +362,42 @@ want_target() {
   [[ -z "${ONLY}" || "${ONLY}" == "${key}" || "${ONLY}" == "${key%%_*}" ]]
 }
 
+find_rom_for_code() {
+  local dir="$1"
+  local want="$2"
+  python3 - "$dir" "$want" << 'PYEOF'
+import os, sys
+d, want = sys.argv[1], sys.argv[2].encode("ascii")
+if os.path.isdir(d):
+    for name in sorted(os.listdir(d)):
+        if not name.lower().endswith(".nds"):
+            continue
+        p = os.path.join(d, name)
+        if not os.path.isfile(p):
+            continue
+        with open(p, "rb") as f:
+            hdr = f.read(0x10)
+        if len(hdr) == 0x10 and hdr[0x0C:0x10] == want:
+            print(p)
+            sys.exit(0)
+print(os.path.join(d, f"missing_{want.decode('ascii')}.nds"))
+PYEOF
+}
+
 # 1. Build language .self binaries (runs up to MAX_PARALLEL targets concurrently to saturate multi-core CPUs)
 # Format: GAME|LANG|ROM|LAYOUT|MAIN_SHIFT|FIELD_SHIFT|BSS_SHIFT|EARLY_SHIFT
 SELF_TARGETS=(
-  "HG|EN|ROM/Pokemon - HeartGold Version (Europe).nds|layouts/heartgold-eu.json|0|0|0|0"
-  "HG|ES|ROM/4832 - Pokemon - Edicion Oro HeartGold (Spain) [b].nds|layouts/heartgold-es.json|-8|32|32|0"
-  "HG|FR|ROM/Pokemon - Version Or HeartGold (France).nds|layouts/heartgold-fr.json|0|32|32|0"
-  "SS|EN|ROM/Pokemon - SoulSilver Version (Europe).nds|layouts/soulsilver-us.json|0|0|0|0"
-  "SS|ES|ROM/4833 - Pokemon - Edicion Plata SoulSilver (Spain).nds|layouts/soulsilver-es.json|0|64|64|0"
-  "SS|FR|ROM/Pokemon - Version Argent SoulSilver (France).nds|layouts/soulsilver-fr.json|0|32|32|0"
-  "PT|EN|Platinum/Pokemon - Platinum Version (USA) (Rev 1).nds|layouts/platinum-us.json|0|0|0|0"
-  "PT|DE|Platinum/3783 - Pokemon - Platin Edition (DE)(PYRiDiA).nds|layouts/platinum-de.json|164|444|416|112"
-  "PT|FR|Platinum/3784 - Pokemon - Version Platine (FR)(EXiMiUS).nds|layouts/platinum-fr.json|164|488|480|112"
-  "PT|ES|Platinum/3787 - Pokemon - Edicion Platino (ES)(Independent).nds|layouts/platinum-es.json|164|520|512|112"
-  "PT|IT|Platinum/3794 - Pokemon - Versione Platino (IT)(EXiMiUS).nds|layouts/platinum-it.json|164|368|352|112"
+  "HG|EN|$(find_rom_for_code ROM IPKE)|layouts/heartgold-eu.json|0|0|0|0"
+  "HG|ES|$(find_rom_for_code ROM IPKS)|layouts/heartgold-es.json|-8|32|32|0"
+  "HG|FR|$(find_rom_for_code ROM IPKF)|layouts/heartgold-fr.json|0|32|32|0"
+  "SS|EN|$(find_rom_for_code ROM IPGE)|layouts/soulsilver-us.json|0|0|0|0"
+  "SS|ES|$(find_rom_for_code ROM IPGS)|layouts/soulsilver-es.json|0|64|64|0"
+  "SS|FR|$(find_rom_for_code ROM IPGF)|layouts/soulsilver-fr.json|0|32|32|0"
+  "PT|EN|$(find_rom_for_code Platinum CPUE)|layouts/platinum-us.json|0|0|0|0"
+  "PT|DE|$(find_rom_for_code Platinum CPUD)|layouts/platinum-de.json|164|444|416|112"
+  "PT|FR|$(find_rom_for_code Platinum CPUF)|layouts/platinum-fr.json|164|488|480|112"
+  "PT|ES|$(find_rom_for_code Platinum CPUS)|layouts/platinum-es.json|164|520|512|112"
+  "PT|IT|$(find_rom_for_code Platinum CPUI)|layouts/platinum-it.json|164|368|352|112"
 )
 
 ACTIVE_SPECS=()

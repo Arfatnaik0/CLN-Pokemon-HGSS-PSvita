@@ -36,7 +36,7 @@ namespace VitaPlatform { bool HasCore3(); }
 namespace melonDS
 {
 WideState Wide;
-extern bool rc_wide_wants_vitagl; // GPU3D.cpp (Pass 47: avoids editing GPU.h)
+extern bool rc_wide_wants_vitagl; // GPU3D.cpp
 
 bool YSort(Polygon* a, Polygon* b);
 

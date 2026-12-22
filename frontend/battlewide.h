@@ -89,6 +89,7 @@ public:
         melonDS::u32 bgVramMask = 0;
         int bgVramUnit = -1;
         melonDS::u32 objVramMask = 0;
+        melonDS::u32 objVramSeq = 0;
         int objVramUnit = -1;
 #ifdef __vita__
         uint32_t bgContentVersion = 0;
@@ -279,10 +280,15 @@ public:
         C.flagsChanged = !sameFlags;
         C.prevValid = previousCapture;
         const bool sameOam = previousCapture && SameBlocks(C.oamCopy, renderer->OAMSnap[unitNum], 0x400);
+        const u32 curObjSeq = melonDS::rc_vram2d_obj_seq[unitNum];
+        const bool objSeqChanged = !previousCapture || C.objVramUnit != unitNum || C.objVramSeq != curObjSeq;
         if (!sharePixels) memcpy(C.pixelsCopy.data(), top.pixels, 256 * 192 * sizeof(uint32_t));
         if (!sameFlags) memcpy(C.flagsCopy.data(), top.flags, 256 * 192);
-        if (!sameFlags || !sameOam || melonDS::rc_obj_vram_dirty_mask[unitNum] != 0)
+        if (!sameFlags || !sameOam || objSeqChanged)
+        {
             memcpy(C.objPrioCopy.data(), renderer->ObjPrio[unitNum], 256 * 192);
+            C.objVramSeq = curObjSeq;
+        }
 #else
         if (!sharePixels) memcpy(C.pixelsCopy.data(), top.pixels, 256 * 192 * sizeof(uint32_t));
         memcpy(C.flagsCopy.data(), top.flags, 256 * 192);
@@ -2133,6 +2139,8 @@ public:
         Cap.bgVramSeq = 0;
         Cap.bgVramMask = 0;
         Cap.bgVramUnit = -1;
+        Cap.objVramSeq = 0;
+        Cap.objVramUnit = -1;
     }
 
 private:

@@ -1,3 +1,4 @@
+// Modified 2026-12-22 for the PS Vita single-screen port (Platinum IntroTouch YES/NO pulse detection).
 // Pokemon Platinum (English, CPUE): which of its screens is up, for its layouts.
 //
 // Platinum runs like Black 2 (melonDS's JIT, layouts that follow the game's own functions),

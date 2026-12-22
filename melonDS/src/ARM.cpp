@@ -31,6 +31,7 @@
 #include "Platform.h"
 #include "GPU.h"
 #include "ARMJIT_Memory.h"
+#include "rc_game_addrs.h"
 
 namespace melonDS
 {
@@ -600,7 +601,6 @@ bool TrySkipEmptyFieldHBlankIRQ(ARMv5& arm9, bool fromStartHBlank) noexcept
     // Allow skipping while Halted when safely inside either:
     // 1) BIOS9 IntrWait waiting on a non-HBlank IRQ (e.g., OS_WaitVBlankIntr: R15 >= 0xFFFF0000, R1 bit 1 == 0), or
     // 2) NitroSDK OS_IdleThread -> OS_Halt (mcr p15, 0, r0, c7, c0, 4 at 0x020D3F5C -> R[15] == 0x020D3F64).
-#include "../../runtime/rc_game_addrs.h"
     const bool biosNonHBlankHalt = (arm9.Halted == 1) && (arm9.R[15] >= 0xFFFF0000u) && ((arm9.R[1] & (1u << 1)) == 0u);
     const bool osIdleHalt = (arm9.Halted == 1) && (arm9.R[15] == (u32)(RC_ADDR_OS_HALT_MCR + 8 + VITA_MAIN_SHIFT));
     if (arm9.Halted && !biosNonHBlankHalt && !osIdleHalt)

@@ -1916,20 +1916,13 @@ struct AutoFocus
 
     static inline uint32_t blankCacheEpoch = 1;
     static inline const u32* wideNonBlankFb = nullptr;
-    static inline const u32* knownBlankFb[2] = { nullptr, nullptr };
-    static void BeginBlankFrame() { blankCacheEpoch++; wideNonBlankFb = nullptr; knownBlankFb[0] = knownBlankFb[1] = nullptr; }
+    static void BeginBlankFrame() { blankCacheEpoch++; wideNonBlankFb = nullptr; }
     static void SetWideNonBlank(const u32* fb) { wideNonBlankFb = fb; }
-    static void SetKnownBlank(const u32* fb)
-    {
-        if (!knownBlankFb[0]) knownBlankFb[0] = fb;
-        else knownBlankFb[1] = fb;
-    }
 
     static bool Blank(const u32* fb)
     {
         if (!fb) return true;
         if (fb == wideNonBlankFb) return false;
-        if (fb == knownBlankFb[0] || fb == knownBlankFb[1]) return true;
         struct Entry { uint32_t epoch; const u32* ptr; bool val; };
         static Entry cache[4] = {};
         static unsigned nextSlot = 0;
@@ -12812,17 +12805,6 @@ int main(int argc, char** argv)
                 {
                     AutoFocus::SetWideNonBlank(topUnit == 0 ? top : bot);
                 }
-                // O(1) blank fast path: a unit with display OFF, no BGs/OBJs enabled, or full
-                // master brightness fade is guaranteed uniform, avoiding 49,152-pixel cold scans.
-                auto isUnitBlank = [](const GPU2D::Unit& u) {
-                    const u32 d = u.DispCnt;
-                    const u32 mode = (d >> 16) & 3u;
-                    const u16 mb = u.MasterBrightness;
-                    const bool fullFade = ((mb >> 14) == 1u || (mb >> 14) == 2u) && (mb & 0x1Fu) >= 16u;
-                    return mode == 0u || (mode == 1u && (d & 0x1F00u) == 0u) || fullFade;
-                };
-                if (isUnitBlank(nds->GPU.GPU2D_A)) AutoFocus::SetKnownBlank(topUnit == 0 ? top : bot);
-                if (isUnitBlank(nds->GPU.GPU2D_B)) AutoFocus::SetKnownBlank(topUnit == 0 ? bot : top);
             }
 #endif
             bool appBottom = false;
@@ -13199,7 +13181,8 @@ int main(int argc, char** argv)
             rc_wide_replaces_ds3d = vitaGlActive ? (wideSteadyFrames >= 1) : (wideSteadyFrames >= 2);
             melonDS::rc_wide_3d_transparent = rc_wide_replaces_ds3d &&
                 (battleReplacesNow || bagReplacesNow ||
-                 (vitaGlActive && battleGpu3d && sceneGpuAllowed(true) && topUnit == 0));
+                 (vitaGlActive && ((battleGpu3d && sceneGpuAllowed(true) && topUnit == 0) ||
+                                   (bagGpu3d && sceneGpuAllowed(true) && engAVisible))));
             static int topHiddenSteady = 0;
             bool topItemUsed = (scene.bgScreen == 0) || scene.wide || scene.edgeFill;
             for (const Element& el : scene.items)

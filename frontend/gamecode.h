@@ -1,4 +1,5 @@
 #pragma once
+// Modified 2026-12-22 for the PS Vita single-screen port (PT/HG/SS regional aliases).
 // Another language's version of a game (Pokemon White in Spanish, IRAS) plays with the English
 // version's layouts (IRAO): its game code differs only in the last letter, the language. Its own
 // function table (tools/versions, tools/port_version.py) or shifts (tools/soulsilver/*.json) say
@@ -11,7 +12,7 @@ inline std::string BaseGameCode(const std::string& code)
 {
     static const char* const aliases[][2] = {
         { "IRBS", "IRBO" }, { "IRAS", "IRAO" }, { "IRES", "IREO" }, { "IRDS", "IRDO" },
-        { "CPUS", "CPUE" }, { "CPUD", "CPUE" }, { "CPUI", "CPUE" }, { "CPUP", "CPUE" },
+        { "CPUS", "CPUE" }, { "CPUD", "CPUE" }, { "CPUI", "CPUE" },
         { "IPGS", "IPGE" }, { "IPKS", "IPKE" }, { "ADAS", "ADAE" },
         { "IRBF", "IRBO" }, { "IRAF", "IRAO" }, { "IREF", "IREO" }, { "IRDF", "IRDO" },
         { "IPGF", "IPGE" }, { "IPKF", "IPKE" }, { "CPUF", "CPUE" }, { "IPKI", "IPKE" },

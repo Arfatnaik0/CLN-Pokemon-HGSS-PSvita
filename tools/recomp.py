@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Modified 2026-12-22 for the PS Vita single-screen port (Pokemon Platinum HLE_GAME/ARM_HLE_PT tables).
 """Static recompiler for the pokeheartgold ARM9 build output.
 
 Reads the linked NEF (for section addresses and $a/$t/$d mapping symbols) or

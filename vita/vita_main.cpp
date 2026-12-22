@@ -1,4 +1,4 @@
-// PS Vita entry setup, Newlib heap configuration, clock scaling, and ux0:data/PKMNHG|PKMNSS storage.
+// PS Vita entry setup, Newlib heap configuration, clock scaling, and ux0:data/PKMNHG|PKMNSS|PKMNPT storage.
 #ifdef __vita__
 #include "vita_platform.h"
 #include "vita_diag.h"
@@ -97,9 +97,8 @@ bool rom_matches_lang(const std::string& path, char want_lang_char)
     fclose(f);
     if (got != sizeof(hdr)) return false;
 #ifdef VITA_GAME_PT
-    if (hdr[0x0C] == 'C' && hdr[0x0D] == 'P' && hdr[0x0E] == 'U')
-        return hdr[0x0F] == want_lang_char || (want_lang_char == 'E' && hdr[0x0F] == 'P');
-    return false;
+    // Only accept exact matching game code (CPUE Rev 1 for EN; never route EU CPUP onto CPUE AOT code).
+    return hdr[0x0C] == 'C' && hdr[0x0D] == 'P' && hdr[0x0E] == 'U' && hdr[0x0F] == want_lang_char;
 #else
     return hdr[0x0C] == 'I' && hdr[0x0D] == 'P' &&
            (hdr[0x0E] == 'K' || hdr[0x0E] == 'G') && hdr[0x0F] == want_lang_char;
@@ -297,7 +296,10 @@ bool Start(int& argc, char**& argv)
 #ifndef VITA_LANG_STR
 #define VITA_LANG_STR "EN"
 #endif
-    fprintf(stderr, "[vita] build=vita-perf-pass-47 (v1.0.0 lang=%s) requestedARM=%dMHz result=0x%08x\n",
+#ifndef VITA_RELEASE_VERSION_STR
+#define VITA_RELEASE_VERSION_STR "v1.0.0"
+#endif
+    fprintf(stderr, "[vita] build=vita-perf-pass-47 (" VITA_RELEASE_VERSION_STR " lang=%s) requestedARM=%dMHz result=0x%08x\n",
             VITA_LANG_STR, VITA_CPU_MHZ, (unsigned)clockResult);
 
     // Move main thread off Core 0 BEFORE SDL_Init / audio / splash so child OS threads inherit Core 2,

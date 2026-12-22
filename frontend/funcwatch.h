@@ -1,3 +1,4 @@
+// Modified 2026-12-22 for the PS Vita single-screen port (static-recompiler probe backing).
 // Which of a game's functions ran recently, for games that are not recompiled (Pokemon Black 2,
 // from the pokebw2 decompilation's function map; see tools/bw2/funcmap.py). It plays the part
 // ssrecomp's recompiler probes play for SoulSilver, on melonDS's interpreter or its JIT: the

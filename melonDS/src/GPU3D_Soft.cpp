@@ -3567,6 +3567,10 @@ void SoftRenderer::RenderFrame(GPU& gpu)
         ClearBuffers(gpu);
         RenderPolygons(gpu, false, &gpu.GPU3D.RenderPolygonRAM[0], gpu.GPU3D.RenderNumPolygons);
     }
+    else if (wideSkip)
+    {
+        rc_ds3d_in_colorbuf = false;
+    }
 }
 
 void SoftRenderer::ConsumeWideDirtyMasks(bool& outTexDirty, u64 outTex[16], bool& outPalDirty, u64 outPal[4], u64& outEpoch) const noexcept

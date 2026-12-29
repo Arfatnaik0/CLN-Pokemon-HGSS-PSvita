@@ -27,6 +27,8 @@ lib/Nitro*/
 # ROMs, dumps, save data, and game-derived intermediates
 ROM/
 Platinum/
+SGP/
+SacredGoldPlus/
 [rR][oO][mM]/
 [rR][oO][mM][sS]/
 [rR][oO][mM]_[dD][uU][mM][pP]/
@@ -69,6 +71,7 @@ livearea art/
 *.[lL][zZ]
 *.[lL][zZ]77
 *.[rR][aA][wW]
+*.[xX][dD][eE][lL][tT][aA]
 
 # Media, LiveArea artwork, fonts, and archives (keep copyrighted/extracted assets out of Git)
 *.[pP][nN][gG]

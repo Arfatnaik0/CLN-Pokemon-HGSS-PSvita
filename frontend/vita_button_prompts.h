@@ -356,11 +356,15 @@ public:
                 std::vector<uint16_t> chars;
                 for (uint32_t bi = 0; bi < (uint32_t)nt.members.size(); bi++)
                 {
+                    // Sacred Gold Plus stores its CRC32-checked binary Guide payload in member 829
+                    // of a/0/2/7 (830 members total); never scan or patch it as Gen 4 dialogue text.
+                    if (bi == 829u && nt.members.size() == 830u) continue;
                     const uint32_t ms = nt.gmifBase + nt.members[bi].first;
                     const uint32_t ml = nt.members[bi].second - nt.members[bi].first;
                     if (ml < 12 || ml > 256 * 1024) continue;
                     bankBuf.resize(ml);
                     read(ms, ml, bankBuf.data());
+                    if (memcmp(bankBuf.data(), "GRC", 3) == 0 || memcmp(bankBuf.data(), "SGP", 3) == 0) continue;
                     const uint16_t nstr = ReadU16(bankBuf.data() + 0);
                     const uint16_t seed = ReadU16(bankBuf.data() + 2);
                     if (nstr == 0 || 4u + (uint32_t)nstr * 8u > ml) continue;

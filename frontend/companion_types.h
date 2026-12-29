@@ -13,7 +13,13 @@
 namespace CompanionTypes
 {
 constexpr int None = -1;
-inline bool Valid(int type) { return type >= 0 && type < 18 && type != 9; }
+inline bool& Type9EnabledStorage()
+{
+    static bool enabled = false;
+    return enabled;
+}
+inline bool HasType9() { return Type9EnabledStorage(); }
+inline bool Valid(int type) { return type >= 0 && type < 18 && (type != 9 || Type9EnabledStorage()); }
 
 inline std::array<std::string, 18>& NamesStorage()
 {
@@ -38,11 +44,21 @@ inline void Reset()
     auto& chart = ChartStorage();
     for (auto& row : chart) row.fill(-1);
     ChartLoadedStorage() = false;
+    Type9EnabledStorage() = false;
 }
 
-inline void LoadFromRom(const std::vector<std::string>& romNames, const int16_t (*romChart)[18], bool hasChart)
+inline void LoadFromRom(const std::vector<std::string>& romNames, const int16_t (*romChart)[18], bool hasChart, bool hasType9 = false)
 {
     Reset();
+    bool enable9 = hasType9;
+    if (!enable9 && romNames.size() > 9 && !romNames[9].empty())
+    {
+        std::string t9 = romNames[9];
+        for (char& ch : t9) ch = (char)std::toupper((unsigned char)ch);
+        if (t9.find('?') == std::string::npos && t9.find('-') == std::string::npos)
+            enable9 = true;
+    }
+    Type9EnabledStorage() = enable9;
     auto& names = NamesStorage();
     for (int i = 0; i < 18 && i < (int)romNames.size(); i++)
     {
@@ -74,7 +90,7 @@ inline const char* Name(int type)
 inline int Cycle(int type, int direction, bool allowNone = false)
 {
     do { type = (type + (direction < 0 ? -1 : 1) + 19) % 19; }
-    while (type == 9 || (!allowNone && type == 18));
+    while ((type == 9 && !Type9EnabledStorage()) || (!allowNone && type == 18));
     return type == 18 ? None : type;
 }
 // A negative result means the matchup is unavailable, not neutral.

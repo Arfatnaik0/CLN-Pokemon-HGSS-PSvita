@@ -2710,11 +2710,16 @@ def main():
             sec.index for sec in sections
             if sec.name in ('main', 'ITCM', 'bios9') or sec.name in DIRECT_OVERLAYS_PT
         }
+    else:
+        HOT_DIRECT_CALLERS = set(HOT_DIRECT_CALLERS) | {
+            sec.index for sec in sections
+            if sec.name in ('sgp_reserve',)
+        }
 
     chunk_idx = recomp.ChunkIndex(sections)
     all_targets = recomp.collect_all_targets(sections, arm_tbl, thumb_tbl, chunk_idx)
     entry_live, ret_live = compute_global_flag_liveness(sections, arm_tbl, thumb_tbl, args.main_shift)
-    # Compile all fixed sections (0..120) + bios9 cleanly into direct .arm .S!
+    # Compile all fixed sections (0..N-1) + bios9 cleanly into direct .arm .S!
     asm_sections = {sec.index for sec in sections if sec.base < 0xFFFF0000}
     tiny_leaves = scan_tiny_thumb_leaves(sections[0], probed_main) if sections else {}
 
@@ -2814,8 +2819,13 @@ def main():
         }
         flush_boundaries = set(hot_secs) | {si + 1 for si in hot_secs}
     else:
-        hot_secs = {0, 1, 2, 3, 4, 12, 14, 27, 29, 60, 121}
-        flush_boundaries = {1, 2, 4, 12, 13, 14, 15, 27, 28, 29, 30, 60, 61, 121}
+        bios_idx = next((sec.index for sec in sections if sec.name == 'bios9'), len(sections) - 1)
+        extra_hot = {
+            sec.index for sec in sections
+            if sec.name == 'sgp_reserve' or (sec.name == 'options_app' and len(sec.image) > 16384)
+        }
+        hot_secs = {0, 1, 2, 3, 4, 12, 14, 27, 29, 60, bios_idx} | extra_hot
+        flush_boundaries = {1, 2, 4, 12, 13, 14, 15, 27, 28, 29, 30, 60, 61, bios_idx} | extra_hot | {si + 1 for si in extra_hot}
 
     for sec in sections:
         sec_targets = all_targets[sec.index]

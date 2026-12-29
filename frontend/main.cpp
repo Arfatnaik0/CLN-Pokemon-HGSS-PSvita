@@ -772,6 +772,22 @@ struct VitaEarlySplash
         const uint32_t kSubCol   = 0xFF9AB4D6u;
         const std::string verWord = " SOULSILVER";
         const std::string sub     = "JOHTO REGION  -  PS VITA 16:9";
+#elif defined(VITA_GAME_SGP)
+        const uint32_t kBg       = 0xFF1A0D12u;
+        const uint32_t kGridDot  = 0xFF2B161Eu;
+        const uint32_t kBand     = 0xFF7A1A28u;
+        const uint32_t kBandLine = 0xFF16080Au;
+        const uint32_t kTrim     = 0xFFFFC840u;
+        const uint32_t kTrimLo   = 0xFFA46A14u;
+        const uint32_t kFrameMid = 0xFFDE9E28u;
+        const uint32_t kFrameHi  = 0xFFFFE688u;
+        const uint32_t kFrameLo  = 0xFF905810u;
+        const uint32_t kRivet    = 0xFFFFF4C0u;
+        const uint32_t kVerCol   = 0xFFFFD448u;
+        const uint32_t kVerShad  = 0xFF521810u;
+        const uint32_t kSubCol   = 0xFFE2C48Eu;
+        const std::string verWord = " SACRED GOLD+";
+        const std::string sub     = "JOHTO / KANTO  -  PS VITA 16:9";
 #else
         const uint32_t kBg       = 0xFF1C0E10u;
         const uint32_t kGridDot  = 0xFF2A1618u;
@@ -2780,6 +2796,8 @@ int main(int argc, char** argv)
         vitaSplash.LoadRomIcon(ownedRom.get(), romSize);
 #ifdef VITA_GAME_PT
         vitaSplash.Draw("LOADING SINNOH DATA...", 28);
+#elif defined(VITA_GAME_SGP)
+        vitaSplash.Draw("LOADING SACRED GOLD+ DATA...", 28);
 #else
         vitaSplash.Draw("LOADING JOHTO DATA...", 28);
 #endif

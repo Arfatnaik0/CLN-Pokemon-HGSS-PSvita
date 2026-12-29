@@ -50,6 +50,12 @@ SGP_OVERLAY54_BASE = 0x021E5900
 SGP_OVERLAY18_CHART_BASE = 0x021FBE60
 SGP_OVERLAY18_CHART_END = 0x021FC240
 
+SGP_ONBOARDING_TEMPLATES = (0x023D9F40, 0x023D9F50)  # sgp.opzioni Continue / New Game templates
+# 5-word literal pool fingerprint of menu_reads.S (.Lpath0, .Ltable, .Lmodels, .Lfonts, .Lcache)
+SGP_MENU_READS_POOL_SIG = struct.pack("<5I", 0x0210F1F0, 0x023CE100, 0x023CE248, 0x023CE39C, 0x023CE3A4)
+SGP_MENU_READS_CODE_RANGE = (0x023CDE40, 0x023CE100)
+SGP_MENU_READS_DATA_RANGE = (0x023CE100, 0x023CE7F0)
+
 # Known non-code spans inside the 0x023C8000..0x023E0000 3rd autoload reserve
 # (derived from Sacred Gold Plus source/sgp131/data/reserve-map.json and
 # source/docs/arm9-reserve-map.json). Pre-marking these as DATA prevents the
@@ -69,10 +75,19 @@ SGP_RESERVE_DATA_SPANS = (
     (0x023D7700, 0x023D8000),  # plus-ui.context + field-guide.config-state + guard.upper
     # Legacy 1.2 32 KB (0x023D8000..0x023E0000)
     (0x023D8000, 0x023D8040),  # canarino.basso + intestazione
-    (0x023D8080, 0x023D8900),  # alignment padding + sgp.plus data
+    (0x023D8080, 0x023D8100),  # padding.allineamento.d1 (sgp.plus Thumb code sits at 0x023D8100..0x023D8414)
+    (0x023D8500, 0x023D8900),  # sgp.plus tab_trainer/tab_wild/state/canary/free tail
+    (0x023D8990, 0x023D8A00),  # sgp.npc margin + runtime state
     (0x023D8A00, 0x023D8AA8),  # canarino.npc + camera.eccezioni.1.2 + canarino.camera
-    (0x023D8F00, 0x023D9000),  # sgp.salvataggio
-    (0x023DA800, 0x023DAC00),  # sgp.opzioni.testi (onboarding bank)
+    (0x023D8DF0, 0x023D8F00),  # sgp.anim canary + tab_u + par + state + fighter slots
+    (0x023D8F00, 0x023D9000),  # sgp.salvataggio (save chunk buffer + canary)
+    (0x023D9EC0, 0x023DA000),  # sgp.opzioni graphics/table/templates/state/canary
+    (0x023DA040, 0x023DA250),  # sgp.wifi SgpW1 runtime + reserved + SgpW1Stato config
+    (0x023DA7F0, 0x023DA800),  # sgp.wifi canary
+    (0x023DA800, 0x023DAC00),  # sgp.opzioni.testi (onboarding text bank + canary)
+    (0x023DB2E0, 0x023DB500),  # sgp.borsa original cmd pointers + relay + keys + canary
+    (0x023DBB00, 0x023DBC60),  # sgp.anim2 canary + tables + stop sites + state + fighter slots (0x023DBC60 is OAM wrapper code)
+    (0x023DD700, 0x023DEB00),  # sgp.capacita_borsa Borsa594 state/mirror/journal
     (0x023DEB40, 0x023DEB8C),  # canarino + padding + camera.eccezioni.dismessa
     (0x023DFDC4, 0x023E0000),  # borsa.bss + buco + camera.stato
 )
@@ -81,10 +96,18 @@ SGP_RESERVE_DATA_SPANS = (
 # validated against non-zero non-guard bytes before enqueuing).
 SGP_RESERVE_KNOWN_SEEDS = (
     (0x023D8040, True),   # sgp.cascata
+    (0x023D8100, True),   # sgp.plus (sgp_trainer_hook / sgp_wild_hook blob)
+    (0x023D8220, True),   # sgp.plus save hooks (sgp_gancio_carica / sgp_gancio_salva)
     (0x023D8AA8, True),   # sgp.gb_sounds_evolution
     (0x023D8AC8, True),   # sgp.pokegear_autocull
     (0x023D8AEC, True),   # sgp.waterfall_facing
+    (0x023DA000, False),  # sgp.wifi ARM veneer G2 (DWCi_BuildApSearchList)
+    (0x023DA020, False),  # sgp.wifi ARM veneer G3 (DWC_ConnectInetAsync)
+    (0x023DA250, True),   # sgp.wifi Thumb blob (wifi_slot4)
     (0x023DAC00, True),   # sgp.caramelle
+    (0x023DAD00, True),   # sgp.borsa cmd 125 entry
+    (0x023DAD08, True),   # sgp.borsa cmd 127 entry
+    (0x023DBC60, True),   # sgp.anim2 OAM copy wrapper (1.2.4 maintenance tail)
     (0x023DBD00, True),   # sgp.borsa_lotta
     (0x023DBE00, True),   # sgp.squadra_lotta
     (0x023DCD30, True),   # bag_order compact (0x023DCD31)
@@ -245,7 +268,7 @@ def _extract_cfg(base, img, seeds, arm_tbl, thumb_tbl, data_spans=(),
                         val = struct.unpack_from("<I", img, pool - base)[0]
                         if base <= val < end_addr:
                             tbl_addr = val
-                elif ph == "T_ADD_REG_PCREL":
+                elif ph == "T_ADD_PCREL":
                     val = ((a - back + 4) & ~3) + ((p & 0xFF) << 2)
                     if base <= val < end_addr:
                         tbl_addr = val
@@ -359,6 +382,7 @@ def _extract_cfg(base, img, seeds, arm_tbl, thumb_tbl, data_spans=(),
         a, thumb = queue.popleft()
         step = 2 if thumb else 4
         code_tag = 2 if thumb else 1
+        pc_reg = {}  # reg -> (target_val, set_addr) for short adr/ldr + blx/bx sequences
 
         while base <= a <= end_addr - step:
             off = a - base
@@ -371,9 +395,16 @@ def _extract_cfg(base, img, seeds, arm_tbl, thumb_tbl, data_spans=(),
                 opc = struct.unpack_from("<H", img, off)[0]
                 h = thumb_tbl[(opc >> 6) & 0x3FF]
                 if h == "T_LDR_PCREL":
+                    rd = (opc >> 8) & 7
                     pool = ((a + 4) & ~3) + ((opc & 0xFF) << 2)
                     mark_data(pool, 4)
                     inspect_literal_pool_word(pool)
+                    if base <= pool <= end_addr - 4:
+                        pc_reg[rd] = (struct.unpack_from("<I", img, pool - base)[0], a)
+                elif h == "T_ADD_PCREL":
+                    rd = (opc >> 8) & 7
+                    val = ((a + 4) & ~3) + ((opc & 0xFF) << 2)
+                    pc_reg[rd] = (val, a)
                 elif h == "T_B":
                     tgt = (a + 4 + (sext(opc & 0x7FF, 11) << 1)) & 0xFFFFFFFF
                     enqueue(tgt, True, False)
@@ -386,25 +417,54 @@ def _extract_cfg(base, img, seeds, arm_tbl, thumb_tbl, data_spans=(),
                 elif h == "T_BL_LONG_1" and a + 2 <= end_addr - 2:
                     opc2 = struct.unpack_from("<H", img, off + 2)[0]
                     h2 = thumb_tbl[(opc2 >> 6) & 0x3FF]
-                    if h2 in ("T_BL_LONG_2", "T_BLX_LONG_2"):
-                        state[off + 2] = code_tag
-                        state[off + 3] = code_tag
-                        lr = (a + 4 + (sext(opc & 0x7FF, 11) << 12)) & 0xFFFFFFFF
-                        raw_t = (lr + ((opc2 & 0x7FF) << 1)) & 0xFFFFFFFF
-                        if h2 == "T_BLX_LONG_2":
-                            enqueue(raw_t & ~3, False, is_named=True)
-                        else:
-                            enqueue(raw_t, True, is_named=True)
-                        a += 4
-                        continue
+                    if h2 == "T_BL_LONG_2":
+                        is_bl = bool(opc2 & (1 << 12))
+                        if is_bl or not (opc2 & 1):
+                            state[off + 2] = code_tag
+                            state[off + 3] = code_tag
+                            lr = (a + 4 + (sext(opc & 0x7FF, 11) << 12)) & 0xFFFFFFFF
+                            raw_t = (lr + ((opc2 & 0x7FF) << 1)) & 0xFFFFFFFF
+                            if not is_bl:
+                                enqueue(raw_t & ~3, False, is_named=True)
+                            else:
+                                enqueue(raw_t, True, is_named=True)
+                            pc_reg.clear()
+                            a += 4
+                            continue
+                elif h == "T_BLX_REG":
+                    rm = (opc >> 3) & 0xF
+                    if rm in pc_reg and a - pc_reg[rm][1] <= 8:
+                        val = pc_reg[rm][0]
+                        tgt_thumb = bool(val & 1)
+                        tgt_addr = val & (~1 if tgt_thumb else ~3)
+                        if not _is_in_spans(tgt_addr, data_spans):
+                            enqueue(tgt_addr, tgt_thumb, is_named=True)
+                    pc_reg.clear()
                 elif h == "T_POP" and (opc & 0x0100):
                     break
                 elif h == "T_BX":
+                    rm = (opc >> 3) & 0xF
+                    if rm != 14 and rm in pc_reg and a - pc_reg[rm][1] <= 8:
+                        val = pc_reg[rm][0]
+                        tgt_thumb = bool(val & 1)
+                        tgt_addr = val & (~1 if tgt_thumb else ~3)
+                        if not _is_in_spans(tgt_addr, data_spans):
+                            enqueue(tgt_addr, tgt_thumb, is_named=False)
                     break
-                elif h in ("T_MOV_HI", "T_ADD_HI") and (opc & 0x0087) == 0x0087:
-                    if h == "T_ADD_HI":
-                        decode_thumb_switch_table(a)
-                    break
+                elif h in ("T_MOV_HIREG", "T_ADD_HIREG"):
+                    if (opc & 0x0087) == 0x0087:
+                        if h == "T_ADD_HIREG":
+                            decode_thumb_switch_table(a)
+                        break
+                    rd = (opc & 7) | ((opc >> 4) & 8)
+                    rm = (opc >> 3) & 0xF
+                    if h == "T_MOV_HIREG" and rm in pc_reg and a - pc_reg[rm][1] <= 8:
+                        pc_reg[rd] = (pc_reg[rm][0], a)
+                    else:
+                        pc_reg.pop(rd, None)
+                else:
+                    if h not in ("T_PUSH", "T_POP"):
+                        pc_reg.pop(opc & 7, None)
                 a += 2
             else:
                 opc = struct.unpack_from("<I", img, off)[0]
@@ -620,19 +680,29 @@ def _read_uim1_seed(reserve_img):
     }
 
 
-def _collect_descriptor_seeds(main_image, reserve_img, reserve_seeds):
-    """Extract guaranteed function-pointer seeds from SGP's structured tables."""
+def _collect_descriptor_seeds(main_image, reserve_img, reserve_seeds, data_spans=SGP_RESERVE_DATA_SPANS):
+    """Extract guaranteed function-pointer seeds from SGP's structured tables.
+
+    Returns (settings_init, guide_init) guest addresses (or None if absent).
+    """
+    settings_init = None
+    guide_init = None
+
     # 1. Settings OverlayManagerTemplate in ARM9 at 0x020FA354
     st_off = SGP_SETTINGS_TEMPLATE - 0x02000000
     if 0 <= st_off and st_off + 16 <= len(main_image):
-        for ptr in struct.unpack_from("<3I", main_image, st_off):
-            _add_fn_ptr_seed(ptr, SGP_RESERVE_BASE, SGP_RESERVE_END, reserve_seeds, SGP_RESERVE_DATA_SPANS)
+        ptrs = struct.unpack_from("<3I", main_image, st_off)
+        for idx, ptr in enumerate(ptrs):
+            if _add_fn_ptr_seed(ptr, SGP_RESERVE_BASE, SGP_RESERVE_END, reserve_seeds, data_spans) and idx == 0:
+                settings_init = ptr & ~1
 
     # 2. Guide OverlayManagerTemplate in reserve at 0x023D7B10
     gt_off = SGP_GUIDE_TEMPLATE - SGP_RESERVE_BASE
     if 0 <= gt_off and gt_off + 16 <= len(reserve_img):
-        for ptr in struct.unpack_from("<3I", reserve_img, gt_off):
-            _add_fn_ptr_seed(ptr, SGP_RESERVE_BASE, SGP_RESERVE_END, reserve_seeds, SGP_RESERVE_DATA_SPANS)
+        ptrs = struct.unpack_from("<3I", reserve_img, gt_off)
+        for idx, ptr in enumerate(ptrs):
+            if _add_fn_ptr_seed(ptr, SGP_RESERVE_BASE, SGP_RESERVE_END, reserve_seeds, data_spans) and idx == 0:
+                guide_init = ptr & ~1
 
     # 3. UIT1 settings/shiny/training descriptor at 0x023CB1A0
     ut_off = SGP_UI_TABLE_DESC - SGP_RESERVE_BASE
@@ -640,19 +710,28 @@ def _collect_descriptor_seeds(main_image, reserve_img, reserve_seeds):
         words = struct.unpack_from("<20I", reserve_img, ut_off)
         if words[0] == 0x31544955:  # "UIT1"
             for ptr in words[4:15]:
-                _add_fn_ptr_seed(ptr, SGP_RESERVE_BASE, SGP_RESERVE_END, reserve_seeds, SGP_RESERVE_DATA_SPANS)
+                _add_fn_ptr_seed(ptr, SGP_RESERVE_BASE, SGP_RESERVE_END, reserve_seeds, data_spans)
 
     # 4. training_ui_bind pointer at 0x023CB130
     tb_off = SGP_TRAINING_BIND_PTR - SGP_RESERVE_BASE
     if 0 <= tb_off and tb_off + 4 <= len(reserve_img):
         ptr = struct.unpack_from("<I", reserve_img, tb_off)[0]
-        _add_fn_ptr_seed(ptr, SGP_RESERVE_BASE, SGP_RESERVE_END, reserve_seeds, SGP_RESERVE_DATA_SPANS)
+        _add_fn_ptr_seed(ptr, SGP_RESERVE_BASE, SGP_RESERVE_END, reserve_seeds, data_spans)
 
-    # 5. Known legacy 1.2 resident entry addresses (only if non-zero & non-canary)
+    # 5. sgp.opzioni onboarding Continue / New Game OverlayManagerTemplates (0x023D9F40 / 0x023D9F50)
+    for tmpl_addr in SGP_ONBOARDING_TEMPLATES:
+        ot_off = tmpl_addr - SGP_RESERVE_BASE
+        if 0 <= ot_off and ot_off + 16 <= len(reserve_img):
+            for ptr in struct.unpack_from("<3I", reserve_img, ot_off):
+                _add_fn_ptr_seed(ptr, SGP_RESERVE_BASE, SGP_RESERVE_END, reserve_seeds, data_spans)
+
+    # 6. Known legacy 1.2 resident entry addresses (only if non-zero & non-canary)
     for addr, thumb in SGP_RESERVE_KNOWN_SEEDS:
         off = addr - SGP_RESERVE_BASE
-        if not _looks_like_zero_or_canary(reserve_img, off):
+        if not _is_in_spans(addr, data_spans) and not _looks_like_zero_or_canary(reserve_img, off):
             reserve_seeds.add((addr, thumb))
+
+    return settings_init, guide_init
 
 
 def _build_fresh_section_ranges(base, img, seeds, arm_tbl, thumb_tbl,
@@ -726,8 +805,18 @@ def generate_sgp_layout(rom_path, base_layout_path, melonds_src, base_rom_path=N
     base_layout = json.load(open(base_layout_path))
     arm_tbl, thumb_tbl = parse_instr_tables(os.path.join(melonds_src, "ARM_InstrTable.h"))
 
+    reserve_data_spans = list(SGP_RESERVE_DATA_SPANS)
+    mr_lo = SGP_MENU_READS_CODE_RANGE[0] - SGP_RESERVE_BASE
+    mr_hi = SGP_MENU_READS_CODE_RANGE[1] - SGP_RESERVE_BASE
+    if 0 <= mr_lo < mr_hi <= len(reserve_img) and SGP_MENU_READS_POOL_SIG in reserve_img[mr_lo:mr_hi]:
+        # menu_reads.S places immutable NARC tables + 1088B mutable glyph cache (.Lcache) at 0x023CE100..0x023CE7F0.
+        reserve_data_spans.append(SGP_MENU_READS_DATA_RANGE)
+    reserve_data_spans = tuple(reserve_data_spans)
+
     reserve_seeds = set()
-    _collect_descriptor_seeds(main_image, reserve_img, reserve_seeds)
+    settings_init, guide_init = _collect_descriptor_seeds(
+        main_image, reserve_img, reserve_seeds, data_spans=reserve_data_spans
+    )
     uim1 = _read_uim1_seed(reserve_img)
 
     sections = []
@@ -865,7 +954,7 @@ def generate_sgp_layout(rom_path, base_layout_path, melonds_src, base_rom_path=N
     # Add Sacred Gold Plus 3rd autoload resident section (0x023C8000..0x023E0000).
     res_ranges, res_named = _build_fresh_section_ranges(
         SGP_RESERVE_BASE, reserve_img, reserve_seeds, arm_tbl, thumb_tbl,
-        data_spans=SGP_RESERVE_DATA_SPANS, scan_prologues=True,
+        data_spans=reserve_data_spans, scan_prologues=True,
     )
     stats["added"] += 1
     sections.append({
@@ -894,6 +983,15 @@ def generate_sgp_layout(rom_path, base_layout_path, melonds_src, base_rom_path=N
         else:
             apps.append(list(row))
 
+    def _in_ranges(addr, ranges_list):
+        return any(lo <= addr < hi for lo, hi, _ in ranges_list)
+
+    focus = [list(row) for row in base_layout["focus"]]
+    if settings_init is not None and _in_ranges(settings_init, res_ranges):
+        focus.append(["SgpSettingsInit", "sgp_reserve", settings_init])
+    if guide_init is not None and _in_ranges(guide_init, res_ranges):
+        focus.append(["SgpGuideInit", "sgp_reserve", guide_init])
+
     version_tag = "1.3.6" if rom_sha256 == SGP_136_EN_SHA256 else "1.3.x"
     out = {
         "game": f"Pokemon Sacred Gold Plus {version_tag} (EN)",
@@ -902,7 +1000,7 @@ def generate_sgp_layout(rom_path, base_layout_path, melonds_src, base_rom_path=N
         "overlay_count": ovl_count,
         "sections": sections,
         "apps": apps,
-        "focus": base_layout["focus"],
+        "focus": focus,
     }
     return out, stats, len(reserve_seeds), len(res_ranges)
 

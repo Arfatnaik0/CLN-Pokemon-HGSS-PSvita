@@ -58,9 +58,12 @@ def _build_synthetic_roms(tmpdir):
     # Place a second Thumb function at 0x02004200: PUSH {r4, lr}; MOV r0, #2; MOV r1, #3; NOP; NOP; POP {r4, pc}
     fn2_off = 0x4200
     struct.pack_into("<HHHHHH", base_static, fn2_off, 0xB510, 0x2002, 0x2103, 0x46C0, 0x46C0, 0xBD10)
-    # Place a third Thumb function at 0x02004300 (will be called directly from sgp_reserve):
+    # Place a third Thumb function at 0x02004300 (called directly from sgp_reserve, calls sgp.plus in SGP):
     fn3_off = 0x4300
-    struct.pack_into("<HHH", base_static, fn3_off, 0xB510, 0x2007, 0xBD10)
+    struct.pack_into("<HHHH", base_static, fn3_off, 0xB510, 0x2007, 0x46C0, 0xBD10)
+    # Place an SDK-range (>=0x020D0000) Thumb store function at 0x020D5000: STR r1, [r0, #0]; BX lr
+    fn_sdk_off = 0xD5000
+    struct.pack_into("<HH", base_static, fn_sdk_off, 0x6001, 0x4770)
 
     # ITCM (1568 B at 0x01FF8000) & DTCM (96 B at 0x027E0000)
     itcm = bytearray(1568)
@@ -167,9 +170,10 @@ def _build_synthetic_roms(tmpdir):
                 "ranges": [
                     [0x02004100, 0x02004106, 1],
                     [0x02004200, 0x0200420C, 1],
-                    [0x02004300, 0x02004306, 1],
+                    [0x02004300, 0x02004308, 1],
+                    [0x020D5000, 0x020D5004, 1],
                 ],
-                "named": [0x02004100, 0x02004200, 0x02004300],
+                "named": [0x02004100, 0x02004200, 0x02004300, 0x020D5000],
             },
             {
                 "name": "ITCM",
@@ -237,7 +241,11 @@ def _build_synthetic_roms(tmpdir):
     #   0x02004204: NOP; NOP          -> 0x46C0, 0x46C0
     #   0x02004208: .word 0x023C8101  (literal pool inside formerly-Thumb retail range!)
     struct.pack_into("<HHHHI", sgp_static, fn2_off, 0x4B01, 0x4718, 0x46C0, 0x46C0, 0x023C8101)
-    # Write Settings OverlayManagerTemplate at 0x020FA354 pointing to ui.bridge in sgp_reserve
+    # Patch fn3 at 0x02004300 with a direct Thumb BL into sgp_reserve sgp.plus (0x023D8100):
+    struct.pack_into("<H", sgp_static, fn3_off, 0xB510)
+    sgp_static[fn3_off + 2:fn3_off + 6] = _thumb_bl(0x02004302, 0x023D8100)
+    struct.pack_into("<H", sgp_static, fn3_off + 6, 0xBD10)
+    # Write Settings OverlayManagerTemplate at 0x020FA354 pointing to ui_bridge_settings_init (0x023CB801)
     struct.pack_into("<4I", sgp_static, 0x020FA354 - 0x02000000,
                      0x023CB801, 0x023CB821, 0x023CB841, 0xFFFFFFFF)
 
@@ -246,8 +254,9 @@ def _build_synthetic_roms(tmpdir):
     # Guard canaries & "SGP3" magic in shiny.guard.lower / shiny.header (must NOT become code!)
     struct.pack_into("<4I", reserve, 0, 0xCA5A1900, 0xCA5A1901, 0xCA5A1902, 0xCA5A1903)
     struct.pack_into("<4I", reserve, 0x10, 0x33475053, 2, 0x023C8000, 0x023E0000)
-    # Also put a tempting fake PUSH {r4, lr} inside mutable training.state (0x023D3000) to verify data exclusion!
-    struct.pack_into("<HH", reserve, 0x023D3000 - 0x023C8000, 0xB510, 0xBD10)
+    # Also put tempting fake PUSH {r4, lr} prologues inside mutable state/data regions to verify exclusion!
+    for bad_addr in (0x023D3000, 0x023D8500, 0x023D9EC0, 0x023DA040, 0x023CE3A4):
+        struct.pack_into("<HH", reserve, bad_addr - 0x023C8000, 0xB510, 0xBD10)
 
     # Real Thumb function at 0x023C8100 (target of fn2's literal pool jump!) that calls main's 0x02004300 via BL
     r_fn = 0x023C8100 - 0x023C8000
@@ -255,14 +264,37 @@ def _build_synthetic_roms(tmpdir):
     reserve[r_fn + 2:r_fn + 6] = _thumb_bl(0x023C8102, 0x02004300)
     struct.pack_into("<H", reserve, r_fn + 6, 0xBD10)  # POP {r4, pc}
 
-    # ui.bridge functions at 0x023CB800, 0x023CB820, 0x023CB840 (Settings/Guide template targets)
-    for off_b in (0x023CB800, 0x023CB820, 0x023CB840):
+    # ui.bridge functions: settings_init (0x023CB800), main (0x023CB820), exit (0x023CB840), guide_init (0x023CB860)
+    for off_b in (0x023CB800, 0x023CB820, 0x023CB840, 0x023CB860):
         o = off_b - 0x023C8000
         struct.pack_into("<HHH", reserve, o, 0xB510, 0x2001, 0xBD10)
 
-    # Guide template at 0x023D7B10
+    # Guide template at 0x023D7B10 with distinct ui_bridge_guide_init (0x023CB861)
     struct.pack_into("<4I", reserve, 0x023D7B10 - 0x023C8000,
-                     0x023CB801, 0x023CB821, 0x023CB841, 0xFFFFFFFF)
+                     0x023CB861, 0x023CB821, 0x023CB841, 0xFFFFFFFF)
+
+    # menu_reads.S at 0x023CDE40: Thumb `adr r3, .Lclaim; blx r3; bx lr` calling ARM `.Lclaim` at 0x023CDE48 + pool sig
+    mr_off = 0x023CDE40 - 0x023C8000
+    # 0x023CDE40: PUSH {r4, lr} (0xB510), ADR r3, 0x023CDE48 (pc=0x023CDE44 -> +4 -> imm=1 -> 0xA301), BLX r3 (0x4798), POP {r4, pc} (0xBD10)
+    struct.pack_into("<HHHH", reserve, mr_off, 0xB510, 0xA301, 0x4798, 0xBD10)
+    # 0x023CDE48 (ARM .Lclaim): MVN r0, #0 (0xE3E00000); BX lr (0xE12FFF1E)
+    struct.pack_into("<II", reserve, mr_off + 8, 0xE3E00000, 0xE12FFF1E)
+    # 0x023CDE50: 5-word menu_reads literal pool signature
+    reserve[mr_off + 0x10:mr_off + 0x24] = make_sgp_layout.SGP_MENU_READS_POOL_SIG
+
+    # sgp.plus Thumb code at 0x023D8100 & 0x023D8220
+    struct.pack_into("<HHH", reserve, 0x023D8100 - 0x023C8000, 0xB510, 0x200A, 0xBD10)
+    struct.pack_into("<HHH", reserve, 0x023D8220 - 0x023C8000, 0xB510, 0x200B, 0xBD10)
+
+    # sgp.opzioni onboarding template at 0x023D9F40 pointing to 0x023D9101 (Thumb code)
+    struct.pack_into("<4I", reserve, 0x023D9F40 - 0x023C8000,
+                     0x023D9101, 0x023D9101, 0x023D9101, 0xFFFFFFFF)
+    struct.pack_into("<HHH", reserve, 0x023D9100 - 0x023C8000, 0xB510, 0x200C, 0xBD10)
+
+    # sgp.wifi ARM veneers at 0x023DA000 & 0x023DA020 + Thumb blob at 0x023DA250
+    struct.pack_into("<II", reserve, 0x023DA000 - 0x023C8000, 0xE3A00001, 0xE12FFF1E)
+    struct.pack_into("<II", reserve, 0x023DA020 - 0x023C8000, 0xE3A00002, 0xE12FFF1E)
+    struct.pack_into("<HHH", reserve, 0x023DA250 - 0x023C8000, 0xB510, 0x200D, 0xBD10)
 
     # UIT1 descriptor at 0x023CB1A0 pointing to training UI at 0x023D6801
     uit1 = [0x31544955, (80 << 16) | 1, (52 << 16) | 152, 3,
@@ -379,18 +411,35 @@ def test_python_pipeline(tmpdir):
         for target in (0x021E5A00, 0x021E5B00, 0x021E5C00):
             assert any(s <= target < e for s, e, _ in by_name["options_app"]["ranges"]), f"Missing ov54 {target:#x}"
 
-        # Verify sgp_reserve code discovered & non-code guard/state excluded!
+        # Verify sgp_reserve code discovered (Thumb & ARM) & non-code guard/state excluded!
         res_ranges = by_name["sgp_reserve"]["ranges"]
-        for target in (0x023C8100, 0x023CB800, 0x023CB820, 0x023CB840, 0x023D6800):
-            assert any(s <= target < e for s, e, _ in res_ranges), f"Missing sgp_reserve {target:#x}"
-        for s, e, _ in res_ranges:
-            assert not (s <= 0x023C8000 < e), "Guard 0x023C8000 decoded as code!"
-            assert not (s <= 0x023D3000 < e), "Mutable training.state 0x023D3000 decoded as code!"
+        for target in (0x023C8100, 0x023CB800, 0x023CB820, 0x023CB840, 0x023CB860,
+                       0x023CDE40, 0x023D6800, 0x023D8100, 0x023D8220, 0x023D9100, 0x023DA250):
+            assert any(s <= target < e and th == 1 for s, e, th in res_ranges), f"Missing sgp_reserve Thumb {target:#x}"
+        for arm_target in (0x023CDE48, 0x023DA000, 0x023DA020):
+            assert any(s <= arm_target < e and th == 0 for s, e, th in res_ranges), (
+                f"Missing sgp_reserve ARM target {arm_target:#x} in {res_ranges}"
+            )
+        for bad_addr in (0x023C8000, 0x023D3000, 0x023D8500, 0x023D9EC0, 0x023DA040, 0x023CE3A4):
+            for s, e, _ in res_ranges:
+                assert not (s <= bad_addr < e), f"Non-code {bad_addr:#x} leaked into sgp_reserve [{s:#x},{e:#x})!"
 
-        # Verify OptionsMenu retargeted in apps table
+        # Verify OptionsMenu retargeted in apps table & SgpSettingsInit/SgpGuideInit exported in focus
         opt_app = next(a for a in out["apps"] if a[0] == "OptionsMenu")
         assert opt_app[1] == "options_app" and opt_app[2] == 0x021E5B00, opt_app
+        focus_map = {row[0]: row for row in out["focus"]}
+        assert focus_map.get("SgpSettingsInit") == ["SgpSettingsInit", "sgp_reserve", 0x023CB800], focus_map.get("SgpSettingsInit")
+        assert focus_map.get("SgpGuideInit") == ["SgpGuideInit", "sgp_reserve", 0x023CB860], focus_map.get("SgpGuideInit")
         print(f"[PASS] make_sgp_layout ({label}: {len(out['sections'])} secs, {n_seeds} reserve seeds -> {n_ranges} ranges)")
+
+    # 2b. Verify every instruction handler string used in make_sgp_layout.py exists in ARM_InstrTable.h
+    import re
+    arm_tbl, thumb_tbl = recomp.parse_instr_tables(os.path.join(REPO, "melonDS", "src", "ARM_InstrTable.h"))
+    valid_handlers = set(arm_tbl) | set(thumb_tbl)
+    layout_src = open(os.path.join(TOOLS, "make_sgp_layout.py")).read()
+    for h in sorted(set(re.findall(r'"(T_[A-Z0-9_]+|A_[A-Z0-9_]+)"', layout_src))):
+        assert h in valid_handlers, f"Unknown handler name {h!r} in make_sgp_layout.py!"
+    print("[PASS] make_sgp_layout.py: all ARM/Thumb handler names verified against ARM_InstrTable.h")
 
     # 3. Run full tools/recomp.py --tables-only + tools/apps.py + tools/recomp_arm7.py!
     lay_path = os.path.join(tmpdir, "sgp_with-base-rom.json")
@@ -417,16 +466,29 @@ def test_python_pipeline(tmpdir):
     assert os.path.exists(os.path.join(gen_dir, "rc_tables.cpp"))
     apps_cpp = open(os.path.join(gen_dir, "apps_table.cpp")).read()
     assert '"OptionsMenu", "options_app", 0x021E5B00u' in apps_cpp
+    assert '"SgpSettingsInit", "sgp_reserve", 0x023CB800u' in apps_cpp
+    assert '"SgpGuideInit", "sgp_reserve", 0x023CB860u' in apps_cpp
 
     cmake_txt = open(os.path.join(arm7_dir, "sources_arm7.cmake")).read()
     assert "RC_ARM7_HOT_SOURCES" in cmake_txt
-    # Verify sgp_reserve's BL to main 0x02004300 emitted a direct branch symbol!
     asm_all = ""
     for fn in sorted(os.listdir(arm7_dir)):
         if fn.endswith(".S"):
             asm_all += open(os.path.join(arm7_dir, fn)).read()
+    # Verify sgp_reserve's BL to main 0x02004300 emitted a direct branch symbol!
     assert "rc_dir_s0_t_02004300" in asm_all, "Expected direct branch from sgp_reserve -> main 0x02004300!"
-    print("[PASS] Full AOT pipeline (recomp.py -> apps.py -> recomp_arm7.py)")
+    # Verify main's BL to sgp_reserve 0x023D8100 emitted a permanent direct branch into sgp_reserve!
+    sgp_idx = next(i for i, s in enumerate(json.load(open(lay_path))["sections"]) if s["name"] == "sgp_reserve")
+    assert f"rc_dir_s{sgp_idx}_t_023D8100" in asm_all, f"Expected direct branch main -> sgp_reserve rc_dir_s{sgp_idx}_t_023D8100!"
+    # Verify probed SgpSettingsInit / SgpGuideInit were NOT bypassed with direct branch globals!
+    assert f"rc_dir_s{sgp_idx}_t_023CB800" not in asm_all, "Probed SgpSettingsInit must not emit direct bypass symbol!"
+    assert f"rc_dir_s{sgp_idx}_t_023CB860" not in asm_all, "Probed SgpGuideInit must not emit direct bypass symbol!"
+    # Verify excluding sgp_reserve from code_limit preserved the MainRAM heap fast-path store bypass (<0x003E0000)!
+    # In our synthetic ROM, max non-sgp_reserve code end is OVY_126 (<0x02270000 -> code_limit = 0x00270000 -> shift>>2 = 638976).
+    assert f"cmp     r11, #{0x0009C000}" in asm_all and "_heap_" in asm_all, (
+        "Expected code_limit < 0x003E0000 heap store fast-path in SDK store!"
+    )
+    print("[PASS] Full AOT pipeline (recomp.py -> apps.py -> recomp_arm7.py, direct sgp_reserve + code_limit fast-path)")
 
 
 def test_cpp_companion_and_prompts(tmpdir):
@@ -552,9 +614,11 @@ int main() {
     // 2. Test vanilla HeartGold fallback (overlay 12 sparse chart -> type 9 disabled)
     std::vector<uint8_t> ov12(0x400, 0);
     size_t p12 = 0x100;
+    // Generate 100 unique (atk, def) pairs (skipping 9 and (0,0) so leading zero padding stays distinct)
+    static const uint8_t kTypes[17] = {0,1,2,3,4,5,6,7,8,10,11,12,13,14,15,16,17};
     for (int i = 0; i < 100; i++) {
-        uint8_t a = (uint8_t)((i % 8));
-        uint8_t d = (uint8_t)((i / 8) % 8);
+        uint8_t a = kTypes[(i + 1) % 17];
+        uint8_t d = kTypes[((i + 1) / 17) % 17];
         ov12[p12++] = a; ov12[p12++] = d; ov12[p12++] = 20;
     }
     const uint8_t tr12[12] = {0xFE, 0xFE, 0, 0, 7, 0, 1, 7, 0, 0xFF, 0xFF, 0x00};
@@ -563,6 +627,7 @@ int main() {
     hasType9 = true;
     ok = Companion::LoadHgssTypeChart({hg_rom.data(), hg_rom.size()}, chart, &hasType9);
     assert(ok && !hasType9);
+    assert(chart[0][0] == 100); // leading zero padding before p12 must not mark Normal->Normal = 0x!
     names[9] = "???";
     CompanionTypes::LoadFromRom(names, chart, true, hasType9);
     assert(!CompanionTypes::HasType9());

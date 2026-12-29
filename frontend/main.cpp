@@ -1892,7 +1892,10 @@ struct AutoFocus
         static const char* names[] = {
             "Bag", "PartyMenu", "NamingScreen", "Pokegear", "GearConfigure", "GearMap", "GearPhone", "GearRadio",
             "TownMap", "PCBox", "EasyChat", "VoltorbFlip", "Pokedex", "ScratchOffCards", "AlphPuzzle",
-            "TrainerCard", "TrainerCardSignature", "BugContestSwapMon", "WirelessTradeSelectMon", "OptionsMenu",
+            "TrainerCard", "TrainerCardSignature", "BugContestSwapMon", "WirelessTradeSelectMon",
+#ifndef VITA_GAME_SGP
+            "OptionsMenu",
+#endif
             "MainMenu", "ApricornBox", "PalPad", "BerryPots",
         };
         for (unsigned i = 0; i < rc_num_apps; i++)
@@ -3706,6 +3709,10 @@ int main(int argc, char** argv)
         focusProbe("TouchscreenHitbox_TouchHeldIsIn"), focusProbe("TouchscreenHitbox_TouchNewIsIn") };
     const int probeFieldMap = focusProbe("FieldMap_Main");
     const int probeEvolution = focusProbe("EvolutionScene_Task");
+#ifdef VITA_GAME_SGP
+    const int probeSgpSettingsInit = focusProbe("SgpSettingsInit");
+    const int probeSgpGuideInit = focusProbe("SgpGuideInit");
+#endif
     // Writing the save: for the seconds this takes the game sits in its flash write loop
     // and the code of the screen it shows (the save question, the overworld) runs only now
     // and then, so nothing on screen changes but the probes go quiet.
@@ -5305,6 +5312,19 @@ int main(int argc, char** argv)
             sc.bgX = 1;
             sc.bgY = 100;
         }
+#ifdef VITA_GAME_SGP
+        else if (appActive("OptionsMenu") || probeActive(probeSgpSettingsInit) || probeActive(probeSgpGuideInit))
+        {
+            // Sacred Gold Plus: Plus Options draws exclusively on the top screen (bottom blank/touch off),
+            // whereas the Field Guide draws on both top and bottom screens (bottom has touch scrolling).
+            const unsigned guideLast = rc_probe_last_frame(probeSgpGuideInit);
+            const unsigned settingsLast = rc_probe_last_frame(probeSgpSettingsInit);
+            if (guideLast > settingsLast)
+                sc = Stack("sgp-guide", { Crop(0, 0, 0, 256, 192), Crop(1, 0, 0, 256, 192) }, true, viewWidth);
+            else
+                only("sgp-settings", 0);
+        }
+#endif
         else if (appActive("Bag"))
             // The bag screen with the description of the chosen item above it (the box at the
             // bottom of the other screen, rows 142-191; the picture of the bag above it is left

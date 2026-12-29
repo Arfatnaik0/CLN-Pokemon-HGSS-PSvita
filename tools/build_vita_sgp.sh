@@ -125,7 +125,9 @@ fi
 NEED_CONFIG="${RECONFIGURE}"
 if [[ ! -f "${BUILD_DIR}/build.ninja" || CMakeLists.txt -nt "${BUILD_DIR}/build.ninja" ]]; then
   NEED_CONFIG=1
-elif ! grep -qx "VITA_RELEASE_VERSION:STRING=${VERSION}" "${BUILD_DIR}/CMakeCache.txt" 2>/dev/null; then
+elif ! grep -qx "VITA_RELEASE_VERSION:STRING=${VERSION}" "${BUILD_DIR}/CMakeCache.txt" 2>/dev/null ||
+     ! grep -qx "VITA_CPU_MHZ:STRING=${VITA_CPU_MHZ}" "${BUILD_DIR}/CMakeCache.txt" 2>/dev/null ||
+     ! grep -qx "VITA_VERSION:STRING=${VITA_SFO_VER}" "${BUILD_DIR}/CMakeCache.txt" 2>/dev/null; then
   NEED_CONFIG=1
 fi
 
@@ -146,12 +148,18 @@ fi
 
 ninja -C "${BUILD_DIR}" -j"${JOBS}" pokesgp_vita.vpk
 
-# 5. Verify ELF static footprint (<120 MB), zero hot veneers, and VPK archive integrity
+# 5. Verify ELF static footprint (<120 MB), build tag, zero hot veneers, and VPK archive integrity
 ELF="${BUILD_DIR}/pokesgp_vita"
 arm-vita-eabi-size "${ELF}"
 DEC_BYTES=$(arm-vita-eabi-size "${ELF}" | awk 'NR==2 {print $4}')
 if [[ "${DEC_BYTES}" -ge $((120 * 1024 * 1024)) ]]; then
   echo "ERROR: SGP_EN ELF static footprint ${DEC_BYTES} bytes >= 120 MB!" >&2
+  exit 1
+fi
+
+BTAG=$(strings "${ELF}" | grep -m1 "vita-perf-pass-47 (${VERSION} lang=%s)" || true)
+if [[ -z "${BTAG}" ]]; then
+  echo "ERROR: Missing expected build tag 'vita-perf-pass-47 (${VERSION} lang=%s)' in ${ELF}!" >&2
   exit 1
 fi
 

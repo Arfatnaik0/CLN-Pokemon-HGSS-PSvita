@@ -17,7 +17,7 @@ Unlike data-only ROM hacks (which run out of the box on the retail HeartGold VPK
 Running Sacred Gold Plus on the retail HeartGold VPK causes direct AOT branches to bypass Sacred Gold Plus's hooks and falls back inconsistently to the interpreter. Building the dedicated **`PKMNSGP01`** VPK statically recompiles all modified overlays, `overlay 54`, and the `0x023C8000–0x023E0000` 3rd autoload into native Cortex-A9 ARMv7-A assembly (`HOT_VENEERS=0`) while enabling:
 
 - Dynamic **Fairy type (slot 9)** names, pink type chip, move info, and 18×18 matchup chart in **Companion** (read directly from `overlay 18` and text bank `735`).
-- Retargeted **`OptionsMenu`** single-screen app detection for Sacred Gold Plus's rewritten `overlay 54` (Plus Options & Guide).
+- Dedicated single-screen layouts for Sacred Gold Plus's rewritten `overlay 54` (`OptionsMenu` + `SgpSettingsInit`/`SgpGuideInit` focus probes): full-height top screen for **Plus Options** and side-by-side dual screen with bottom touch scrolling for the **Field Guide**.
 - **Guide CRC32 protection** in [`frontend/vita_button_prompts.h`](../frontend/vita_button_prompts.h) so in-memory PlayStation button prompts never touch `a/0/2/7` member `829`.
 - **Isolated save directory (`ux0:data/PKMNSGP/saves/sacredgoldplus.sav`)** so Sacred Gold Plus's extended save chunks never collide with vanilla HeartGold saves (`ux0:data/PKMNHG/`).
 

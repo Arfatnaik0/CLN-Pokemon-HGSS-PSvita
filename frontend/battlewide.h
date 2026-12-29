@@ -855,7 +855,7 @@ public:
                         if (hpPixel(y * 256 + x)) { anyEdgeHp = true; break; }
             }
 
-            bool hpChanged = anyEdgeHp != CachedEdgeHp;
+            bool hpChanged = anyEdgeHp != CachedEdgeHp || PrevRenderWidth != w;
             if (anyEdgeHp && (hpChanged || C.flagsChanged || objPrioChanged || CachedHpMask.size() != 256 * 192))
             {
                 HpMask.resize(256 * 192);
@@ -957,7 +957,10 @@ public:
                 if (moved[1] == 0 || moved[1] > 256 * 192 / 3) shift[1] = false;
                 if (moved[2] == 0 || moved[2] > 256 * 192 / 3) shift[2] = false;
                 for (int y = 0; y < 192; y++)
-                    if (Label[y * 256] && Label[y * 256] == Label[y * 256 + 255]) shift[Label[y * 256]] = false;
+                {
+                    if ((rowHasHp[y] & 1) && hpX1[y][0] == 255) shift[1] = false;
+                    if ((rowHasHp[y] & 2) && hpX0[y][1] == 0) shift[2] = false;
+                }
                 CachedHpY0[0] = CachedHpY0[1] = 192;
                 CachedHpY1[0] = CachedHpY1[1] = -1;
                 for (int y = 0; y < 192; y++)

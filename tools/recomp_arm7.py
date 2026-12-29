@@ -598,7 +598,12 @@ def compute_flag_liveness(insns, local, thumb, cend, entry_live, ret_live_sec, i
         elif kind == 'T_BL_FUSED':
             reads[i] = FL_NONE
             leaf = ins.get('inline_leaf')
-            kills[i] = (recomp_inline.FL_N | recomp_inline.FL_Z) if (leaf and leaf[0] in ('LDR_AND', 'SETBITS', 'CLRBITS')) else FL_NONE
+            if leaf and leaf[0] == 'ADD_R0_IMM':
+                kills[i] = FL_NZCV
+            elif leaf and leaf[0] in ('MOV_R0_IMM', 'LDR_AND', 'SETBITS', 'CLRBITS'):
+                kills[i] = recomp_inline.FL_N | recomp_inline.FL_Z
+            else:
+                kills[i] = FL_NONE
         elif kind == 'JUMP':
             reads[i] = COND_READS[cond_cc.upper()] if cond_cc else FL_NONE
             kills[i] = FL_NONE
@@ -678,6 +683,7 @@ def scan_tiny_thumb_leaves(main_sec, probed_main):
     leaves = {}
     img = main_sec.image
     base = main_sec.base
+    sys_sdk_min = 0x020C0000 if recomp.HLE_GAME == 'platinum' else 0x020D0000
     for r_start, r_end, th in main_sec.ranges:
         if not th:
             continue
@@ -689,15 +695,15 @@ def scan_tiny_thumb_leaves(main_sec, probed_main):
                 h1 = struct.unpack_from('<H', img, off + 2)[0]
                 if (h0 & 0xF83F) == 0x6800 and h1 == 0x4770:
                     leaves[a] = ('LDR_R0', ((h0 >> 6) & 31) * 4)
-                elif (h0 & 0xF83F) == 0x6001 and h1 == 0x4770:
+                elif a < sys_sdk_min and (h0 & 0xF83F) == 0x6001 and h1 == 0x4770:
                     leaves[a] = ('STR_R1', ((h0 >> 6) & 31) * 4)
                 elif (h0 & 0xF83F) == 0x8800 and h1 == 0x4770:
                     leaves[a] = ('LDRH_R0', ((h0 >> 6) & 31) * 2)
                 elif (h0 & 0xF83F) == 0x7800 and h1 == 0x4770:
                     leaves[a] = ('LDRB_R0', ((h0 >> 6) & 31))
-                elif (h0 & 0xF83F) == 0x8001 and h1 == 0x4770:
+                elif a < sys_sdk_min and (h0 & 0xF83F) == 0x8001 and h1 == 0x4770:
                     leaves[a] = ('STRH_R1', ((h0 >> 6) & 31) * 2)
-                elif (h0 & 0xF83F) == 0x7001 and h1 == 0x4770:
+                elif a < sys_sdk_min and (h0 & 0xF83F) == 0x7001 and h1 == 0x4770:
                     leaves[a] = ('STRB_R1', ((h0 >> 6) & 31))
                 elif (h0 & 0xFF00) == 0x3000 and h1 == 0x4770:
                     leaves[a] = ('ADD_R0_IMM', h0 & 0xFF)
@@ -709,11 +715,11 @@ def scan_tiny_thumb_leaves(main_sec, probed_main):
                     leaves[a] = ('BX_LR_NOP', 0)
                 elif a + 6 <= r_end and (h0 & 0xF83F) == 0x6800 and h1 == 0x4008 and struct.unpack_from('<H', img, off + 4)[0] == 0x4770:
                     leaves[a] = ('LDR_AND', ((h0 >> 6) & 31) * 4)
-                elif (a + 8 <= r_end and (h0 & 0xF83F) == 0x6802 and h1 == 0x4311 and
+                elif (a < sys_sdk_min and a + 8 <= r_end and (h0 & 0xF83F) == 0x6802 and h1 == 0x4311 and
                       struct.unpack_from('<H', img, off + 4)[0] == (0x6001 | (h0 & 0x07C0)) and
                       struct.unpack_from('<H', img, off + 6)[0] == 0x4770):
                     leaves[a] = ('SETBITS', ((h0 >> 6) & 31) * 4)
-                elif (a + 10 <= r_end and (h0 & 0xF83F) == 0x6802 and h1 == 0x43C9 and
+                elif (a < sys_sdk_min and a + 10 <= r_end and (h0 & 0xF83F) == 0x6802 and h1 == 0x43C9 and
                       struct.unpack_from('<H', img, off + 4)[0] == 0x4011 and
                       struct.unpack_from('<H', img, off + 6)[0] == (0x6001 | (h0 & 0x07C0)) and
                       struct.unpack_from('<H', img, off + 8)[0] == 0x4770):
@@ -2549,8 +2555,7 @@ class Arm7Emitter:
         )
         local_tgts = {local[ins['tgt']] for ins in insns if ins['kind'] in ('B_LOCAL', 'BCOND_LOCAL')}
         ext_tgts = {i for i in range(n) if (self.addr + i * self.step) in self.sec_targets}
-        if self.sec.index == 0:
-            ext_tgts |= {i for i in range(n) if (self.thumb, self.addr + i * self.step) in self.valid_direct}
+        ext_tgts |= {i for i in range(n) if (self.sec.index, self.thumb, self.addr + i * self.step) in self.valid_direct}
         # Basic-block leaders where pending_cyc must be flushed before the instruction:
         # L0, every branch target, every HLE/loop/skipcard, and every resume PC after a
         # call / slow_op / store / STM (whose slow stub can exit to RecompRun at next_pc).

@@ -101,7 +101,11 @@ build_lang_self() {
   local need_config="${RECONFIGURE}"
   if [[ ! -f "${build_dir}/build.ninja" || CMakeLists.txt -nt "${build_dir}/build.ninja" ]]; then
     need_config=1
-  elif ! grep -qx "VITA_RELEASE_VERSION:STRING=${VERSION}" "${build_dir}/CMakeCache.txt" 2>/dev/null; then
+  elif ! grep -qx "VITA_RELEASE_VERSION:STRING=${VERSION}" "${build_dir}/CMakeCache.txt" 2>/dev/null ||
+       ! grep -qx "VITA_MAIN_SHIFT:STRING=${main_shift}" "${build_dir}/CMakeCache.txt" 2>/dev/null ||
+       ! grep -qx "VITA_FIELD_SHIFT:STRING=${field_shift}" "${build_dir}/CMakeCache.txt" 2>/dev/null ||
+       ! grep -qx "VITA_BSS_SHIFT:STRING=${bss_shift}" "${build_dir}/CMakeCache.txt" 2>/dev/null ||
+       ! grep -qx "VITA_EARLY_SHIFT:STRING=${early_shift}" "${build_dir}/CMakeCache.txt" 2>/dev/null; then
     need_config=1
   fi
   if [[ "${need_config}" -eq 1 ]]; then
@@ -365,9 +369,11 @@ want_target() {
 find_rom_for_code() {
   local dir="$1"
   local want="$2"
-  python3 - "$dir" "$want" << 'PYEOF'
+  local want_rev="${3:-}"
+  python3 - "$dir" "$want" "$want_rev" << 'PYEOF'
 import os, sys
-d, want = sys.argv[1], sys.argv[2].encode("ascii")
+d, want, want_rev = sys.argv[1], sys.argv[2].encode("ascii"), sys.argv[3]
+fallback = None
 if os.path.isdir(d):
     for name in sorted(os.listdir(d)):
         if not name.lower().endswith(".nds"):
@@ -376,10 +382,20 @@ if os.path.isdir(d):
         if not os.path.isfile(p):
             continue
         with open(p, "rb") as f:
-            hdr = f.read(0x10)
-        if len(hdr) == 0x10 and hdr[0x0C:0x10] == want:
-            print(p)
-            sys.exit(0)
+            hdr = f.read(0x20)
+        if len(hdr) >= 0x10 and hdr[0x0C:0x10] == want:
+            if want_rev:
+                if len(hdr) >= 0x1F and hdr[0x1E] == int(want_rev):
+                    print(p)
+                    sys.exit(0)
+                if fallback is None:
+                    fallback = p
+            else:
+                print(p)
+                sys.exit(0)
+if fallback is not None:
+    print(fallback)
+    sys.exit(0)
 print(os.path.join(d, f"missing_{want.decode('ascii')}.nds"))
 PYEOF
 }
@@ -393,7 +409,7 @@ SELF_TARGETS=(
   "SS|EN|$(find_rom_for_code ROM IPGE)|layouts/soulsilver-us.json|0|0|0|0"
   "SS|ES|$(find_rom_for_code ROM IPGS)|layouts/soulsilver-es.json|0|64|64|0"
   "SS|FR|$(find_rom_for_code ROM IPGF)|layouts/soulsilver-fr.json|0|32|32|0"
-  "PT|EN|$(find_rom_for_code Platinum CPUE)|layouts/platinum-us.json|0|0|0|0"
+  "PT|EN|$(find_rom_for_code Platinum CPUE 1)|layouts/platinum-us.json|0|0|0|0"
   "PT|DE|$(find_rom_for_code Platinum CPUD)|layouts/platinum-de.json|164|444|416|112"
   "PT|FR|$(find_rom_for_code Platinum CPUF)|layouts/platinum-fr.json|164|488|480|112"
   "PT|ES|$(find_rom_for_code Platinum CPUS)|layouts/platinum-es.json|164|520|512|112"

@@ -11560,7 +11560,7 @@ int main(int argc, char** argv)
                     bgBehind3d = true;
         }
         const bool nonFieldSceneBase = vitaGlReadyBase && !fieldActive() && menuReturn <= 0 && !scene.edgeFill &&
-            !menu.open && std::strncmp(scene.name, "battle", 6) != 0;
+            !scene.wide && !menu.open && std::strncmp(scene.name, "battle", 6) != 0;
         const bool bagGpu3d = nonFieldSceneBase &&
             (appActive("Bag") || (hasActive3dPolys && bgBehind3d && sceneGpuAllowed(true)));
         const bool battleGpu3d = vitaGlReadyBase && scene.edgeFill && std::strncmp(scene.name, "battle", 6) == 0;
@@ -11570,7 +11570,7 @@ int main(int argc, char** argv)
              appActive("Credits") || appActive("HallOfFameShowcase") || appActive("TradeSequence") ||
              appActive("GeonetGlobe") || appActive("PokeathlonCourse") ||
              (pt.on && funcWatchOn &&
-              (funcWatch.Ran(pt.title, 4) || funcWatch.Ran(pt.starter, 4) ||
+              (funcWatch.Ran(pt.title, 4) ||
                funcWatch.Ran(pt.evolution, 4) || funcWatch.Ran(pt.eggHatch, 4) ||
                funcWatch.Ran(pt.hallOfFame, 4) || funcWatch.Ran(pt.credits, 4))) ||
              (hasActive3dPolys && !bgBehind3d && sceneGpuAllowed(false)));
@@ -12884,7 +12884,7 @@ int main(int argc, char** argv)
             // one on screen, so that the frames of a transition in which the game is between
             // two states do not flash a third layout. The battle panel stays longer: the
             // game stops polling it while its buttons animate between menus.
-            const bool writing = saveWriting();
+            const bool writing = saveWriting() || (pt.on && funcWatchOn && funcWatch.Ran(pt.saving, 8));
             fieldHeldBySave = writing && fieldActive();
             Scene picked = funcWatchOn ? pickSceneBw2(view.width, screenImages)
                                        : pickScene(frame < cursorShownUntil, view.width, screenImages);
@@ -13140,7 +13140,8 @@ int main(int argc, char** argv)
                     : ((wideFrames > 3) && (melonDS::Wide.Front || melonDS::Wide.FrontVitaGL))) &&
                 melonDS::Wide.FrontW > 0 && melonDS::Wide.FrontH > 0 && show3D && !scene.edgeFill;
             const bool fieldWideLayout = !opt.headless && !opt.lockstep && merged && !singleView() &&
-                (fieldNow || menuReturn > 0) && topUnit == 0 && !appBottomNow && !extraTopItem && !menu.open &&
+                (fieldNow || menuReturn > 0 || (pt.on && funcWatchOn && funcWatch.Ran(pt.starter, 4))) &&
+                topUnit == 0 && !appBottomNow && !extraTopItem && !menu.open &&
                 std::strncmp(scene.name, "battle", 6) != 0 &&
                 scene.wide && !scene.narrow && !scene.edgeFill &&
                 !scene.items.empty() && scene.items[0].screen == 0;

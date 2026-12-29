@@ -92,13 +92,17 @@ bool rom_matches_lang(const std::string& path, char want_lang_char)
     if (!want_lang_char) return true;
     FILE* f = fopen(path.c_str(), "rb");
     if (!f) return false;
-    char hdr[0x10] = {};
+    unsigned char hdr[0x20] = {};
     const size_t got = fread(hdr, 1, sizeof(hdr), f);
     fclose(f);
-    if (got != sizeof(hdr)) return false;
+    if (got < 0x10) return false;
 #ifdef VITA_GAME_PT
     // Only accept exact matching game code (CPUE Rev 1 for EN; never route EU CPUP onto CPUE AOT code).
-    return hdr[0x0C] == 'C' && hdr[0x0D] == 'P' && hdr[0x0E] == 'U' && hdr[0x0F] == want_lang_char;
+    if (hdr[0x0C] != 'C' || hdr[0x0D] != 'P' || hdr[0x0E] != 'U' || hdr[0x0F] != want_lang_char)
+        return false;
+    if (want_lang_char == 'E' && got >= 0x1Fu && hdr[0x1E] != 1u)
+        return false;
+    return true;
 #else
     return hdr[0x0C] == 'I' && hdr[0x0D] == 'P' &&
            (hdr[0x0E] == 'K' || hdr[0x0E] == 'G') && hdr[0x0F] == want_lang_char;

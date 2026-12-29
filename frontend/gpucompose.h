@@ -123,6 +123,7 @@ public:
                                          el.sx, el.sy, el.sw, el.sh, lnearest);
                 }
             };
+            bool renderedSceneVitaGL = false;
             if (wide && wide->vitaGL && !wide->vitaGLLayered && wide->vitaGLScreen >= 0 && el.screen == wide->vitaGLScreen)
             {
                 SDL_RenderFlush(R);
@@ -135,6 +136,7 @@ public:
                 if (melonDS::VitaGLWide::RenderScene(vpX, vpY, vpW, vpH, outW, outH, fadeK, wide->serial,
                                                      dst.x, dst.y, dst.w, dst.h))
                 {
+                    renderedSceneVitaGL = true;
                     if (wide->fadeMode == 1 && wide->fade)
                     {
                         SDL_SetRenderDrawBlendMode(R, SDL_BLENDMODE_BLEND);
@@ -144,6 +146,8 @@ public:
                     el.drop |= LAYER_3D;
                 }
             }
+#else
+            constexpr bool renderedSceneVitaGL = false;
 #endif
             // The outline first, for a plain rectangle as for a piece (the chosen battle button's
             // outline is drawn around its backing rectangle: here it was left out, so the Switch
@@ -259,7 +263,7 @@ public:
             // changing): a piece the same as last frame keeps its texture. (Not the piece under
             // the widescreen world, whose holes follow the world's picture.)
             Tex& cached = Slots[slotIndex];
-            const bool sceneBlend2d = !overWorld && wide && wide->vitaGL && !wide->vitaGLLayered &&
+            const bool sceneBlend2d = renderedSceneVitaGL && !overWorld && wide && wide->vitaGL && !wide->vitaGLLayered &&
                 wide->vitaGLScreen >= 0 && el.screen == wide->vitaGLScreen &&
                 wide->blend2dMask != 0 && wide->blend2dAlpha < 255;
             const auto tp = std::chrono::steady_clock::now();
@@ -416,7 +420,14 @@ public:
                     SDL_Rect upd = { 0, y0, el.sw, bandH };
                     void* locked = nullptr;
                     int pitchBytes = 0;
-                    if (SDL_LockTexture(tex, simpleSubBand ? &upd : nullptr, &locked, &pitchBytes) == 0 && (pitchBytes & 3) == 0)
+                    // On VitaSDK, GLES2_UnlockTexture ignores the locked sub-rect and re-uploads
+                    // the entire texture; use SDL_UpdateTexture directly for sub-bands.
+#ifdef __vita__
+                    const bool tryLock = !simpleSubBand;
+#else
+                    const bool tryLock = true;
+#endif
+                    if (tryLock && SDL_LockTexture(tex, simpleSubBand ? &upd : nullptr, &locked, &pitchBytes) == 0 && (pitchBytes & 3) == 0)
                     {
                         MaskWorldPieceDirect((uint32_t*)locked, pitchBytes >> 2, simpleWideXPtr, el, src, *wide, v, outW, outH, premul, y0, y1);
                         SDL_UnlockTexture(tex);
@@ -1756,14 +1767,19 @@ private:
             {
                 const int bandY0 = bands[b].y0;
                 const int bandY1 = bands[b].y1;
-                const int bandH = bandY1 - bandY0 + 1;
-                SDL_Rect upd = { 0, bandY0, sw, bandH };
-                LayeredFgBuf.resize((size_t)sw * bandH);
+                // Under GL_LINEAR, the outer half-texel of srect=[bandY0, bandY1] samples rows
+                // bandY0-1 and bandY1+1; upload those 1px guard rows as zeroed transparent pixels
+                // so stale pixels from earlier ring-buffer slots never bleed onto band edges.
+                const int updY0 = !nearest ? std::max(0, bandY0 - 1) : bandY0;
+                const int updY1 = !nearest ? std::min(sh - 1, bandY1 + 1) : bandY1;
+                const int updH = updY1 - updY0 + 1;
+                SDL_Rect upd = { 0, updY0, sw, updH };
+                LayeredFgBuf.resize((size_t)sw * updH);
                 uint32_t* outBase = LayeredFgBuf.data();
                 const int outStride = sw;
-                for (int y = bandY0; y <= bandY1; y++)
+                for (int y = updY0; y <= updY1; y++)
                 {
-                    uint32_t* dstRow = outBase + (size_t)(y - bandY0) * outStride;
+                    uint32_t* dstRow = outBase + (size_t)(y - updY0) * outStride;
                     if (y < 256 && !rowHasFg[y])
                     {
                         memset(dstRow, 0, (size_t)sw * 4u);

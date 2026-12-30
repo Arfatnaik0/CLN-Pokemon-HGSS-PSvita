@@ -40,6 +40,7 @@ elseif(VITA_GAME STREQUAL "SGP")
   set(VITA_TITLEID  "PKMNSGP01")
   set(VITA_DATA_DIR "PKMNSGP")
   set(VITA_GAME_DEF "VITA_GAME_SGP=1")
+  set(_vita_pt_def)
   set(_default_gen_dir "${CMAKE_CURRENT_SOURCE_DIR}/gen_sgp_${_vita_lang_lc}")
   set(_default_arm7_dir "${CMAKE_CURRENT_SOURCE_DIR}/gen_vita_arm7_sgp_${_vita_lang_lc}")
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/vita/sce_sys_sgp/icon0.png"

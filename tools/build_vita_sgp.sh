@@ -173,8 +173,9 @@ fi
 mkdir -p vpk
 cp -f "${BUILD_DIR}/pokesgp_vita.vpk" "${VPK_OUT}"
 unzip -tq "${VPK_OUT}"
+VPK_ENTRIES=$(unzip -Z1 "${VPK_OUT}")
 for req in eboot.bin sce_sys/param.sfo sce_sys/icon0.png sce_sys/livearea/contents/template.xml LICENSE NOTICE CREDITS_REPOS.md; do
-  if ! unzip -Z1 "${VPK_OUT}" | grep -qx "${req}"; then
+  if ! grep -qx "${req}" <<< "${VPK_ENTRIES}"; then
     echo "ERROR: ${VPK_OUT} missing required entry: ${req}" >&2
     exit 1
   fi

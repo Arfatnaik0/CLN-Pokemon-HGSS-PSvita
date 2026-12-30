@@ -342,6 +342,8 @@ PYEOF
     "${vpk_out}"
 
   unzip -tq "${vpk_out}"
+  local vpk_entries
+  vpk_entries=$(unzip -Z1 "${vpk_out}")
   for req in \
     eboot.bin \
     "${req_selfs[@]}" \
@@ -353,7 +355,7 @@ PYEOF
     sce_sys/livearea/contents/hit.png \
     sce_sys/livearea/contents/template.xml \
     LICENSE NOTICE CREDITS_REPOS.md; do
-    if ! unzip -Z1 "${vpk_out}" | grep -qx "${req}"; then
+    if ! grep -qx "${req}" <<< "${vpk_entries}"; then
       echo "ERROR: ${vpk_out} missing required entry: ${req}" >&2
       exit 1
     fi

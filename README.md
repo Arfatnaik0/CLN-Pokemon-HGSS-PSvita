@@ -63,7 +63,7 @@ Because this port runs via static AOT recompilation of retail Platinum (`CPUE`/`
 - **Triangle (`△`) / Square (`□`):** DS **X** / **Y** (`□` also toggles Running Shoes in the HG/SS X-Menu).
 - **Start:** DS **Start**.
 - **Select + Start:** Open the Fulldex Pause Menu (Cheats, Companion, RetroAchievements, Display/Playback/Sound Settings).
-- **UP + SELECT + B** *(on Title Screen)*: Delete Save Data prompt *(fixed in v1.1.0 across PT & HG/SS)*.
+- **UP + SELECT + B** *(on Title Screen)*: Delete Save Data prompt *(fixed in HG/SS `v2.0.0` & PT `v1.0.0`)*.
 - **L1 + R1:** Toggle experimental Fast-Forward.
 - **L1 / Select:** Toggle collapsible bottom-screen drawer.
 - **R1 (Hold):** Hold bottom-screen touch view.

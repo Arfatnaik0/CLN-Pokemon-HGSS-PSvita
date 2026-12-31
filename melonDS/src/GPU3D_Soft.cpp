@@ -571,6 +571,8 @@ struct SoftRendererExt
     std::atomic<int> coopStage {0}; // 0=idle/done, 1=preparing setup, 2=active strip stealing
     std::atomic<int> coopActive {0};
     std::atomic<int> coopHelpers {0};
+    bool colorBufZero = false;
+    bool colorBufSentinel = false;
     void (*runWorkerFn)(SoftRenderer*, SoftRendererExt&, int) = nullptr;
 
     ~SoftRendererExt()
@@ -1093,7 +1095,11 @@ void SoftRenderer::Reset(GPU& gpu)
     memset(DepthBuffer, 0, BufferSize * 2 * 4);
     memset(AttrBuffer, 0, BufferSize * 2 * 4);
     rc_3d_const_fill_mode.store(0, std::memory_order_release);
-    GetSoftExt(this).texCache.Clear();
+    rc_ds3d_in_colorbuf = false;
+    SoftRendererExt& ext = GetSoftExt(this);
+    ext.colorBufZero = false;
+    ext.colorBufSentinel = false;
+    ext.texCache.Clear();
 
     if (tls_workerPrevShadowMask)
         *tls_workerPrevShadowMask = false;
@@ -3459,7 +3465,7 @@ void SoftRenderer::RenderFrame(GPU& gpu)
         }
 #ifdef __vita__
         else if (rc_wide_replaces_ds3d &&
-                 (!VitaGLWide::IsEnabled() || (Wide.Owner == &gpu.GPU3D && !rc_wide_render_skip)) &&
+                 (!VitaGLWide::IsEnabled() || (Wide.Owner == &gpu.GPU3D && !rc_wide_render_skip && Wide.FrontVitaGL)) &&
                  gpu.GPU3D.RenderNumPolygons > 0)
 #else
         else if (rc_wide_replaces_ds3d && gpu.GPU3D.RenderNumPolygons > 0)
@@ -3500,67 +3506,77 @@ void SoftRenderer::RenderFrame(GPU& gpu)
         else if (skipped == this) skipped = nullptr;
     }
 
-    static bool s_colorBufZero = false;
-    static bool s_colorBufSentinel = false;
+    SoftRendererExt& ext = GetSoftExt(this);
+    auto updateSkippedColorBuf = [&]() {
+        if (wideSkip && !rc_3d_render_skip && (gpu.GPU3D.RenderNumPolygons > 0 || gpu.GPU3D.WideSkippedLastFrame))
+        {
+            if (rc_wide_3d_transparent)
+            {
+                if (!ext.colorBufZero)
+                {
+                    memset(&ColorBuffer[0], 0, BufferSize * sizeof(u32));
+                    ext.colorBufZero = true;
+                    ext.colorBufSentinel = false;
+                }
+                rc_3d_const_fill_mode.store(1, std::memory_order_release);
+            }
+            else if (!ext.colorBufSentinel ||
+                     (ColorBuffer[FirstPixelOffset] >> 24) == 0 ||
+                     (ColorBuffer[96 * ScanlineWidth + FirstPixelOffset + 128] >> 24) == 0 ||
+                     (ColorBuffer[191 * ScanlineWidth + FirstPixelOffset + 255] >> 24) == 0)
+            {
+                std::fill_n(&ColorBuffer[0], BufferSize, 0x1F010101u);
+                ext.colorBufSentinel = true;
+                ext.colorBufZero = false;
+                rc_3d_const_fill_mode.store(2, std::memory_order_release);
+            }
+            else
+            {
+                rc_3d_const_fill_mode.store(2, std::memory_order_release);
+            }
+            rc_ds3d_in_colorbuf = false;
+        }
+        else if (!wideSkip || (!gpu.GPU3D.RenderNumPolygons && !gpu.GPU3D.WideSkippedLastFrame))
+        {
+            rc_3d_const_fill_mode.store(0, std::memory_order_release);
+            rc_ds3d_in_colorbuf = !(ext.colorBufZero || ext.colorBufSentinel);
+        }
+    };
     if (RenderThreadRunning.load(std::memory_order_relaxed))
     {
         if (FrameIdentical && !RenderThreadRendering.load(std::memory_order_acquire) &&
             ScanlineDone.load(std::memory_order_acquire) >= 192)
         {
-            if (wideSkip && !rc_3d_render_skip && (gpu.GPU3D.RenderNumPolygons > 0 || gpu.GPU3D.WideSkippedLastFrame))
-            {
-                if (rc_wide_3d_transparent)
-                {
-                    if (!s_colorBufZero)
-                    {
-                        memset(&ColorBuffer[0], 0, BufferSize * sizeof(u32));
-                        s_colorBufZero = true;
-                        s_colorBufSentinel = false;
-                    }
-                    rc_3d_const_fill_mode.store(1, std::memory_order_release);
-                }
-                else if (!s_colorBufSentinel ||
-                         (ColorBuffer[FirstPixelOffset] >> 24) == 0 ||
-                         (ColorBuffer[96 * ScanlineWidth + FirstPixelOffset + 128] >> 24) == 0 ||
-                         (ColorBuffer[191 * ScanlineWidth + FirstPixelOffset + 255] >> 24) == 0)
-                {
-                    std::fill_n(&ColorBuffer[0], BufferSize, 0x1F010101u);
-                    s_colorBufSentinel = true;
-                    s_colorBufZero = false;
-                    rc_3d_const_fill_mode.store(2, std::memory_order_release);
-                }
-                else
-                {
-                    rc_3d_const_fill_mode.store(2, std::memory_order_release);
-                }
-            }
-            else if (!wideSkip || (!gpu.GPU3D.RenderNumPolygons && !gpu.GPU3D.WideSkippedLastFrame))
-            {
-                rc_3d_const_fill_mode.store(0, std::memory_order_release);
-            }
+            updateSkippedColorBuf();
             WaitingForLine.store(-1, std::memory_order_release);
             ScanlineDone.store(192, std::memory_order_release);
             Platform::Semaphore_Post(Sema_RenderDone);
             return;
         }
-        s_colorBufZero = false;
-        s_colorBufSentinel = false;
+        ext.colorBufZero = false;
+        ext.colorBufSentinel = false;
         rc_3d_const_fill_mode.store(0, std::memory_order_release);
+        rc_ds3d_in_colorbuf = true;
         ThreadNumPolygons = (int)gpu.GPU3D.RenderNumPolygons;
         memcpy(ThreadPolygons, &gpu.GPU3D.RenderPolygonRAM[0], ThreadNumPolygons * sizeof(Polygon*));
         ScanlineDone.store(0, std::memory_order_release);
         WaitingForLine.store(-1, std::memory_order_release);
-        GetSoftExt(this).coopStage.store(FrameIdentical ? 0 : 1, std::memory_order_release);
+        ext.coopStage.store(FrameIdentical ? 0 : 1, std::memory_order_release);
         // "Render thread, you're up! Get moving."
         Platform::Semaphore_Post(Sema_RenderStart);
     }
     else if (!FrameIdentical)
     {
-        s_colorBufZero = false;
-        s_colorBufSentinel = false;
+        ext.colorBufZero = false;
+        ext.colorBufSentinel = false;
         rc_3d_const_fill_mode.store(0, std::memory_order_release);
+        rc_ds3d_in_colorbuf = true;
         ClearBuffers(gpu);
         RenderPolygons(gpu, false, &gpu.GPU3D.RenderPolygonRAM[0], gpu.GPU3D.RenderNumPolygons);
+    }
+    else
+    {
+        updateSkippedColorBuf();
     }
 }
 

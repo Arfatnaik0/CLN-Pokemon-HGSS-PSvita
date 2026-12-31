@@ -37,6 +37,9 @@ extern u32 rc_obj_vram_dirty_mask[2];
 extern u32 rc_vram2d_bg_seq[2];
 extern u32 rc_vram2d_obj_seq[2];
 extern bool rc_wide_3d_transparent;
+extern bool rc_ds3d_in_colorbuf;
+extern bool rc_ds3d_in_backbuf;
+extern bool rc_ds3d_in_frontbuf;
 class GPU;
 
 template <u32 Size, u32 MappingGranularity>

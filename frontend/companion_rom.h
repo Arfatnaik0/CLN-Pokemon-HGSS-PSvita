@@ -208,7 +208,7 @@ inline Bytes RomOverlay(RomView rom, uint32_t overlayId)
         if (off + len > VitaPlatform::RomPrefixBytes())
         {
             Bytes buf(len);
-            VitaPlatform::ReadRomBytes((uint32_t)off, (uint32_t)len, buf.data());
+            VitaPlatform::ReadRomBytes(off, len, buf.data());
             return buf;
         }
 #endif
@@ -242,30 +242,37 @@ inline Bytes RomOverlay(RomView rom, uint32_t overlayId)
     return raw;
 }
 // Locate Gen 4's battle type-effectiveness triple table (atk, def, mult in {0, 5, 20})
-// structurally inside overlay 12 using the Foresight (0xFE, 0xFE, 0x00) and end (0xFF, 0xFF, 0x00) sentinels.
-inline bool LoadHgssTypeChart(RomView rom, int16_t chart[18][18])
+// structurally inside the battle overlay (HG/SS overlay 12, Platinum overlay 16) using the
+// Foresight (0xFE, 0xFE, 0x00) and end (0xFF, 0xFF, 0x00) sentinels.
+inline bool ScanGen4SparseTypeChart(const Bytes& ov, int16_t chart[18][18])
 {
-    Bytes ov12 = RomOverlay(rom, 12);
-    if (ov12.size() < 400) return false;
+    if (ov.size() < 400) return false;
     auto validTriple = [](uint8_t atk, uint8_t def, uint8_t mult) {
+        if (atk == 0 && def == 0 && mult == 0) return false; // never consume zero padding
         return atk < 18 && atk != 9 && def < 18 && def != 9 && (mult == 0 || mult == 5 || mult == 20);
     };
-    for (size_t i = 300; i + 12 <= ov12.size(); i++)
+    for (size_t i = 300; i + 12 <= ov.size(); i++)
     {
-        if (ov12[i] != 0xFE || ov12[i + 1] != 0xFE || ov12[i + 2] != 0x00) continue;
+        if (ov[i] != 0xFE || ov[i + 1] != 0xFE || ov[i + 2] != 0x00) continue;
         // After (0xFE, 0xFE, 0x00), Gen 4 stores the Foresight-overridden immunities then (0xFF, 0xFF, 0x00).
         size_t end = i + 3;
         int tail = 0;
-        while (end + 3 <= ov12.size() && tail < 8 && validTriple(ov12[end], ov12[end + 1], ov12[end + 2]))
+        while (end + 3 <= ov.size() && tail < 8 && validTriple(ov[end], ov[end + 1], ov[end + 2]))
         {
             end += 3;
             tail++;
         }
-        if (tail < 1 || end + 3 > ov12.size()) continue;
-        if (ov12[end] != 0xFF || ov12[end + 1] != 0xFF || ov12[end + 2] != 0x00) continue;
+        if (tail < 1 || end + 3 > ov.size()) continue;
+        if (ov[end] != 0xFF || ov[end + 1] != 0xFF || ov[end + 2] != 0x00) continue;
+        bool seen[18][18] = {};
         size_t start = i;
-        while (start >= 3 && validTriple(ov12[start - 3], ov12[start - 2], ov12[start - 1]))
+        while (start >= 3 && validTriple(ov[start - 3], ov[start - 2], ov[start - 1]))
+        {
+            const uint8_t atk = ov[start - 3], def = ov[start - 2];
+            if (seen[atk][def]) break;
+            seen[atk][def] = true;
             start -= 3;
+        }
         const size_t beforeCount = (i - start) / 3;
         if (beforeCount < 90 || beforeCount > 200) continue;
         for (int a = 0; a < 18; a++)
@@ -274,12 +281,22 @@ inline bool LoadHgssTypeChart(RomView rom, int16_t chart[18][18])
         for (size_t p = start; p < end; p += 3)
         {
             if (p == i) continue; // skip Foresight separator
-            const uint8_t atk = ov12[p], def = ov12[p + 1], mult = ov12[p + 2];
+            const uint8_t atk = ov[p], def = ov[p + 1], mult = ov[p + 2];
             chart[atk][def] = (mult == 0) ? 0 : (mult == 5 ? 50 : 200);
         }
         return true;
     }
     return false;
+}
+inline bool LoadHgssTypeChart(RomView rom, int16_t chart[18][18])
+{
+    return ScanGen4SparseTypeChart(RomOverlay(rom, 12), chart);
+}
+inline bool LoadGen4TypeChart(RomView rom, int16_t chart[18][18], bool hg)
+{
+    if (hg) return LoadHgssTypeChart(rom, chart);
+    if (ScanGen4SparseTypeChart(RomOverlay(rom, 16), chart)) return true;
+    return ScanGen4SparseTypeChart(RomOverlay(rom, 12), chart);
 }
 struct Metadata
 {
@@ -691,11 +708,43 @@ struct Metadata
         const bool b2=family=="IRE"||family=="IRD";
         auto msg=Narc(RomFile(rom,gen5?"a/0/0/2":hg?"a/0/2/7":"msgdata/pl_msg.narc"));
         auto bank=[&](int n){return n>=0&&n<(int)msg.size()?Text(msg[n],gen5):std::vector<std::string>{};};
-        if(hg)
+        if(!gen5)
         {
             int16_t typeChart[18][18];
-            const bool hasChart = LoadHgssTypeChart(rom, typeChart);
-            CompanionTypes::LoadFromRom(bank(735), hasChart ? typeChart : nullptr, hasChart);
+            const bool hasChart = LoadGen4TypeChart(rom, typeChart, hg);
+            std::vector<std::string> typeNames;
+            if(hg)
+            {
+                typeNames = bank(735);
+            }
+            else
+            {
+                auto isGen4TypeBank = [](const std::vector<std::string>& b) {
+                    if(b.size() != 18) return false;
+                    if(b[9].find('?') == std::string::npos && b[9].find('-') == std::string::npos) return false;
+                    for(int i = 0; i < 18; i++)
+                    {
+                        if(i == 9) continue;
+                        if(b[i].size() < 2 || b[i].size() > 16) return false;
+                    }
+                    return true;
+                };
+                // Platinum TEXT_BANK_TYPE_NAMES is 624 across EN/DE/FR/ES/IT; scan structurally if shifted.
+                auto cand = bank(624);
+                if(isGen4TypeBank(cand))
+                {
+                    typeNames = std::move(cand);
+                }
+                else
+                {
+                    for(size_t i = 0; i < msg.size(); i++)
+                    {
+                        auto b = bank((int)i);
+                        if(isGen4TypeBank(b)) { typeNames = std::move(b); break; }
+                    }
+                }
+            }
+            CompanionTypes::LoadFromRom(typeNames, hasChart ? typeChart : nullptr, hasChart);
         }
         auto upper=[](std::string t){for(char& ch:t)ch=(char)std::toupper((unsigned char)ch);return t;};
         auto checked=[&](int n,int entry,const char* want)

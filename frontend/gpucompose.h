@@ -123,6 +123,7 @@ public:
                                          el.sx, el.sy, el.sw, el.sh, lnearest);
                 }
             };
+            bool renderedSceneVitaGL = false;
             if (wide && wide->vitaGL && !wide->vitaGLLayered && wide->vitaGLScreen >= 0 && el.screen == wide->vitaGLScreen)
             {
                 SDL_RenderFlush(R);
@@ -135,6 +136,7 @@ public:
                 if (melonDS::VitaGLWide::RenderScene(vpX, vpY, vpW, vpH, outW, outH, fadeK, wide->serial,
                                                      dst.x, dst.y, dst.w, dst.h))
                 {
+                    renderedSceneVitaGL = true;
                     if (wide->fadeMode == 1 && wide->fade)
                     {
                         SDL_SetRenderDrawBlendMode(R, SDL_BLENDMODE_BLEND);
@@ -144,6 +146,8 @@ public:
                     el.drop |= LAYER_3D;
                 }
             }
+#else
+            constexpr bool renderedSceneVitaGL = false;
 #endif
             // The outline first, for a plain rectangle as for a piece (the chosen battle button's
             // outline is drawn around its backing rectangle: here it was left out, so the Switch
@@ -259,8 +263,13 @@ public:
             // changing): a piece the same as last frame keeps its texture. (Not the piece under
             // the widescreen world, whose holes follow the world's picture.)
             Tex& cached = Slots[slotIndex];
+            const bool sceneBlend2d = renderedSceneVitaGL && !overWorld && wide && wide->vitaGL && !wide->vitaGLLayered &&
+                wide->vitaGLScreen >= 0 && el.screen == wide->vitaGLScreen &&
+                wide->blend2dMask != 0 && wide->blend2dAlpha < 255;
             const auto tp = std::chrono::steady_clock::now();
-            const uint64_t sig = overWorld ? 0 : Signature(el, src, plain, nearest);
+            uint64_t sig = overWorld ? 0 : Signature(el, src, plain, nearest);
+            if (sceneBlend2d)
+                sig ^= (((uint64_t)wide->blend2dMask << 8) | (uint64_t)wide->blend2dAlpha) * 0x100000001b3ull;
             SignatureMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp).count();
             SDL_Texture* tex = (!overWorld && cached.hasSig && cached.w == el.sw && cached.h == el.sh && cached.sig == sig)
                 ? cached.slots[cached.cur]
@@ -411,7 +420,14 @@ public:
                     SDL_Rect upd = { 0, y0, el.sw, bandH };
                     void* locked = nullptr;
                     int pitchBytes = 0;
-                    if (SDL_LockTexture(tex, simpleSubBand ? &upd : nullptr, &locked, &pitchBytes) == 0 && (pitchBytes & 3) == 0)
+                    // On VitaSDK, GLES2_UnlockTexture ignores the locked sub-rect and re-uploads
+                    // the entire texture; use SDL_UpdateTexture directly for sub-bands.
+#ifdef __vita__
+                    const bool tryLock = !simpleSubBand;
+#else
+                    const bool tryLock = true;
+#endif
+                    if (tryLock && SDL_LockTexture(tex, simpleSubBand ? &upd : nullptr, &locked, &pitchBytes) == 0 && (pitchBytes & 3) == 0)
                     {
                         MaskWorldPieceDirect((uint32_t*)locked, pitchBytes >> 2, simpleWideXPtr, el, src, *wide, v, outW, outH, premul, y0, y1);
                         SDL_UnlockTexture(tex);
@@ -451,11 +467,14 @@ public:
                             else
                             {
                                 anyVisible = true;
-                                if (premul && al != 255)
-                                    out[x] = (al << 24) | ((((c >> 16) & 0xFF) * al / 255) << 16) |
-                                        ((((c >> 8) & 0xFF) * al / 255) << 8) | ((c & 0xFF) * al / 255);
+                                uint32_t pal = al;
+                                if (sceneBlend2d && frow && (LayerClass(frow[x]) & wide->blend2dMask))
+                                    pal = (pal * wide->blend2dAlpha + 127u) / 255u;
+                                if (premul && pal != 255)
+                                    out[x] = (pal << 24) | ((((c >> 16) & 0xFF) * pal / 255) << 16) |
+                                        ((((c >> 8) & 0xFF) * pal / 255) << 8) | ((c & 0xFF) * pal / 255);
                                 else
-                                    out[x] = (al << 24) | c;
+                                    out[x] = (pal << 24) | c;
                             }
                         }
                     }
@@ -1732,7 +1751,10 @@ private:
             ? LayeredFgTex.slots[LayeredFgTex.cur] : nullptr;
         if (!tex)
         {
-            tex = Make(LayeredFgTex, sw, sh, true);
+            // Pass 47: Use SDL_TEXTUREACCESS_STATIC + SDL_UpdateTexture per band instead of
+            // SDL_LockTexture/SDL_UnlockTexture (VitaSDK's GLES2_UnlockTexture ignores the
+            // sub-rect and re-uploads the entire 256x192 texture including stale ring-slot rows!).
+            tex = Make(LayeredFgTex, sw, sh, true, SDL_TEXTUREACCESS_STATIC);
             if (!tex) return;
             SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_BLEND);
             SDL_SetTextureScaleMode(tex, nearest ? SDL_ScaleModeNearest : SDL_ScaleModeLinear);
@@ -1745,26 +1767,19 @@ private:
             {
                 const int bandY0 = bands[b].y0;
                 const int bandY1 = bands[b].y1;
-                const int bandH = bandY1 - bandY0 + 1;
-                SDL_Rect upd = { 0, bandY0, sw, bandH };
-                void* locked = nullptr;
-                int pitchBytes = 0;
-                const bool didLock = (SDL_LockTexture(tex, &upd, &locked, &pitchBytes) == 0 && (pitchBytes & 3) == 0);
-                uint32_t* outBase = nullptr;
-                int outStride = sw;
-                if (didLock)
+                // Under GL_LINEAR, the outer half-texel of srect=[bandY0, bandY1] samples rows
+                // bandY0-1 and bandY1+1; upload those 1px guard rows as zeroed transparent pixels
+                // so stale pixels from earlier ring-buffer slots never bleed onto band edges.
+                const int updY0 = !nearest ? std::max(0, bandY0 - 1) : bandY0;
+                const int updY1 = !nearest ? std::min(sh - 1, bandY1 + 1) : bandY1;
+                const int updH = updY1 - updY0 + 1;
+                SDL_Rect upd = { 0, updY0, sw, updH };
+                LayeredFgBuf.resize((size_t)sw * updH);
+                uint32_t* outBase = LayeredFgBuf.data();
+                const int outStride = sw;
+                for (int y = updY0; y <= updY1; y++)
                 {
-                    outBase = (uint32_t*)locked;
-                    outStride = pitchBytes >> 2;
-                }
-                else
-                {
-                    LayeredFgBuf.resize((size_t)sw * bandH);
-                    outBase = LayeredFgBuf.data();
-                }
-                for (int y = bandY0; y <= bandY1; y++)
-                {
-                    uint32_t* dstRow = outBase + (size_t)(y - bandY0) * outStride;
+                    uint32_t* dstRow = outBase + (size_t)(y - updY0) * outStride;
                     if (y < 256 && !rowHasFg[y])
                     {
                         memset(dstRow, 0, (size_t)sw * 4u);
@@ -1808,10 +1823,7 @@ private:
                     for (; x < sw; x++)
                         dstRow[x] = isFgPixel(rowBase + x) ? (pr[x] | 0xFF000000u) : 0u;
                 }
-                if (didLock)
-                    SDL_UnlockTexture(tex);
-                else
-                    SDL_UpdateTexture(tex, &upd, LayeredFgBuf.data(), sw * 4);
+                SDL_UpdateTexture(tex, &upd, LayeredFgBuf.data(), sw * 4);
             }
         }
         else

@@ -772,6 +772,22 @@ struct VitaEarlySplash
         const uint32_t kSubCol   = 0xFF9AB4D6u;
         const std::string verWord = " SOULSILVER";
         const std::string sub     = "JOHTO REGION  -  PS VITA 16:9";
+#elif defined(VITA_GAME_SGP)
+        const uint32_t kBg       = 0xFF1A0D12u;
+        const uint32_t kGridDot  = 0xFF2B161Eu;
+        const uint32_t kBand     = 0xFF7A1A28u;
+        const uint32_t kBandLine = 0xFF16080Au;
+        const uint32_t kTrim     = 0xFFFFC840u;
+        const uint32_t kTrimLo   = 0xFFA46A14u;
+        const uint32_t kFrameMid = 0xFFDE9E28u;
+        const uint32_t kFrameHi  = 0xFFFFE688u;
+        const uint32_t kFrameLo  = 0xFF905810u;
+        const uint32_t kRivet    = 0xFFFFF4C0u;
+        const uint32_t kVerCol   = 0xFFFFD448u;
+        const uint32_t kVerShad  = 0xFF521810u;
+        const uint32_t kSubCol   = 0xFFE2C48Eu;
+        const std::string verWord = " SACRED GOLD+";
+        const std::string sub     = "JOHTO / KANTO  -  PS VITA 16:9";
 #else
         const uint32_t kBg       = 0xFF1C0E10u;
         const uint32_t kGridDot  = 0xFF2A1618u;
@@ -1876,7 +1892,10 @@ struct AutoFocus
         static const char* names[] = {
             "Bag", "PartyMenu", "NamingScreen", "Pokegear", "GearConfigure", "GearMap", "GearPhone", "GearRadio",
             "TownMap", "PCBox", "EasyChat", "VoltorbFlip", "Pokedex", "ScratchOffCards", "AlphPuzzle",
-            "TrainerCard", "TrainerCardSignature", "BugContestSwapMon", "WirelessTradeSelectMon", "OptionsMenu",
+            "TrainerCard", "TrainerCardSignature", "BugContestSwapMon", "WirelessTradeSelectMon",
+#ifndef VITA_GAME_SGP
+            "OptionsMenu",
+#endif
             "MainMenu", "ApricornBox", "PalPad", "BerryPots",
         };
         for (unsigned i = 0; i < rc_num_apps; i++)
@@ -2780,6 +2799,8 @@ int main(int argc, char** argv)
         vitaSplash.LoadRomIcon(ownedRom.get(), romSize);
 #ifdef VITA_GAME_PT
         vitaSplash.Draw("LOADING SINNOH DATA...", 28);
+#elif defined(VITA_GAME_SGP)
+        vitaSplash.Draw("LOADING SACRED GOLD+ DATA...", 28);
 #else
         vitaSplash.Draw("LOADING JOHTO DATA...", 28);
 #endif
@@ -3688,6 +3709,10 @@ int main(int argc, char** argv)
         focusProbe("TouchscreenHitbox_TouchHeldIsIn"), focusProbe("TouchscreenHitbox_TouchNewIsIn") };
     const int probeFieldMap = focusProbe("FieldMap_Main");
     const int probeEvolution = focusProbe("EvolutionScene_Task");
+#ifdef VITA_GAME_SGP
+    const int probeSgpSettingsInit = focusProbe("SgpSettingsInit");
+    const int probeSgpGuideInit = focusProbe("SgpGuideInit");
+#endif
     // Writing the save: for the seconds this takes the game sits in its flash write loop
     // and the code of the screen it shows (the save question, the overworld) runs only now
     // and then, so nothing on screen changes but the probes go quiet.
@@ -5287,6 +5312,19 @@ int main(int argc, char** argv)
             sc.bgX = 1;
             sc.bgY = 100;
         }
+#ifdef VITA_GAME_SGP
+        else if (appActive("OptionsMenu") || probeActive(probeSgpSettingsInit) || probeActive(probeSgpGuideInit))
+        {
+            // Sacred Gold Plus: Plus Options draws exclusively on the top screen (bottom blank/touch off),
+            // whereas the Field Guide draws on both top and bottom screens (bottom has touch scrolling).
+            const unsigned guideLast = rc_probe_last_frame(probeSgpGuideInit);
+            const unsigned settingsLast = rc_probe_last_frame(probeSgpSettingsInit);
+            if (guideLast > settingsLast)
+                sc = Stack("sgp-guide", { Crop(0, 0, 0, 256, 192), Crop(1, 0, 0, 256, 192) }, true, viewWidth);
+            else
+                only("sgp-settings", 0);
+        }
+#endif
         else if (appActive("Bag"))
             // The bag screen with the description of the chosen item above it (the box at the
             // bottom of the other screen, rows 142-191; the picture of the bag above it is left

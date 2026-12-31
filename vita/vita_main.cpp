@@ -92,7 +92,7 @@ bool rom_matches_lang(const std::string& path, char want_lang_char)
     if (!want_lang_char) return true;
     FILE* f = fopen(path.c_str(), "rb");
     if (!f) return false;
-    unsigned char hdr[0x20] = {};
+    unsigned char hdr[0x58] = {};
     const size_t got = fread(hdr, 1, sizeof(hdr), f);
     fclose(f);
     if (got < 0x10) return false;
@@ -103,6 +103,13 @@ bool rom_matches_lang(const std::string& path, char want_lang_char)
     if (want_lang_char == 'E' && got >= 0x1Fu && hdr[0x1E] != 1u)
         return false;
     return true;
+#elif defined(VITA_GAME_SGP)
+    // Prefer Sacred Gold Plus ROMs (HeartGold USA IPKE base with expanded 129-entry ARM9 overlay table).
+    if (hdr[0x0C] != 'I' || hdr[0x0D] != 'P' || hdr[0x0E] != 'K' || hdr[0x0F] != 'E') return false;
+    if (got < sizeof(hdr)) return false;
+    const uint32_t ovt_size = (uint32_t)hdr[0x54] | ((uint32_t)hdr[0x55] << 8) |
+                              ((uint32_t)hdr[0x56] << 16) | ((uint32_t)hdr[0x57] << 24);
+    return ovt_size >= 129u * 32u;
 #else
     return hdr[0x0C] == 'I' && hdr[0x0D] == 'P' &&
            (hdr[0x0E] == 'K' || hdr[0x0E] == 'G') && hdr[0x0F] == want_lang_char;
@@ -134,6 +141,12 @@ std::string find_rom_in_dir(const char* dir_path, char prefer_lang_char = 0)
 
 std::string detect_save_name(const std::string& rom_path)
 {
+#ifdef VITA_GAME_SGP
+    // Keep Sacred Gold Plus saves strictly isolated from vanilla HeartGold saves
+    // because SGP stores custom extra-Bag / Plus-settings save chunks.
+    (void)rom_path;
+    return "sacredgoldplus.sav";
+#else
     FILE* f = fopen(rom_path.c_str(), "rb");
     if (f)
     {
@@ -153,6 +166,7 @@ std::string detect_save_name(const std::string& rom_path)
     return "soulsilver.sav";
 #else
     return "heartgold.sav";
+#endif
 #endif
 }
 } // namespace
@@ -321,6 +335,11 @@ bool Start(int& argc, char**& argv)
         "ux0:data/" VITA_DATA_DIR_STR "/platinum.nds",
         "ux0:data/" VITA_DATA_DIR_STR "/roms/platinum.nds",
     };
+#elif defined(VITA_GAME_SGP)
+    const char* preferred[] = {
+        "ux0:data/" VITA_DATA_DIR_STR "/sacredgoldplus.nds",
+        "ux0:data/" VITA_DATA_DIR_STR "/roms/sacredgoldplus.nds",
+    };
 #elif defined(VITA_GAME_SS)
     const char* preferred[] = {
         "ux0:data/" VITA_DATA_DIR_STR "/soulsilver.nds",
@@ -367,6 +386,13 @@ bool Start(int& argc, char**& argv)
         fprintf(stderr, "[vita] ERROR: No .nds ROM found in %s or %s\n", kDataRoot, kRomsDir);
         return false;
     }
+#ifdef VITA_GAME_SGP
+    if (!rom_matches_lang(g_romPath, want_lang_char))
+    {
+        fprintf(stderr, "[vita] WARNING: '%s' does not match Sacred Gold Plus EN signature (IPKE + >=129 overlays); AOT chunks may mismatch!\n",
+                g_romPath.c_str());
+    }
+#endif
 
     g_savePath = std::string(kSavesDir) + "/" + detect_save_name(g_romPath);
     g_cfgPath = std::string(kDataRoot) + "/settings.cfg";

@@ -1,3 +1,4 @@
+// Modified 2026-12-29 for the PS Vita port (dynamic Fairy slot-9 chip color).
 // Settings pages of the pause menu (Menu::style 1, ui.h): the template every settings page uses.
 //   Header: a back button, the page's icon and its title, over a soft line.
 //   Left:   the rows, in sections (K_SECTION, with an icon and a line between sections). A row has
@@ -1085,6 +1086,7 @@ inline uint32_t TypeColour(int type)
 {
     static const uint32_t c[] = { 0xFFA8A77A, 0xFFC22E28, 0xFFA98FF3, 0xFFA33EA1, 0xFFE2BF65, 0xFFB6A136, 0xFFA6B91A, 0xFF735797,
         0xFFB7B7CE, 0xFF68A090, 0xFFEE8130, 0xFF6390F0, 0xFF7AC74C, 0xFFF7D02C, 0xFFF95587, 0xFF96D9D6, 0xFF6F35FC, 0xFF705746 };
+    if (type == 9 && CompanionTypes::HasType9()) return 0xFFD685ADu;
     return type >= 0 && type < 18 ? c[type] : 0xFF8A93A0;
 }
 // An icon from the ROM (ARGB, colour 0 clear) as large as size, each pixel a block.

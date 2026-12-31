@@ -288,13 +288,65 @@ inline bool ScanGen4SparseTypeChart(const Bytes& ov, int16_t chart[18][18])
     }
     return false;
 }
-inline bool LoadHgssTypeChart(RomView rom, int16_t chart[18][18])
+inline bool LoadHgssTypeChart(RomView rom, int16_t chart[18][18], bool* outHasType9 = nullptr)
 {
+    if (outHasType9) *outHasType9 = false;
+    // Sacred Gold Plus stores a dense 18x18 modern chart (type 9 = Fairy) in overlay 18:
+    // 322 (atk, def, mult) triples with mult in {0, 5, 10, 20}, followed by
+    // (0xFE, 0xFE, 0x00), Scrappy immunities (0,7,0) & (1,7,0), and (0xFF, 0xFF, 0xFF).
+    {
+        Bytes ov18 = RomOverlay(rom, 18);
+        auto validDense = [](uint8_t atk, uint8_t def, uint8_t mult) {
+            if (atk == 0 && def == 0 && mult == 0) return false; // never consume zero padding
+            return atk < 18 && def < 18 && (mult == 0 || mult == 5 || mult == 10 || mult == 20);
+        };
+        if (ov18.size() >= 1000)
+        {
+            for (size_t i = 300 * 3; i + 12 <= ov18.size(); i++)
+            {
+                if (ov18[i] != 0xFE || ov18[i + 1] != 0xFE || ov18[i + 2] != 0x00) continue;
+                size_t end = i + 3;
+                int tail = 0;
+                while (end + 3 <= ov18.size() && tail < 8 && validDense(ov18[end], ov18[end + 1], ov18[end + 2]))
+                {
+                    end += 3;
+                    tail++;
+                }
+                if (tail < 1 || end + 3 > ov18.size()) continue;
+                if (ov18[end] != 0xFF || ov18[end + 1] != 0xFF || (ov18[end + 2] != 0xFF && ov18[end + 2] != 0x00)) continue;
+                bool seen[18][18] = {};
+                size_t start = i;
+                while (start >= 3 && validDense(ov18[start - 3], ov18[start - 2], ov18[start - 1]))
+                {
+                    const uint8_t atk = ov18[start - 3], def = ov18[start - 2];
+                    if (seen[atk][def]) break;
+                    seen[atk][def] = true;
+                    start -= 3;
+                }
+                const size_t beforeCount = (i - start) / 3;
+                if (beforeCount < 300 || beforeCount > 324) continue;
+                for (int a = 0; a < 18; a++)
+                    for (int d = 0; d < 18; d++)
+                        chart[a][d] = 100;
+                bool sawType9 = false;
+                for (size_t p = start; p < end; p += 3)
+                {
+                    if (p == i) continue;
+                    const uint8_t atk = ov18[p], def = ov18[p + 1], mult = ov18[p + 2];
+                    chart[atk][def] = (mult == 0) ? 0 : (mult == 5 ? 50 : (mult == 20 ? 200 : 100));
+                    if ((atk == 9 || def == 9) && mult != 10) sawType9 = true;
+                }
+                if (outHasType9) *outHasType9 = sawType9;
+                return true;
+            }
+        }
+    }
     return ScanGen4SparseTypeChart(RomOverlay(rom, 12), chart);
 }
-inline bool LoadGen4TypeChart(RomView rom, int16_t chart[18][18], bool hg)
+inline bool LoadGen4TypeChart(RomView rom, int16_t chart[18][18], bool hg, bool* outHasType9 = nullptr)
 {
-    if (hg) return LoadHgssTypeChart(rom, chart);
+    if (outHasType9) *outHasType9 = false;
+    if (hg) return LoadHgssTypeChart(rom, chart, outHasType9);
     if (ScanGen4SparseTypeChart(RomOverlay(rom, 16), chart)) return true;
     return ScanGen4SparseTypeChart(RomOverlay(rom, 12), chart);
 }
@@ -615,7 +667,7 @@ struct Metadata
         if(id<=0||id>=(int)moveRecords.size())return {};
         const auto& b=moveRecords[id];if(b.size()<(gen5?6u:7u))return {};
         MoveInfo out;out.type=b[gen5?0:4];if(gen5&&out.type>=9)out.type++;
-        out.category=b[2];if(out.category>2||out.type>17||out.type==9)return {};
+        out.category=b[2];if(out.category>2||out.type>17||(out.type==9&&!CompanionTypes::HasType9()))return {};
         out.power=b[3];out.accuracy=b[gen5?4:5];out.pp=b[gen5?5:6];out.ready=true;return out;
     }
     struct TrainerMon {int species=0,level=0,item=0,form=0;std::array<int,4> moves{};bool customMoves=false;};
@@ -711,7 +763,8 @@ struct Metadata
         if(!gen5)
         {
             int16_t typeChart[18][18];
-            const bool hasChart = LoadGen4TypeChart(rom, typeChart, hg);
+            bool hasType9 = false;
+            const bool hasChart = LoadGen4TypeChart(rom, typeChart, hg, &hasType9);
             std::vector<std::string> typeNames;
             if(hg)
             {
@@ -744,7 +797,7 @@ struct Metadata
                     }
                 }
             }
-            CompanionTypes::LoadFromRom(typeNames, hasChart ? typeChart : nullptr, hasChart);
+            CompanionTypes::LoadFromRom(typeNames, hasChart ? typeChart : nullptr, hasChart, hasType9);
         }
         auto upper=[](std::string t){for(char& ch:t)ch=(char)std::toupper((unsigned char)ch);return t;};
         auto checked=[&](int n,int entry,const char* want)

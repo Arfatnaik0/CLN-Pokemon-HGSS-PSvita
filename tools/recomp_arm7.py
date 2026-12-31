@@ -729,7 +729,7 @@ def scan_tiny_thumb_leaves(main_sec, probed_main):
 
 
 class Arm7Emitter:
-    def __init__(self, sec, addr, cend, thumb, arm_tbl, thumb_tbl, chunk_idx, sec_targets, asm_sections, valid_direct, used_direct, probed_main, entry_live, ret_live_sec, code_limit, tiny_leaves=None, main_shift=0, field_shift=0):
+    def __init__(self, sec, addr, cend, thumb, arm_tbl, thumb_tbl, chunk_idx, sec_targets, asm_sections, valid_direct, used_direct, probed_main, entry_live, ret_live_sec, code_limit, tiny_leaves=None, main_shift=0, field_shift=0, sgp_reserve_idx=None):
         self.sec = sec
         self.addr = addr
         self.cend = cend
@@ -748,6 +748,7 @@ class Arm7Emitter:
         self.tiny_leaves = tiny_leaves or {}
         self.main_shift = main_shift
         self.field_shift = field_shift
+        self.sgp_reserve_idx = sgp_reserve_idx
         self.entry_live = entry_live
         self.ret_live_sec = ret_live_sec
         self.is_fixed = True
@@ -763,10 +764,16 @@ class Arm7Emitter:
     def direct_target_label(self, tgt, tgt_thumb):
         """Return the direct entry and its overlay chunk guard, if needed."""
         mode = 't' if tgt_thumb else 'a'
-        main_key = (0, tgt_thumb, tgt)
-        if (self.sec.index in HOT_DIRECT_CALLERS or self.sec.name in DIRECT_OVERLAYS) and main_key in self.valid_direct:
-            self.used_direct.add(main_key)
-            return f'rc_dir_s0_{mode}_{tgt:08X}'
+        if self.sec.index in HOT_DIRECT_CALLERS or self.sec.name in DIRECT_OVERLAYS:
+            main_key = (0, tgt_thumb, tgt)
+            if main_key in self.valid_direct:
+                self.used_direct.add(main_key)
+                return f'rc_dir_s0_{mode}_{tgt:08X}'
+            if self.sgp_reserve_idx is not None:
+                sgp_key = (self.sgp_reserve_idx, tgt_thumb, tgt)
+                if sgp_key in self.valid_direct:
+                    self.used_direct.add(sgp_key)
+                    return f'rc_dir_s{self.sgp_reserve_idx}_{mode}_{tgt:08X}'
         key = (self.sec.index, tgt_thumb, tgt)
         if self.sec.name in DIRECT_OVERLAYS and tgt_thumb == self.thumb and key in self.valid_direct:
             chunk = self.chunk_idx.lookup_in_sec(self.sec.index, tgt, tgt_thumb)
@@ -2710,23 +2717,32 @@ def main():
             sec.index for sec in sections
             if sec.name in ('main', 'ITCM', 'bios9') or sec.name in DIRECT_OVERLAYS_PT
         }
+    else:
+        HOT_DIRECT_CALLERS = set(HOT_DIRECT_CALLERS) | {
+            sec.index for sec in sections
+            if sec.name in ('sgp_reserve',)
+        }
 
     chunk_idx = recomp.ChunkIndex(sections)
     all_targets = recomp.collect_all_targets(sections, arm_tbl, thumb_tbl, chunk_idx)
     entry_live, ret_live = compute_global_flag_liveness(sections, arm_tbl, thumb_tbl, args.main_shift)
-    # Compile all fixed sections (0..120) + bios9 cleanly into direct .arm .S!
+    # Compile all fixed sections (0..N-1) + bios9 cleanly into direct .arm .S!
     asm_sections = {sec.index for sec in sections if sec.base < 0xFFFF0000}
     tiny_leaves = scan_tiny_thumb_leaves(sections[0], probed_main) if sections else {}
 
     # Skip boot/autoload, probed addresses, and the second half of fused BLs.
     valid_direct = set()  # (section, thumb, guest_addr)
     used_direct = set()
-    # Round up past every executable range before bypassing MainRAM code-page checks.
-    code_end = max((end for sec in sections for _, end, _ in sec.ranges
+    sgp_reserve_idx = next((sec.index for sec in sections if sec.name == 'sgp_reserve'), None)
+    # Round up past every overlay/main executable range before bypassing MainRAM code-page checks.
+    # Exclude permanent immutable sgp_reserve (0x023C8000..0x023E0000) so code_limit stays below
+    # 0x003E0000 and preserves the fast MainRAM heap store bypass for all game stores.
+    code_end = max((end for sec in sections if sec.name != 'sgp_reserve'
+                    for _, end, _ in sec.ranges
                     if 0x02000000 < end <= 0x02400000), default=0x02400000)
     code_limit = ((code_end + 0xFFFF) & ~0xFFFF) - 0x02000000
     for sec in sections:
-        if sec.index != 0 and sec.name not in DIRECT_OVERLAYS:
+        if sec.index != 0 and sec.name not in DIRECT_OVERLAYS and sec.name != 'sgp_reserve':
             continue
         sec_tgts = all_targets[sec.index]
         for r_start, r_end, thumb in sec.ranges:
@@ -2814,8 +2830,13 @@ def main():
         }
         flush_boundaries = set(hot_secs) | {si + 1 for si in hot_secs}
     else:
-        hot_secs = {0, 1, 2, 3, 4, 12, 14, 27, 29, 60, 121}
-        flush_boundaries = {1, 2, 4, 12, 13, 14, 15, 27, 28, 29, 30, 60, 61, 121}
+        bios_idx = next((sec.index for sec in sections if sec.name == 'bios9'), len(sections) - 1)
+        extra_hot = {
+            sec.index for sec in sections
+            if sec.name == 'sgp_reserve' or (sec.name == 'options_app' and len(sec.image) > 16384)
+        }
+        hot_secs = {0, 1, 2, 3, 4, 12, 14, 27, 29, 60, bios_idx} | extra_hot
+        flush_boundaries = {1, 2, 4, 12, 13, 14, 15, 27, 28, 29, 30, 60, 61, bios_idx} | extra_hot | {si + 1 for si in extra_hot}
 
     for sec in sections:
         sec_targets = all_targets[sec.index]
@@ -2827,14 +2848,14 @@ def main():
             a = r_start
             while a < r_end:
                 cend = min(r_end, a + recomp.CHUNK_MAX * step)
-                em = Arm7Emitter(sec, a, cend, thumb, arm_tbl, thumb_tbl, chunk_idx, sec_targets, asm_sections, valid_direct, used_direct, probed_main, entry_live, ret_live[sec.index], code_limit, tiny_leaves, args.main_shift, args.field_shift)
+                em = Arm7Emitter(sec, a, cend, thumb, arm_tbl, thumb_tbl, chunk_idx, sec_targets, asm_sections, valid_direct, used_direct, probed_main, entry_live, ret_live[sec.index], code_limit, tiny_leaves, args.main_shift, args.field_shift, sgp_reserve_idx)
                 hot_txt, stub_txt, cnt = em.emit_chunk()
                 total_slow += em.stats['slow']
                 total_inlined_leaves += em.stats['inlined_leaves']
                 if cur_insns > 0 and cur_insns + cnt > args.max_instrs:
                     flush_file()
                 sec_files.setdefault(sec.index, set()).add(file_idx)
-                if sec.index == 0 or sec.name in DIRECT_OVERLAYS:
+                if sec.index == 0 or sec.name in DIRECT_OVERLAYS or sec.name == 'sgp_reserve':
                     cur_has_direct = True
                 cur_parts.append(hot_txt)
                 if stub_txt:

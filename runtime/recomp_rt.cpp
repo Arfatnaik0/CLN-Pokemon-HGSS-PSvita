@@ -70,6 +70,7 @@ const u32 kBiosBase = 0xFFFF0000, kBiosEnd = 0xFFFF1000;
 std::vector<u32> viewLow(kLowSpan >> 1);
 std::vector<u32> viewBios((kBiosEnd - kBiosBase) >> 1);
 u32 dsProtectSec = ~0u, dsProtectBase = 0, dsProtectEnd = 0;
+u32 sgpReserveSec = ~0u;
 const RcPortableGame* portableGame = nullptr;
 
 std::vector<u32> chunkLastFrame;
@@ -443,7 +444,7 @@ void Stamp(ARMv5* cpu, u32 id)
         {
             m.validGen0 = rc_ram_page_gen[m.page0];
             m.validGen1 = rc_ram_page_gen[m.page1];
-            if (c.section > 1u)
+            if (c.section > 1u && c.section != sgpReserveSec)
             {
                 rc_ram_page_active[m.page0] = 1;
                 rc_ram_page_active[m.page1] = 1;
@@ -523,7 +524,7 @@ bool RevalidateChunk(ARMv5* cpu, u32 id, u32 g0, u32 g1)
     RcChunkMeta& m = chunkMeta[id];
     m.validGen0 = g0;
     m.validGen1 = g1;
-    if (m.kind == 0 && c.section > 1u)
+    if (m.kind == 0 && c.section > 1u && c.section != sgpReserveSec)
     {
         rc_ram_page_active[m.page0] = 1;
         rc_ram_page_active[m.page1] = 1;
@@ -796,7 +797,7 @@ bool rc_watch_attach(NDS& nds)
     {
         const RcChunk& c = rc_chunks[id];
         const char* name = rc_sections[c.section].name;
-        if (strcmp(name, "main") && strcmp(name, "ITCM") && strcmp(name, "bios9"))
+        if (strcmp(name, "main") && strcmp(name, "ITCM") && strcmp(name, "bios9") && strcmp(name, "sgp_reserve"))
         {
             WatchAddress(chunkStart[id]);
             watched++;
@@ -821,6 +822,7 @@ void rc_reset()
     chunkLastFrame.assign(rc_num_chunks, 0);
     dsProtectSec = ~0u;
     dsProtectBase = dsProtectEnd = 0;
+    sgpReserveSec = ~0u;
     for (u32 s = 0; s < rc_num_sections; s++)
     {
         if (strcmp(rc_sections[s].name, "ds_protect") == 0)
@@ -828,7 +830,10 @@ void rc_reset()
             dsProtectSec = s;
             dsProtectBase = rc_sections[s].base;
             dsProtectEnd = dsProtectBase + rc_sections[s].size;
-            break;
+        }
+        else if (strcmp(rc_sections[s].name, "sgp_reserve") == 0)
+        {
+            sgpReserveSec = s;
         }
     }
     rc_stats = RcStats();
@@ -1246,10 +1251,10 @@ bool RecompRun(ARMv5* cpu)
             RcFastCacheEntry& ce = rc_fast_cache[slotIdx];
             ce.key = 0x80000000u | (c << 29) | (jcyc << 26) | targetThumb;
             ce.fn = chunk.fn;
-            // Keep main (sec 0) and ITCM (sec 1) cached across frames; mark probe-only entries
-            // and all overlay section slots ephemeral so rc_section_last_frame stays 100% accurate
-            // even when an overlay (e.g. OVY_8 battle bag/switch) is entered via a non-first chunk.
-            if (probeKind == 1u || chunk.section > 1u)
+            // Keep main (sec 0), ITCM (sec 1), and permanent sgp_reserve cached across frames; mark
+            // probe-only entries and all overlay section slots ephemeral so rc_section_last_frame stays
+            // 100% accurate even when an overlay (e.g. OVY_8 battle bag/switch) is entered via a non-first chunk.
+            if (probeKind == 1u || (chunk.section > 1u && chunk.section != sgpReserveSec))
                 RecordEphemeralSlot(slotIdx);
         }
         else if (chainOk && m.kind == 2u && chunk.start == 0xFFFF06DCu && rc_bios_irq_fn == nullptr)
@@ -1443,7 +1448,8 @@ static bool IsDirectS0CallerSection(u32 s)
         return true;
     const char* n = rc_sections[s].name;
     return n && (strcmp(n, "field") == 0 || strcmp(n, "OVY_1") == 0 || strcmp(n, "OVY_2") == 0 ||
-                 strcmp(n, "OVY_12") == 0 || strcmp(n, "OVY_27") == 0 || strcmp(n, "pokegear") == 0);
+                 strcmp(n, "OVY_12") == 0 || strcmp(n, "OVY_27") == 0 || strcmp(n, "pokegear") == 0 ||
+                 strcmp(n, "sgp_reserve") == 0);
 }
 
 static void RebuildArSection0Bypass(ARMv5* arm9)
@@ -1902,7 +1908,7 @@ extern "C" void* rc_asm_resolve_pc(ARMv5* cpu, u32 target_thumb)
     set.pc0 = host_pc;
     if (probeKind == 0 && m.kind <= 1u)
         rc_direct_fn[id - 1] = (void*)chunk.fn;
-    if (probeKind == 1u || (m.kind != 2u && chunk.section > 1u))
+    if (probeKind == 1u || (m.kind != 2u && chunk.section > 1u && chunk.section != sgpReserveSec))
         rc_asm_c_record_ephemeral(slot);
     // Keep any existing ephemeral mark for the set if the demoted Way 1 entry was ephemeral!
 

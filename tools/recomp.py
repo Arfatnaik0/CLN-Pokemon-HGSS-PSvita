@@ -232,15 +232,55 @@ class Section:
         self.named = set()
 
 
+def parse_autoloads(main_image, ram_base=0x02000000):
+    """Parse NitroSDK ARM9 module parameters to extract all autoload blocks.
+
+    Returns a list of (ram_addr, size, bss_size, data_bytes). Falls back to
+    the legacy 2-entry tail layout for stripped decomp .sbin images.
+    """
+    marker = struct.pack('<I', 0xDEC00621)
+    pos = main_image.find(marker)
+    while pos >= 0:
+        params = pos - 0x1C
+        if params >= 0 and params + 0x24 <= len(main_image):
+            tab0, tab1, data0 = struct.unpack_from('<3I', main_image, params)
+            span = tab1 - tab0
+            if (ram_base < data0 <= tab0 <= tab1 <= ram_base + len(main_image)
+                    and span > 0 and (span % 12) == 0 and (span // 12) <= 16):
+                tab_off = tab0 - ram_base
+                data_off = data0 - ram_base
+                count = span // 12
+                entries = [struct.unpack_from('<3I', main_image, tab_off + i * 12)
+                           for i in range(count)]
+                if sum(e[1] for e in entries) == tab_off - data_off:
+                    out = []
+                    cursor = data_off
+                    for addr, size, bss in entries:
+                        out.append((addr, size, bss, main_image[cursor:cursor + size]))
+                        cursor += size
+                    return out
+        pos = main_image.find(marker, pos + 1)
+
+    # Fallback for stripped decomp main.sbin without trailing footer.
+    if len(main_image) >= 0x24:
+        pos = len(main_image) - 0x24
+        entries = [struct.unpack_from('<3I', main_image, pos + i * 12) for i in range(2)]
+        data_off = len(main_image) - 0x24 - sum(e[1] for e in entries)
+        if data_off >= 0:
+            out = []
+            cursor = data_off
+            for addr, size, bss in entries:
+                out.append((addr, size, bss, main_image[cursor:cursor + size]))
+                cursor += size
+            return out
+    return []
+
+
 def autoload_image(main_image, base):
-    pos = len(main_image) - 0x24
-    entries = [struct.unpack_from('<3I', main_image, pos + i * 12) for i in range(2)]
-    data_off = len(main_image) - 0x24 - sum(e[1] for e in entries)
-    for addr, size, _ in entries:
+    for addr, size, _, data in parse_autoloads(main_image):
         if addr == base:
-            return main_image[data_off:data_off + size]
-        data_off += size
-    raise SystemExit('ITCM autoload block not found')
+            return data
+    raise SystemExit(f'Autoload block at 0x{base:08X} not found')
 
 
 def bios_section(melonds_src):
@@ -268,7 +308,7 @@ def load_sections_from_layout(layout_path, rom_path):
         src = entry['source']
         if src == 'main':
             image = main_image
-        elif src == 'itcm':
+        elif src in ('itcm', 'autoload'):
             image = autoload_image(main_image, entry['base'])
         else:
             if src not in overlays:

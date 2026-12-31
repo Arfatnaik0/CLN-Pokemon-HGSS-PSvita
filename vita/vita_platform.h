@@ -38,21 +38,33 @@ inline void StopRomStream() { CloseRomPager(); }
 inline void EnsureRomRange(size_t, size_t) {}
 
 #ifndef VITA_TITLEID_STR
-#ifdef VITA_GAME_SS
+#ifdef VITA_GAME_PT
+#define VITA_TITLEID_STR "PKMNPT001"
+#elif defined(VITA_GAME_SGP)
+#define VITA_TITLEID_STR "PKMNSGP01"
+#elif defined(VITA_GAME_SS)
 #define VITA_TITLEID_STR "PKMNSS001"
 #else
 #define VITA_TITLEID_STR "PKMNHG001"
 #endif
 #endif
 #ifndef VITA_DATA_DIR_STR
-#ifdef VITA_GAME_SS
+#ifdef VITA_GAME_PT
+#define VITA_DATA_DIR_STR "PKMNPT"
+#elif defined(VITA_GAME_SGP)
+#define VITA_DATA_DIR_STR "PKMNSGP"
+#elif defined(VITA_GAME_SS)
 #define VITA_DATA_DIR_STR "PKMNSS"
 #else
 #define VITA_DATA_DIR_STR "PKMNHG"
 #endif
 #endif
 #ifndef VITA_APP_NAME_STR
-#ifdef VITA_GAME_SS
+#ifdef VITA_GAME_PT
+#define VITA_APP_NAME_STR "Pokemon Platinum"
+#elif defined(VITA_GAME_SGP)
+#define VITA_APP_NAME_STR "Pokemon Sacred Gold+"
+#elif defined(VITA_GAME_SS)
 #define VITA_APP_NAME_STR "Pokemon SoulSilver"
 #else
 #define VITA_APP_NAME_STR "Pokemon HeartGold"

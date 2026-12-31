@@ -104,6 +104,10 @@ bash tools/build_vita_both.sh --regen
      - **SoulSilver (`PKMNSS001`):** `ux0:data/PKMNSS/soulsilver.nds` (or `ux0:data/PKMNSS/roms/soulsilver.nds`)
    - Saves, config, and logs are stored in `ux0:data/PKMNHG/` (HeartGold) and `ux0:data/PKMNSS/` (SoulSilver).
 
+### Optional: Standalone Sacred Gold Plus (EN) Build
+
+To build a separate, self-contained PS Vita `.vpk` (`PKMNSGP01`, `ux0:data/PKMNSGP/`) for **Pokémon Sacred Gold Plus (EN)** locally from source (not bundled in official releases), see [`docs/SACRED_GOLD_PLUS.md`](docs/SACRED_GOLD_PLUS.md).
+
 ---
 
 ## Repository Structure

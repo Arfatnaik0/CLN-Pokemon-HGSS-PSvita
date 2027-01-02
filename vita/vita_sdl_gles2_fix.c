@@ -29,3 +29,20 @@ const char* __wrap_GLES2_GetShader(int type)
 void __wrap_invoke_splashscreen(void)
 {
 }
+
+// Raise vitaGL's OS user-RAM reservation (ram_threshold) from SDL2 2.32.8's hardcoded 12 MB
+// (0xC00000) to at least 24 MB. Without extra OS headroom, worker thread stacks (2 MB emu +
+// 512 KB helpers), PSVshell/overlay plugins, RetroAchievements/net sysmodules, and background
+// save threads can exhaust freeUser (3-5 MB left on a clean Vita) and trigger C2-12828-1.
+// vitaGL still claims all 112 MB CDRAM plus the remaining ~60-74 MB user RAM pool.
+extern unsigned char __real_vglInitExtended(int legacy_pool_size, int width, int height,
+                                            int ram_threshold, int msaa);
+
+unsigned char __wrap_vglInitExtended(int legacy_pool_size, int width, int height,
+                                     int ram_threshold, int msaa)
+{
+    const int kMinRamThreshold = 24 * 1024 * 1024;
+    if (ram_threshold < kMinRamThreshold)
+        ram_threshold = kMinRamThreshold;
+    return __real_vglInitExtended(legacy_pool_size, width, height, ram_threshold, msaa);
+}

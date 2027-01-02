@@ -2,7 +2,7 @@
 // resolution and the graphics card does the scaling, so the cost no longer depends on
 // the size of the window. MergedCompose in merged.h draws the same picture on the CPU
 // and is what the headless tests use; the two have to be kept in step.
-// Modified 2026 for the PS Vita single-screen port.
+// Modified 2026-2027 for the PS Vita single-screen port.
 #pragma once
 
 #include <chrono>
@@ -103,7 +103,7 @@ public:
             if (dst.w <= 0 || dst.h <= 0 || el.sw <= 0 || el.sh <= 0) continue;
 #ifdef __vita__
             const bool isLayeredVitaGL = wide && wide->vitaGL && wide->vitaGLLayered && !wide->placed &&
-                wide->vitaGLScreen >= 0 && el.screen == wide->vitaGLScreen;
+                wide->vitaGLScreen >= 0 && el.screen == wide->vitaGLScreen && !el.flipX && !el.flipY;
             auto finishLayeredVitaGL = [&](const ScreenImage& lsrc, bool lnearest) {
                 if (!isLayeredVitaGL) return;
                 SDL_RenderFlush(R);
@@ -124,7 +124,8 @@ public:
                 }
             };
             bool renderedSceneVitaGL = false;
-            if (wide && wide->vitaGL && !wide->vitaGLLayered && wide->vitaGLScreen >= 0 && el.screen == wide->vitaGLScreen)
+            if (wide && wide->vitaGL && !wide->vitaGLLayered && wide->vitaGLScreen >= 0 &&
+                el.screen == wide->vitaGLScreen && !el.flipX && !el.flipY)
             {
                 SDL_RenderFlush(R);
                 const float fadeK = wide->fadeMode == 2 ? (16 - wide->fade) / 16.0f : 1.0f;

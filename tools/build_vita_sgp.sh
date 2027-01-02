@@ -157,9 +157,9 @@ if [[ "${DEC_BYTES}" -ge $((120 * 1024 * 1024)) ]]; then
   exit 1
 fi
 
-BTAG=$(strings "${ELF}" | grep -m1 "vita-perf-pass-47 (${VERSION} lang=%s)" || true)
+BTAG=$(strings "${ELF}" | grep -m1 "vita-perf-pass-48 (${VERSION} lang=%s)" || true)
 if [[ -z "${BTAG}" ]]; then
-  echo "ERROR: Missing expected build tag 'vita-perf-pass-47 (${VERSION} lang=%s)' in ${ELF}!" >&2
+  echo "ERROR: Missing expected build tag 'vita-perf-pass-48 (${VERSION} lang=%s)' in ${ELF}!" >&2
   exit 1
 fi
 

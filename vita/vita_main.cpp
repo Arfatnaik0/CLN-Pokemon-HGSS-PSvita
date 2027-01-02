@@ -317,7 +317,7 @@ bool Start(int& argc, char**& argv)
 #ifndef VITA_RELEASE_VERSION_STR
 #define VITA_RELEASE_VERSION_STR "v1.0.0"
 #endif
-    fprintf(stderr, "[vita] build=vita-perf-pass-47 (" VITA_RELEASE_VERSION_STR " lang=%s) requestedARM=%dMHz result=0x%08x\n",
+    fprintf(stderr, "[vita] build=vita-perf-pass-48 (" VITA_RELEASE_VERSION_STR " lang=%s) requestedARM=%dMHz result=0x%08x\n",
             VITA_LANG_STR, VITA_CPU_MHZ, (unsigned)clockResult);
 
     // Move main thread off Core 0 BEFORE SDL_Init / audio / splash so child OS threads inherit Core 2,
@@ -416,8 +416,31 @@ bool Start(int& argc, char**& argv)
 
     InitInput();
     ensure_cache_allocated();
+    {
+        unsigned char romHdr[0x58] = {};
+        size_t romBytes = 0;
+        FileSize(g_romPath.c_str(), romBytes);
+        if (FILE* rf = fopen(g_romPath.c_str(), "rb"))
+        {
+            const size_t got = fread(romHdr, 1, sizeof(romHdr), rf);
+            fclose(rf);
+            if (got >= 0x58)
+            {
+                const uint32_t ovtSz = (uint32_t)romHdr[0x54] | ((uint32_t)romHdr[0x55] << 8) |
+                                       ((uint32_t)romHdr[0x56] << 16) | ((uint32_t)romHdr[0x57] << 24);
+                fprintf(stderr, "[vita] ROM header: code=%c%c%c%c rev=%u ovl=%u size=%lu\n",
+                        isprint(romHdr[0x0C]) ? romHdr[0x0C] : '?',
+                        isprint(romHdr[0x0D]) ? romHdr[0x0D] : '?',
+                        isprint(romHdr[0x0E]) ? romHdr[0x0E] : '?',
+                        isprint(romHdr[0x0F]) ? romHdr[0x0F] : '?',
+                        (unsigned)romHdr[0x1E], (unsigned)(ovtSz / 32u), (unsigned long)romBytes);
+            }
+        }
+    }
     fprintf(stderr, "[vita] ROM=%s SAVE=%s %s\n", g_romPath.c_str(), g_savePath.c_str(), Status().c_str());
     fflush(stderr);
+    if (g_logAsyncReady.load(std::memory_order_relaxed))
+        drain_async_log_once();
     return true;
 }
 
@@ -524,7 +547,9 @@ void reset_cache_tags()
 bool ensure_cache_allocated()
 {
     if (g_cachePtr && g_numSets > 0) return true;
-    // Leave at least ~56 MB of freeUser for SDL2 + vitaGL + OS thread stacks.
+    // Leave at least ~76 MB of freeUser for SDL2 + vitaGL (with 24 MB ram_threshold) + OS thread
+    // stacks + plugins (PSVshell/overlays/RetroAchievements) so plugin-heavy Vitas step down
+    // cleanly to a 64/32/16 MB ROM cache instead of exhausting freeUser (C2-12828-1).
     SceKernelFreeMemorySizeInfo mem = {};
     mem.size = sizeof(mem);
     sceKernelGetFreeMemorySize(&mem);
@@ -533,7 +558,7 @@ bool ensure_cache_allocated()
     for (size_t sets : trySets)
     {
         const size_t cacheMB = (sets * kWays * kPageSize) / (1024 * 1024);
-        if (freeUserMB > 0 && cacheMB + 56 > freeUserMB && sets > 64)
+        if (freeUserMB > 0 && cacheMB + 76 > freeUserMB && sets > 64)
             continue;
         const SceSize bytes = (SceSize)(sets * kWays * kPageSize);
         const SceUID uid = sceKernelAllocMemBlock("rom_cache", SCE_KERNEL_MEMBLOCK_TYPE_USER_RW, bytes, nullptr);
@@ -792,6 +817,8 @@ bool InitRomPager(const char* path, size_t totalLen, uint8_t* prefixBuf, size_t 
             (unsigned long)(usedEnd / (1024 * 1024)),
             (unsigned long)(totalLen / (1024 * 1024)));
     fflush(stderr);
+    if (g_logAsyncReady.load(std::memory_order_relaxed))
+        drain_async_log_once();
     return true;
 }
 

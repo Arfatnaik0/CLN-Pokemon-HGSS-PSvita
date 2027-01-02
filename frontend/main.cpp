@@ -2,6 +2,7 @@
 // or headless with scripted input, screenshots and state hashes for testing.
 // Modified 2026 for the PS Vita single-screen port.
 // Modified 2026-12-20 for DeleteSave/CheckSave/MainMenu widescreen layouts and rc_ds3d_in_frontbuf battle handoff.
+// Modified 2027-01-02 to fix Pokemon Summary 30 Hz VitaGL oscillation / multi-crop flicker (Issue #17).
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -11585,9 +11586,12 @@ int main(int argc, char** argv)
         };
         const bool vitaGlReadyBase = merged && !singleView() && cfg.wide && !opt.noWide && !opt.headless &&
             !opt.lockstep && melonDS::VitaGLWide::IsEnabled();
+        // Include WideSkippedLastFrame so generic non-field 3D VitaGL scenes do not oscillate at 30 Hz
+        // once WideSkipDSGeom zeros NumPolygons/RenderNumPolygons in GPU3D::VBlank().
         const bool hasActive3dPolys = (((nds->GPU.GPU2D_A.DispCnt >> 16) & 3u) == 1u) &&
             ((nds->GPU.GPU2D_A.DispCnt & 0x108u) == 0x108u) &&
-            (nds->GPU.GPU3D.NumPolygons > 0 || nds->GPU.GPU3D.RenderNumPolygons > 0);
+            (nds->GPU.GPU3D.NumPolygons > 0 || nds->GPU.GPU3D.RenderNumPolygons > 0 ||
+             nds->GPU.GPU3D.WideSkippedLastFrame);
         bool bgBehind3d = false;
         if (hasActive3dPolys && (((nds->GPU.GPU3D.RenderClearAttr1 >> 16) & 0x1Fu) == 0u))
         {
@@ -11597,8 +11601,26 @@ int main(int argc, char** argv)
                 if ((dispA3d & (0x100u << b)) && ((nds->GPU.GPU2D_A.BGCnt[b] & 3u) >= bg0Prio))
                     bgBehind3d = true;
         }
+        // Only route non-field 3D scenes through VitaGL when Engine A appears as a single,
+        // unflipped item; multi-crop/flipped layouts (e.g. HG/SS Pokemon Summary's 6-8 crops
+        // + mirrored card edges) and lightweight 3D-sprite summary screens stay on DS SoftRenderer.
+        const int engAScrPre = topUnitOf() == 0 ? 0 : 1;
+        int engAItemCount = 0;
+        bool engAFlipped = false;
+        for (const Element& el : scene.items)
+        {
+            if (el.screen == engAScrPre)
+            {
+                engAItemCount++;
+                if (el.flipX || el.flipY) engAFlipped = true;
+            }
+        }
+        const bool singleCleanEngA = (engAItemCount == 1) && !engAFlipped;
+        const bool isSummaryScene = (std::strcmp(scene.name, "summary") == 0) ||
+            appActive("PokemonSummary") || (pt.on && funcWatchOn && funcWatch.Ran(pt.summary, 4));
         const bool nonFieldSceneBase = vitaGlReadyBase && !fieldActive() && menuReturn <= 0 && !scene.edgeFill &&
-            !scene.wide && !menu.open && std::strncmp(scene.name, "battle", 6) != 0;
+            !scene.wide && !menu.open && std::strncmp(scene.name, "battle", 6) != 0 &&
+            !isSummaryScene && singleCleanEngA;
         const bool bagGpu3d = nonFieldSceneBase &&
             (appActive("Bag") || (hasActive3dPolys && bgBehind3d && sceneGpuAllowed(true)));
         const bool battleGpu3d = vitaGlReadyBase && scene.edgeFill && std::strncmp(scene.name, "battle", 6) == 0;
@@ -11615,7 +11637,7 @@ int main(int argc, char** argv)
         // 5-frame grace across IntroMovie <-> TitleScreen app switches prevents cold SoftRenderer spikes!
         static int sceneGpuGrace = 0;
         if (sceneGpuRaw) sceneGpuGrace = 5;
-        else if (fieldActive() || menu.open || battleGpu3d || bagGpu3d) sceneGpuGrace = 0;
+        else if (fieldActive() || menu.open || battleGpu3d || bagGpu3d || isSummaryScene || !singleCleanEngA) sceneGpuGrace = 0;
         else if (sceneGpuGrace > 0) sceneGpuGrace--;
         const bool sceneGpu3d = sceneGpuRaw || (sceneGpuGrace > 0 && vitaGlReadyBase && !scene.edgeFill);
         const bool layeredGpu3d = bagGpu3d || battleGpu3d;
@@ -13202,7 +13224,8 @@ int main(int argc, char** argv)
                  (battleGpu3d && sceneGpuAllowed(true) && topUnit == 0) ||
                  (bagGpu3d && sceneGpuAllowed(true) && engAVisible));
             const bool softKeepWide = !opt.headless && !opt.lockstep && merged && !singleView() &&
-                !menu.open && !appBottomNow && std::strncmp(scene.name, "battle", 6) != 0 && !scene.edgeFill && !bagGpu3d;
+                !menu.open && !appBottomNow && std::strncmp(scene.name, "battle", 6) != 0 && !scene.edgeFill &&
+                !bagGpu3d && !isSummaryScene;
             if (wideReplacesNow || sceneReplacesNow || battleReplacesNow || bagReplacesNow || preArmVitaGl)
             {
                 if (wideSteadyFrames < 4) wideSteadyFrames++;

@@ -150,9 +150,9 @@ build_lang_self() {
   fi
 
   local btag
-  btag=$(strings "${elf}" | grep -m1 "vita-perf-pass-47 (${VERSION} lang=%s)" || true)
+  btag=$(strings "${elf}" | grep -m1 "vita-perf-pass-48 (${VERSION} lang=%s)" || true)
   if [[ -z "${btag}" ]]; then
-    echo "ERROR: Missing expected build tag 'vita-perf-pass-47 (${VERSION} lang=%s)' in ${elf}!" >&2
+    echo "ERROR: Missing expected build tag 'vita-perf-pass-48 (${VERSION} lang=%s)' in ${elf}!" >&2
     exit 1
   fi
 }

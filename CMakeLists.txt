@@ -309,7 +309,7 @@ set(VITA_FRONTEND_SOURCES
 )
 
 add_executable(${PROJECT_NAME} ${VITA_FRONTEND_SOURCES})
-target_link_options(${PROJECT_NAME} PRIVATE -Wl,--wrap=GLES2_GetShader -Wl,--wrap=invoke_splashscreen)
+target_link_options(${PROJECT_NAME} PRIVATE -Wl,--wrap=GLES2_GetShader -Wl,--wrap=invoke_splashscreen -Wl,--wrap=vglInitExtended)
 
 target_include_directories(${PROJECT_NAME} PRIVATE
   melonDS/src

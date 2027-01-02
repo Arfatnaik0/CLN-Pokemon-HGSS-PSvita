@@ -724,7 +724,34 @@ int main() {
     patcher.Apply(m829_s, got829.size(), got829.data());
     assert(got829 == bank); // member 829 Guide blob MUST be 100% untouched!
 
-    printf("[PASS] C++17 Companion Fairy chart + VitaButtonPrompts Guide CRC32 protection\n");
+    // 4. Test Sacred Gold Plus (rewritten >8 KB overlay 54 in FAT[54]) leaves a/0/1/6 font untouched
+    // so SGP's native Plus Options / Field Guide never aborts back to the X-Menu on font mismatch.
+    std::vector<uint8_t> sgp_vbp_rom = rom;
+    auto sput32 = [&](size_t o, uint32_t v) { sgp_vbp_rom[o]=v&255; sgp_vbp_rom[o+1]=(v>>8)&255; sgp_vbp_rom[o+2]=(v>>16)&255; sgp_vbp_rom[o+3]=(v>>24)&255; };
+    while (sgp_vbp_rom.size() % 4) sgp_vbp_rom.push_back(0);
+    uint32_t sgp_fat_off = (uint32_t)sgp_vbp_rom.size();
+    sgp_vbp_rom.resize(sgp_vbp_rom.size() + 55 * 8, 0);
+    sput32(sgp_fat_off + 0, f0_s); sput32(sgp_fat_off + 4, f0_e);
+    sput32(sgp_fat_off + 8, f1_s); sput32(sgp_fat_off + 12, f1_e);
+    uint32_t ov54_s = (uint32_t)sgp_vbp_rom.size();
+    sgp_vbp_rom.resize(sgp_vbp_rom.size() + 16384, 0xCC);
+    uint32_t ov54_e = (uint32_t)sgp_vbp_rom.size();
+    sput32(sgp_fat_off + 54 * 8, ov54_s);
+    sput32(sgp_fat_off + 54 * 8 + 4, ov54_e);
+    sput32(0x48, sgp_fat_off);
+    sput32(0x4C, 55 * 8);
+
+    VitaButtonPrompts::Overlay sgp_patcher;
+    auto sgp_reader = [&](size_t off, size_t len, void* dst) {
+        memcpy(dst, sgp_vbp_rom.data() + off, len);
+    };
+    sgp_patcher.Init(sgp_reader, sgp_vbp_rom.size(), true);
+    std::vector<uint8_t> got_font(f0_e - f0_s);
+    memcpy(got_font.data(), sgp_vbp_rom.data() + f0_s, got_font.size());
+    sgp_patcher.Apply(f0_s, got_font.size(), got_font.data());
+    assert(memcmp(got_font.data(), sgp_vbp_rom.data() + f0_s, got_font.size()) == 0); // a/0/1/6 MUST be untouched!
+
+    printf("[PASS] C++17 Companion Fairy chart + VitaButtonPrompts SGP font & Guide CRC32 protection\n");
     return 0;
 }
 '''

@@ -123,7 +123,7 @@ public:
         Clear();
         if (romLen < 0x200) return false;
 
-        uint8_t hdr[0x50];
+        uint8_t hdr[0x58];
         read(0, sizeof(hdr), hdr);
         // Only activate on Pokémon HeartGold / SoulSilver (IPK* / IPG*)
         if (memcmp(hdr + 0x0C, "IPK", 3) != 0 && memcmp(hdr + 0x0C, "IPG", 3) != 0)
@@ -140,6 +140,17 @@ public:
         std::vector<uint8_t> fat(fatSz);
         read(fntOff, fntSz, fnt.data());
         read(fatOff, fatSz, fat.data());
+
+        // Sacred Gold Plus replaces overlay 54 (options_app, retail ~4.3 KB) with a rewritten
+        // >8 KB native Plus Options / Field Guide module that validates a/0/1/6 font data.
+        bool isSgp = false;
+        if (memcmp(hdr + 0x0C, "IPKE", 4) == 0 && fatSz >= 55u * 8u)
+        {
+            const uint32_t ov54Start = ReadU32(fat.data() + 54u * 8u);
+            const uint32_t ov54End   = ReadU32(fat.data() + 54u * 8u + 4u);
+            if (ov54End > ov54Start && (ov54End - ov54Start) > 8192u)
+                isSgp = true;
+        }
 
         auto findFile = [&](const char* path, uint32_t& outStart, uint32_t& outEnd) -> bool {
             uint16_t dirId = 0xF000;
@@ -313,7 +324,12 @@ public:
             inspectUncompNcgr("a/0/3/9", 20, kSumA, nullptr, 0xD, 0x3, 0x3, 0x3, 0x00, 0x11);
         }
 
-        // 3. Inject 2bpp PlayStation glyphs into unused slots 0x01EC..0x01EF in fonts a/0/1/6[0..4]
+        // 3. Inject 2bpp PlayStation glyphs into unused slots 0x01EC..0x01EF in fonts a/0/1/6[0..4].
+        // Skip on Sacred Gold Plus (rewritten >8 KB overlay 54): SGP's native Plus Options /
+        // Field Guide validates a/0/1/6 font data and aborts back to the X-Menu on any mismatch.
+        // Keeping FontSpans empty also skips a/0/2/7 dialogue glyph substitution below while
+        // preserving all graphical PlayStation button badges (a/0/1/4, a/0/1/5, a/0/6/0, a/0/3/9, a/0/6/8).
+        if (!isSgp)
         {
             NarcTable nt;
             if (openNarc("a/0/1/6", nt))

@@ -219,6 +219,7 @@ inline Profile ProfileFor(const std::string& code, int revision)
     if (code == "IPKS") { bssShift = 32; mainShift = -8; }
     else if (code == "IPKF" || code == "IPGF") { bssShift = 32; mainShift = 0; }
     else if (code == "IPGS") { bssShift = 64; mainShift = 0; }
+    else if (code == "IPKD" || code == "IPGD") { bssShift = -32; mainShift = 0; }
     else if (code == "CPUD") { bssShift = 416; mainShift = 164; }
     else if (code == "CPUF") { bssShift = 480; mainShift = 164; }
     else if (code == "CPUS") { bssShift = 512; mainShift = 164; }
@@ -227,7 +228,7 @@ inline Profile ProfileFor(const std::string& code, int revision)
     const uint32_t ptSavePtr   = (uint32_t)((int32_t)0x021C0794 + bssShift);
     if((code=="IPKE" || code=="IPGE") && revision==0)
         p={true,false,hgssSavePtr,0x10,0x90,0x644,0x12B8,0x1234,0x64,0x6909,493,{165,50,101,12,40,64,24,30}};
-    // (Other HeartGold and SoulSilver revisions tested (rev 10 / ES / FR) keep the save and the
+    // (Other HeartGold and SoulSilver revisions tested (rev 10 / DE / ES / FR) keep the save and the
     // field at the language-shifted BSS addresses, with FindSave fallback if they do not hold.)
     else if(family=="IPK" || family=="IPG")
         p={true,false,hgssSavePtr,0x10,0x90,0x644,0x12B8,0x1234,0x64,0x6909,493,{165,50,101,12,40,64,24,30}};

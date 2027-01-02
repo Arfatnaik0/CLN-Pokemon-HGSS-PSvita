@@ -15,7 +15,7 @@ Native-speed single-screen **16:9 widescreen (`960×544`)** PlayStation Vita por
 | ![Companion HUD Overworld](images/Companion-HUD.png) | ![HeartGold Battle](images/HeartGold-3.png) |
 | **Fulldex Pause Menu (HG/SS)** | **Action Replay Cheats Menu** |
 | ![Fulldex Menu](images/Fulldex-Menu.png) | ![Cheats Menu](images/Cheats-Menu.png) |
-| **HG/SS Frameless LiveArea + Language Button** | **HG/SS Language Switcher (`EN` / `ES` / `FR`)** |
+| **HG/SS Frameless LiveArea + Language Button** | **HG/SS Language Switcher (`EN` / `DE` / `FR` / `ES`)** |
 | ![LiveArea Languages](images/LiveArea-Languages.png) | ![Language Switcher](images/Language-Switcher.png) |
 | **Single-Screen Menu & PlayStation Prompts** | **SoulSilver 3D Title Screen** |
 | ![HeartGold Menu](images/HeartGold-2.png) | ![SoulSilver Title](images/SoulSilver-1.png) |
@@ -25,7 +25,7 @@ Native-speed single-screen **16:9 widescreen (`960×544`)** PlayStation Vita por
 - Dedicated PS Vita LiveArea builds for **Pokémon Platinum (`PKMNPT001`)**, **Pokémon HeartGold (`PKMNHG001`)**, and **Pokémon SoulSilver (`PKMNSS001`)** with frameless LiveArea artwork and a bottom-left **LANGUAGES** shortcut.
 - **Dynamic Multi-Language Single-VPK:** Switch directly from LiveArea — only one language binary is loaded into RAM at a time:
   - **Platinum:** **Auto-Detect**, **English**, **Deutsch**, **Français**, **Español**, **Italiano** (`EN`/`DE`/`FR`/`ES`/`IT`)
-  - **HeartGold / SoulSilver:** **Auto-Detect**, **English**, **Español**, **Français** (`EN`/`ES`/`FR`)
+  - **HeartGold / SoulSilver:** **Auto-Detect**, **English**, **Deutsch**, **Français**, **Español** (`EN`/`DE`/`FR`/`ES`)
 - **Fulldex Pause Menu (`Select + Start`):** Vita-optimized `3×2` glass tile UI with **Cheats**, **Companion**, **RetroAchievements**, and **Settings** (**FPS Counter**, **Scanlines**, **LCD Grid**, **Sharp / Smooth** scaling, **Playback**, and **Sound**).
 - **RetroAchievements Support:** Native PS Vita HTTPS (`libcurl` + `mbedTLS` with TLS verification), persistent login tokens, async ROM hashing, and off-core achievement evaluation so gameplay stays locked at 60 FPS.
 - **Action Replay Cheats Support:** Load per-game `.txt` cheat lists from `ux0:data/PKMNPT/cheats/<GAMECODE>.txt`, `ux0:data/PKMNHG/cheats/<GAMECODE>.txt`, or `ux0:data/PKMNSS/cheats/<GAMECODE>.txt` with live on/off toggling and clean code restoration.
@@ -44,15 +44,15 @@ All three single-VPK builds automatically detect your ROM's language from its 4-
 | Language | Platinum Game Code | HeartGold Game Code | SoulSilver Game Code | Status |
 | :--- | :---: | :---: | :---: | :--- |
 | **English (EN)** | `CPUE` *(USA Rev 1)* | `IPKE` | `IPGE` | Supported |
-| **German (DE)** | `CPUD` | — | — | Supported (PT) |
+| **German (DE)** | `CPUD` | `IPKD` | `IPGD` | Supported |
 | **French (FR)** | `CPUF` | `IPKF` | `IPGF` | Supported |
 | **Spanish (ES)** | `CPUS` | `IPKS` | `IPGS` | Supported |
 | **Italian (IT)** | `CPUI` | — | — | Supported (PT) |
 
 ### Compatible ROM Hacks
-Because this port runs via static AOT recompilation of retail Platinum (`CPUE`/`CPUD`/`CPUF`/`CPUS`/`CPUI`) and HG/SS (`IPKE`/`IPGE`/`IPKS`/`IPGS`/`IPKF`/`IPGF`) code, **data-only ROM hacks** (new encounters, trainers, items, maps, sprites, scripts, and randomized ROMs) work out of the box when patched onto a supported base ROM:
+Because this port runs via static AOT recompilation of retail Platinum (`CPUE`/`CPUD`/`CPUF`/`CPUS`/`CPUI`) and HG/SS (`IPKE`/`IPGE`/`IPKD`/`IPGD`/`IPKS`/`IPGS`/`IPKF`/`IPGF`) code, **data-only ROM hacks** (new encounters, trainers, items, maps, sprites, scripts, and randomized ROMs) work out of the box when patched onto a supported base ROM:
 - **Drayano's Pokémon Sacred Gold & Storm Silver** *(Classic / non-Fairy-type patch — the Fairy-type patch uses custom ARM9 code)*
-- **Universal Pokémon Randomizer (UPR / ZX)** *(HG/SS EN/ES/FR; PT EN/DE/FR/ES/IT)*
+- **Universal Pokémon Randomizer (UPR / ZX)** *(HG/SS EN/DE/FR/ES; PT EN/DE/FR/ES/IT)*
 - **Pokémon Golden Edition / Silver Edition** & **Quality-of-Life / Trade-Evolution patches** *(data-only patches)*
 - *Note: ROM hacks that inject major custom ARM9 C/ASM code (such as `hg-engine`-based hacks like Aurora Crystal or heavy Fairy-type/Mega Evolution engine overhauls) are not supported.*
 

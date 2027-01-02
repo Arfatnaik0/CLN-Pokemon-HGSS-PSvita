@@ -1,4 +1,4 @@
-// Modified 2026 for the PS Vita single-screen port (EU rev 10 & ES/FR HG/SS profiles).
+// Modified 2026 for the PS Vita single-screen port (EU rev 10 & DE/ES/FR HG/SS profiles).
 // See pk_nds_field.h. Addresses from pret/pokeplatinum's .xMAP (it builds the retail ROM byte for byte), struct
 // offsets from its headers, both checked on headless captures (nds_dump's fieldinfo: the field, a text box, the X
 // menu, the party screen, a battle).
@@ -118,6 +118,21 @@ static const PkNdsFieldGame HEARTGOLD_FR = {
     0x08,
 };
 
+static const PkNdsFieldGame HEARTGOLD_DE = {
+    "HeartGold / SoulSilver (Germany)",
+    0x021D4158 - 32,
+    0x020FA438,
+    0x00, 0x10, 0x40, 0x6C,
+    0x18,
+    0x14, 0x920, 0x921,
+    0x20,
+    0, 0, 0,
+    1,
+    0,
+    0x30,
+    0x08,
+};
+
 // Black (USA / Europe, IRBO rev 0): no decomp, so from headless captures (nds_dump dumps of the field, a text box, the X
 // menu, the party screen and a Battle Subway battle, diffed; the heap's blocks carry their source file's name). The
 // GameSystem is procsys.c's proc work, its pointer static; its proc system's running proc names its overlay (21 the field
@@ -182,6 +197,7 @@ const PkNdsFieldGame* pk_nds_field_game(const char code[4], int revision)
     if (memcmp(code, "IPKS", 4) == 0 && (revision == 0 || revision == 10)) return &HEARTGOLD_ES;
     if (memcmp(code, "IPGS", 4) == 0 && (revision == 0 || revision == 10)) return &SOULSILVER_ES;
     if ((memcmp(code, "IPKF", 4) == 0 || memcmp(code, "IPGF", 4) == 0) && (revision == 0 || revision == 10)) return &HEARTGOLD_FR;
+    if ((memcmp(code, "IPKD", 4) == 0 || memcmp(code, "IPGD", 4) == 0) && (revision == 0 || revision == 10)) return &HEARTGOLD_DE;
     if (memcmp(code, "IRBO", 4) == 0 && revision == 0) return &BLACK_US;
     return 0;
 }

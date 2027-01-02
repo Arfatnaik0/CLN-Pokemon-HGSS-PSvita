@@ -921,9 +921,9 @@ void ARMv5::Execute()
                 // recompiled code ran one or more instructions
             }
             else if (RecompEnable && !TraceHook && mode != CPUExecuteMode::InterpreterGDB &&
-                     R[15] >= 0x0225F000u && R[15] < 0x02261000u)
+                     R[15] >= 0x0225E000u && R[15] < 0x02261000u)
             {
-                // Fast batched interpreter for self-modifying ds_protect region (0x0225F020..0x02260C00):
+                // Fast batched interpreter for self-modifying ds_protect region (0x0225EF40..0x02260C00 across regions):
                 // stays inside the interpreter for up to 64 instructions without re-entering RecompRun().
                 int batch = 64;
                 do
@@ -964,7 +964,7 @@ void ARMv5::Execute()
 
                     if (Halted || IRQ || NDS.ARM9Timestamp >= NDS.ARM9Target)
                         break;
-                } while (--batch > 0 && R[15] >= 0x0225F000u && R[15] < 0x02261000u);
+                } while (--batch > 0 && R[15] >= 0x0225E000u && R[15] < 0x02261000u);
             }
             else if (CPSR & 0x20) // THUMB
             {

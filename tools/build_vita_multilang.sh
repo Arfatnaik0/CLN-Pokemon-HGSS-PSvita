@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build multi-language PS Vita .self binaries and single-VPK-per-game packages
-# for Pokemon HeartGold (PKMNHG001, EN/ES/FR), SoulSilver (PKMNSS001, EN/ES/FR),
+# for Pokemon HeartGold (PKMNHG001, EN/DE/FR/ES), SoulSilver (PKMNSS001, EN/DE/FR/ES),
 # and Platinum (PKMNPT001, EN/DE/FR/ES/IT).
 set -euo pipefail
 
@@ -90,8 +90,8 @@ build_lang_self() {
       --rom "${rom}" \
       --layout "${layout}" \
       --apps-table "${gen_dir}/apps_table.cpp" \
-      --main-shift "${main_shift}" \
-      --field-shift "${field_shift}"
+      --main-shift="${main_shift}" \
+      --field-shift="${field_shift}"
   fi
 
   if [[ "${REGEN}" -eq 1 ]]; then
@@ -305,10 +305,11 @@ PYEOF
   else
     self_args+=(
       -a "build-vita-${gl}/eboot.bin=${gl}_en.self"
+      -a "build-vita-${gl}-de/eboot.bin=${gl}_de.self"
       -a "build-vita-${gl}-es/eboot.bin=${gl}_es.self"
       -a "build-vita-${gl}-fr/eboot.bin=${gl}_fr.self"
     )
-    req_selfs+=("${gl}_en.self" "${gl}_es.self" "${gl}_fr.self")
+    req_selfs+=("${gl}_en.self" "${gl}_de.self" "${gl}_es.self" "${gl}_fr.self")
   fi
 
   vita-pack-vpk \
@@ -406,9 +407,11 @@ PYEOF
 # Format: GAME|LANG|ROM|LAYOUT|MAIN_SHIFT|FIELD_SHIFT|BSS_SHIFT|EARLY_SHIFT
 SELF_TARGETS=(
   "HG|EN|$(find_rom_for_code ROM IPKE)|layouts/heartgold-eu.json|0|0|0|0"
+  "HG|DE|$(find_rom_for_code ROM IPKD)|layouts/heartgold-de.json|0|-32|-32|0"
   "HG|ES|$(find_rom_for_code ROM IPKS)|layouts/heartgold-es.json|-8|32|32|0"
   "HG|FR|$(find_rom_for_code ROM IPKF)|layouts/heartgold-fr.json|0|32|32|0"
   "SS|EN|$(find_rom_for_code ROM IPGE)|layouts/soulsilver-us.json|0|0|0|0"
+  "SS|DE|$(find_rom_for_code ROM IPGD)|layouts/soulsilver-de.json|0|-32|-32|0"
   "SS|ES|$(find_rom_for_code ROM IPGS)|layouts/soulsilver-es.json|0|64|64|0"
   "SS|FR|$(find_rom_for_code ROM IPGF)|layouts/soulsilver-fr.json|0|32|32|0"
   "PT|EN|$(find_rom_for_code Platinum CPUE 1)|layouts/platinum-us.json|0|0|0|0"

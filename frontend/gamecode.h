@@ -15,7 +15,7 @@ inline std::string BaseGameCode(const std::string& code)
         { "CPUS", "CPUE" }, { "CPUD", "CPUE" }, { "CPUI", "CPUE" },
         { "IPGS", "IPGE" }, { "IPKS", "IPKE" }, { "ADAS", "ADAE" },
         { "IRBF", "IRBO" }, { "IRAF", "IRAO" }, { "IREF", "IREO" }, { "IRDF", "IRDO" },
-        { "IPGF", "IPGE" }, { "IPKF", "IPKE" }, { "CPUF", "CPUE" }, { "IPKI", "IPKE" },
+        { "IPGF", "IPGE" }, { "IPKF", "IPKE" }, { "IPGD", "IPGE" }, { "IPKD", "IPKE" }, { "CPUF", "CPUE" }, { "IPKI", "IPKE" },
         { "APAF", "APAE" }, { "APAS", "APAE" }, { "APAD", "APAE" }, { "ADAD", "ADAE" }, { "ADAI", "ADAE" }
     };
     for (const auto& alias : aliases) if (code == alias[0]) return alias[1];

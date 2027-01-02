@@ -1,14 +1,14 @@
 // PS Vita multi-language launcher & LiveArea Language Manager (eboot.bin).
 //
 // Normal launch (LiveArea Start gate):
-//   Reads ux0:data/<PKMNHG|PKMNSS|PKMNPT>/lang.cfg (auto|en|es|fr, plus de|it on PT),
+//   Reads ux0:data/<PKMNHG|PKMNSS|PKMNPT>/lang.cfg (auto|en|de|fr|es, plus it on PT),
 //   detects ROM game code at 0x0C when set to auto, and hands off immediately via
 //   sceAppMgrLoadExec() to app0:<game>_<lang>.self so only one language binary is loaded
 //   into RAM (zero boot overhead).
 //
 // LiveArea tile launch (psla:-lang):
 //   Opens a lightweight native 960x544 framebuffer UI letting the player
-//   switch preferred language (Auto-Detect / EN / ES / FR, plus DE / IT on PT).
+//   switch preferred language (Auto-Detect / EN / DE / FR / ES, plus IT on PT).
 
 #include <psp2/appmgr.h>
 #include <psp2/apputil.h>
@@ -45,7 +45,7 @@
 #define PREFERRED_ROM_2  "ux0:data/PKMNSS/roms/soulsilver.nds"
 #define ACCENT_COLOR     0xFFE0CBB8u /* A8B8G8R8 silver-blue */
 #define ACCENT_DIM       0xFF6B5A4Eu
-#define NUM_LANGS        3
+#define NUM_LANGS        4
 #else
 #define GAME_PREFIX      "hg"
 #define TITLE_ID         "PKMNHG001"
@@ -55,7 +55,7 @@
 #define PREFERRED_ROM_2  "ux0:data/PKMNHG/roms/heartgold.nds"
 #define ACCENT_COLOR     0xFF4CB6E5u /* A8B8G8R8 gold */
 #define ACCENT_DIM       0xFF285C75u
-#define NUM_LANGS        3
+#define NUM_LANGS        4
 #endif
 
 #define NUM_ROWS         (NUM_LANGS + 1)
@@ -68,9 +68,11 @@ static const char* const kLangLabels[NUM_LANGS] = {
 };
 static const char kLangRomChars[NUM_LANGS] = { 'E', 'D', 'F', 'S', 'I' };
 #else
-static const char* const kLangCodes[NUM_LANGS] = { "en", "es", "fr" };
-static const char* const kLangLabels[NUM_LANGS] = { "ENGLISH (EN)", "ESPANOL (ES)", "FRANCAIS (FR)" };
-static const char kLangRomChars[NUM_LANGS] = { 'E', 'S', 'F' };
+static const char* const kLangCodes[NUM_LANGS] = { "en", "de", "fr", "es" };
+static const char* const kLangLabels[NUM_LANGS] = {
+    "ENGLISH (EN)", "DEUTSCH (DE)", "FRANCAIS (FR)", "ESPANOL (ES)"
+};
+static const char kLangRomChars[NUM_LANGS] = { 'E', 'D', 'F', 'S' };
 #endif
 
 #define LANG_CFG_PATH    DATA_DIR "/lang.cfg"
@@ -493,7 +495,7 @@ static int run_lang_manager_ui(LangState* st)
     sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG);
     sceTouchSetSamplingState(SCE_TOUCH_PORT_FRONT, SCE_TOUCH_SAMPLING_STATE_START);
 
-    int cursor = st->mode; /* 0..3 */
+    int cursor = st->mode; /* 0..NUM_ROWS-1 */
     char toast[128] = "SELECT YOUR PREFERRED LANGUAGE AND PRESS START TO PLAY";
     uint32_t toast_col = 0xFFD0D8E0u;
 
